@@ -31,6 +31,14 @@ constexpr int SAMPLE_QK = 16;  // candidates of a sampled draft's distribution q
 
 // A drafted sequence's sampling parameters (temp 0: draft greedily, as before). Draft j of a block predicts position
 // pos + 1 + j, where pos is the bonus token's position (Philox counter as the verify row's, stream 2).
+// A request seed -> the sampler's Philox key (k0, k1). An explicit "seed" (server.cu: the JSON number's integer value)
+// and an unseeded request's generated seed (Scheduler::submit, 0.8.2: random per server process, below 2^53 so the
+// logged value sent back as "seed" replays the request) take the same path, so a logged seed reproduces exactly.
+inline void seed_key(uint64_t seed, uint32_t& k0, uint32_t& k1) {
+  const uint64_t k = seed * 0x9E3779B97F4A7C15ULL + 0x632BE59BD9B4E019ULL;
+  k0 = (uint32_t)k | 1u, k1 = (uint32_t)(k >> 32);
+}
+
 struct DraftSamp {
   float temp = 0, top_p = 1;
   int top_k = 0;

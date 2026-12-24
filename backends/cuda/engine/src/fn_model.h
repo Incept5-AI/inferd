@@ -219,7 +219,7 @@ class Model {
   bf16* q_h = nullptr;
 #endif
   void attn_block(FnLayer& l, int M, const StepDev& s, Attention& at, int kvi, bool sparse);
-  void hc_pre(const HcW& w, int M, bool inject, bf16* hsb);
+  void hc_pre(const HcW& w, int M, bool inject, bf16* hsb, bool normed = false);  // normed: nrm already holds hc_norm(hsb)
   void hc_gemm(const bf16* x, const HcW& w, bool dn, bf16* y, int M);  // dn: x[M][HCW] -> [M][HC_DN]; else [M][HC_LR] -> [M][HCW]
   bf16* hc_deq = nullptr;  // HC8: bf16 scratch for steps of > 128 rows (dequantized weight, then the bf16 GEMM)
   // MTP

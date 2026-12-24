@@ -1813,3 +1813,60 @@ kernel void copy_u4(device const uint4* src [[buffer(0)]], device uint4* dst [[b
                     uint gid [[thread_position_in_grid]]) {
   if (gid < n) dst[gid] = src[gid];
 }
+
+// ---- AQ_EMU (lane pf082m, 21 Dec; an EXPERIMENT, never in a preset): emulated int8 activations for a prefill GEMM's
+// input. Each row's K values are cut into blocks of B; with ROT the block is Hadamard-rotated (orthonormal FWHT), then
+// every G values are quantised to int8 (symmetric, absmax / 127, round to nearest) and dequantised, the block is rotated
+// back and written as bf16. ROT emulates a rotated int8 GEMM with EXACT weights (an upper bound: a real kernel must also
+// rotate the weights). One simdgroup per (block, row).
+struct AqEmuArgs { int M, K, G; };
+template <int B, bool ROT>
+kernel void aq_emu(device const bfloat* A [[buffer(0)]], device bfloat* O [[buffer(1)]], constant AqEmuArgs& p [[buffer(2)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float v[B];
+  threadgroup float gm[B / 16];
+  const int m = tg.y, k0 = tg.x * B;
+  if (m >= p.M || k0 >= p.K) return;
+  for (int e = lane; e < B; e += 32) v[e] = float(A[(size_t)m * p.K + k0 + e]);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  const float rs = rsqrt(float(B));
+  if (ROT) {
+    for (int h = 1; h < B; h *= 2) {
+      for (int idx = lane; idx < B / 2; idx += 32) {
+        const int i = (idx / h) * 2 * h + idx % h;
+        const float a = v[i], b = v[i + h];
+        v[i] = a + b; v[i + h] = a - b;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int e = lane; e < B; e += 32) v[e] *= rs;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const int ng = B / p.G;
+  for (int j = lane; j < ng; j += 32) {
+    float a = 0;
+    for (int e = 0; e < p.G; e++) a = max(a, fabs(v[j * p.G + e]));
+    gm[j] = a;
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (int e = lane; e < B; e += 32) {
+    const float a = gm[e / p.G];
+    v[e] = a > 0 ? clamp(rint(v[e] * (127.f / a)), -127.f, 127.f) * (a / 127.f) : 0.f;
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (ROT) {
+    for (int h = 1; h < B; h *= 2) {
+      for (int idx = lane; idx < B / 2; idx += 32) {
+        const int i = (idx / h) * 2 * h + idx % h;
+        const float a = v[i], b = v[i + h];
+        v[i] = a + b; v[i + h] = a - b;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int e = lane; e < B; e += 32) v[e] *= rs;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (int e = lane; e < B; e += 32) O[(size_t)m * p.K + k0 + e] = bfloat(v[e]);
+}
+#define AQ_EMU(B, R) template [[host_name("aq_emu_" #B "_" #R)]] kernel void aq_emu<B, R>(device const bfloat*, device bfloat*, constant AqEmuArgs&, uint2, uint);
+AQ_EMU(64, false) AQ_EMU(128, false) AQ_EMU(64, true) AQ_EMU(128, true) AQ_EMU(256, true) AQ_EMU(512, true)

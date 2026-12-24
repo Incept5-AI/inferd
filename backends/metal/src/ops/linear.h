@@ -179,22 +179,33 @@ struct LinearOps : route::RoutePolicy {
     for (QLinear* q : pf8_list) if (q->bits == 4) mk = std::max(mk, q->K);
     if (mk <= qa8_kmax) return;
     qa8u = g.alloc((size_t)max_tokens * mk);
-    qa8x = g.alloc((size_t)max_tokens * (mk / 64) * 8);
+    qa8x = g.alloc((size_t)max_tokens * (mk / 64) * 8 * (qa8_g32 ? 2 : 1));
     qa8_kmax = mk;
   }
-  size_t qa8_bytes() const { return (size_t)max_tokens * qa8_kmax + (size_t)max_tokens * (qa8_kmax / 64) * 8; }
+  size_t qa8_bytes() const { return (size_t)max_tokens * qa8_kmax + (size_t)max_tokens * (qa8_kmax / 64) * 8 * (qa8_g32 ? 2 : 1); }
+  // QA8_G32 (lane pf082m, opt-in Approx): two int8 activation scales per 64-group (codes 0-7 / 8-15 of each 16-run, the
+  // GEMM's K steps 0-1 / 2-3), for QA8 and QA8_W8. Tiles (1,2) (2,2) (4,2) (2,4) only, column tiles fastest.
+  bool qa8_g32 = knob::on(KN::QA8_G32);
   void qa8(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
     struct { int M, K, lda; } qa{M, W.K, W.K};
-    e.k("qa8_quant").buf(0, A).buf(1, qa8u).buf(2, qa8x).args(3, qa);
+    e.k(qa8_g32 ? "qa8_quant_g32" : "qa8_quant").buf(0, A).buf(1, qa8u).buf(2, qa8x).args(3, qa);
     e.threads(S3(W.K / 64 * 32, M), S3(256));
     // Default tile per GPU size, column tiles fastest (decode_test gemmcmp at 2,048 rows, x MLX's bf16 qmm; NOTES
     // 2026-11-04): Studio (80 cores) 128x64 1.61 (field 1.40-1.61); M5 Pro (20) 64x64 1.60 (1.46-1.60); M6 (12) 64x64
     // 2.22 (1.85-2.30; 128x64 is its worst). The tile does not change the results (each output's sums run in order).
-    const int ti = qa8_tile >= 0 && qa8_tile < (int)(sizeof kQa8Tiles / sizeof kQa8Tiles[0]) ? qa8_tile : g.cores >= 30 ? 2 : 1;
-    const bool rf = qa8_rf >= 0 ? qa8_rf : false;
+    const int ti0 = qa8_tile >= 0 && qa8_tile < (int)(sizeof kQa8Tiles / sizeof kQa8Tiles[0]) ? qa8_tile : g.cores >= 30 ? 2 : 1;
+    const int ti = qa8_g32 && ti0 > 3 ? 2 : ti0;
+    const bool rf = qa8_rf >= 0 && !qa8_g32 ? qa8_rf : false;
     const int WM = kQa8Tiles[ti][0], WN = kQa8Tiles[ti][1];
     const int BM = 32 * WM, BN = 32 * WN, tm = (M + BM - 1) / BM, tn = (W.N + BN - 1) / BN;  // N % 32 == 0
     struct { int M, N, K; uint32_t xr; int tiles_x; } ga{M, W.N, W.K, W.flipped ? 0x88888888u : 0u, tm};
+    if (qa8_g32) {
+      char nm[40];
+      snprintf(nm, sizeof nm, "qa8h_%dx%d_m%d_rf0", WM, WN, mode);
+      e.k(nm).buf(0, qa8u).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, qa8x).buf(5, C).args(6, ga);
+      e.groups(S3(tn, tm), S3(32 * WM * WN));
+      return;
+    }
     e.k(pso(2, {WM, WN, mode, rf}, [&] {
       char nm[40];
       snprintf(nm, sizeof nm, "qa8_%dx%d_m%d_rf%d", WM, WN, mode, rf ? 1 : 0);
@@ -202,6 +213,55 @@ struct LinearOps : route::RoutePolicy {
     })).buf(0, qa8u).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, qa8x).buf(5, C).args(6, ga);
     if (rf) e.groups(S3(tm * tn), S3(32 * WM * WN));
     else e.groups(S3(tn, tm), S3(32 * WM * WN));
+  }
+  // QA8_W8 (lane pf082m, opt-in Approx): prefill GEMMs of >= QA8_MIN rows on 8-bit weights as int8 activations (one
+  // scale per row per 64-group, natural K order: qa8_quant_nat) x the checkpoint's 8-bit codes made signed in registers
+  // (qa8_gemm<..., W8>). For Qwen4-35B-A3B's dense 8-bit linears, where QA8 (4-bit only) never engages.
+  bool qa8w8_on = knob::on(KN::QA8_W8);  // the model narrows it (Qwen35: Qwen4-35B-A3B unless the user set it)
+  BufRef w8u, w8x;
+  int w8_kmax = 0;
+  void qa8w8_prepare(int kmax) {
+    if (!qa8w8_on || kmax <= w8_kmax) return;
+    w8u = g.alloc((size_t)max_tokens * kmax);
+    w8x = g.alloc((size_t)max_tokens * (kmax / 64) * 8 * (qa8_g32 ? 2 : 1));
+    w8_kmax = kmax;
+  }
+  const bool w8_q1 = knob::on(KN::QA8_W8_Q1);
+  BufRef w8_last;  // the input the int8 rows in w8u were made from (qa8w8)
+  int w8_last_m = 0, w8_last_k = 0;
+  uint64_t w8_calls = 0;  // QA8_W8 GEMMs encoded: a caller checks that its own GEMM took this path before setting w8_ready
+  bool w8_ready = false;  // set by a caller whose previous QA8_W8 GEMM had the same input rows and K; cleared by qa8w8
+  bool qa8w8_takes(const QLinear& W, int M) const {
+    return qa8w8_on && g.nax && W.bits == 8 && M >= qa8_min && M <= max_tokens && !W.ldk && !W.tiled && !W.no_a8 &&
+           W.K % 256 == 0 && W.N % 32 == 0 && W.K <= w8_kmax;
+  }
+  void qa8w8(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode) {
+    struct { int M, K, lda; } qa{M, W.K, W.K};
+    // w8_ready: the caller says this input is the previous GEMM's; reuse the int8 rows only if the previous QA8_W8 GEMM
+    // really quantised this buffer, offset, M and K (another path, e.g. a Neural Engine in_proj, may have run instead)
+    const bool reuse = w8_ready && w8_last.buf == A.buf && w8_last.off == A.off && w8_last_m == M && w8_last_k == W.K;
+    w8_last = A, w8_last_m = M, w8_last_k = W.K;
+    w8_calls++;
+    if (reuse) {
+    } else if (qa8_g32) {
+      e.k("qa8_quant_nat_g32").buf(0, A).buf(1, w8u).buf(2, w8x).args(3, qa);
+      e.threads(S3(W.K / 64 * 32, M), S3(256));
+    } else if (w8_q1) {  // QA8_W8_Q1=1: the 2-values-a-lane quantiser (A/B only; same bytes)
+      e.k("qa8_quant_nat").buf(0, A).buf(1, w8u).buf(2, w8x).args(3, qa);
+      e.threads(S3(W.K / 64 * 32, M), S3(256));
+    } else {
+      e.k("qa8_quant_nat8").buf(0, A).buf(1, w8u).buf(2, w8x).args(3, qa);
+      e.threads(S3(W.K / 8, M), S3(256));
+    }
+    const int ti = qa8_tile >= 0 && qa8_tile < 4 ? qa8_tile : g.cores >= 30 ? 2 : 1;  // QA8WT / QA8HT: tiles 0-3
+    const int WM = kQa8Tiles[ti][0], WN = kQa8Tiles[ti][1];
+    const int BM = 32 * WM, BN = 32 * WN, tm = (M + BM - 1) / BM, tn = (W.N + BN - 1) / BN;
+    struct { int M, N, K; uint32_t xr; int tiles_x; } ga{M, W.N, W.K, W.flipped ? 0u : 0x80808080u, tm};
+    char nm[40];
+    snprintf(nm, sizeof nm, qa8_g32 ? "qa8w8h_%dx%d_m%d_rf0" : "qa8w8_%dx%d_m%d_rf0", WM, WN, mode);
+    e.k(nm).buf(0, w8u).buf(1, W.wq).buf(2, W.s).buf(3, W.b).buf(4, w8x).buf(5, C).args(6, ga);
+    e.groups(S3(tn, tm), S3(32 * WM * WN));
+    w8_ready = false;
   }
   // Flip quantized weights in place for the integer tensor path (each underlying matrix exactly once).
   void flip(const std::vector<QLinear*>& ws) {
@@ -638,8 +698,9 @@ struct LinearOps : route::RoutePolicy {
     if (W.tiled) { wxa16t(e, A, W, C, M, mode); return; }  // every M: only wxa16t reads the tile-major layout
     if (wx_takes(W, M)) { wxa16(e, A, W, C, M, mode); return; }
     if (wxp_takes(W, M)) { wxa16p(e, A, W, C, M, mode); return; }
+    if (!a8_ready && qa8w8_takes(W, M)) { qa8w8(e, A, W, C, M, mode); return; }
     const route::Shape sh = shape(W);
-    const route::Kern k = pick(sh, M, a8_ready);
+    const route::Kern k = W.no_a8 ? pick_skip(sh, M, a8_ready, route::Kern::QA8) : pick(sh, M, a8_ready);
     if (record) note_shape(sh);
     using route::Kern;
     switch (k) {

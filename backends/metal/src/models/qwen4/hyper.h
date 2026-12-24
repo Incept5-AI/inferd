@@ -56,7 +56,8 @@ inline void Qwen35::hyper_pre(Enc& e, const Layer::Hyper& h, int T, bool inject,
   struct { int H, hc, in_stride; float eps; } na{H, cfg.hc, cfg.hc * H, cfg.eps};
   if (pend_for == &h) {  // FN_INJ_NORM: the previous block's deferred injection and this norm in one pass
     pend_for = nullptr;
-    e.k("hc_inject_norm").buf(0, hx).buf(1, pend_branch).buf(2, injw).buf(3, h.norm).buf(4, hnorm).args(5, na);
+    static const bool injn_reg = knob::on(KN::HC_INJN_REG);  // pf082m: one read of the stream (same bits)
+    e.k(injn_reg && H <= 4096 ? "hc_inject_norm_r" : "hc_inject_norm").buf(0, hx).buf(1, pend_branch).buf(2, injw).buf(3, h.norm).buf(4, hnorm).args(5, na);
   } else {
     flush_inject(e);
     e.k("hc_norm").buf(0, hx).buf(1, h.norm).buf(2, hnorm).args(3, na);

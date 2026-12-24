@@ -90,6 +90,35 @@ __global__ void __launch_bounds__(NT) hc_inject_kernel(bf16* hs, const bf16* out
   for (int s = 0; s < HC; s++) h[s * HID + c] = __float2bfloat16(bf(h[s * HID + c]) + rbf(ov * inj[r * HC + s]));
 }
 
+// pf082s (22 Dec; HC_FUSE): hc_inject followed by the next sublayer's hc_norm in one pass. One CTA per (row, stream) as
+// hc_norm; thread t owns columns t + i * NT as hc_norm does, adds the injection exactly as hc_inject (bf16 store), then
+// squares the stored bf16 value in the same order: hs and nrm come out bit-identical to the two kernels, and hs is read
+// once instead of twice.
+__global__ void __launch_bounds__(NT) hc_inject_norm_kernel(bf16* hs, const bf16* out, const float* inj, const float* w,
+                                                            bf16* nrm) {
+  __shared__ float red[NT / 32];
+  int r = blockIdx.x, s = blockIdx.y, t = threadIdx.x;
+  bf16* x = hs + (size_t)r * HCW + s * HID;
+  bf16* y = nrm + (size_t)r * HCW + s * HID;
+  const bf16* o = out + (size_t)r * HID;
+  const float g = inj[r * HC + s];
+  float v[PER], ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < PER; i++) {
+    const int c = t + i * NT;
+    const bf16 h = __float2bfloat16(bf(x[c]) + rbf(bf(o[c]) * g));
+    x[c] = h;
+    v[i] = bf(h);
+    ss += v[i] * v[i];
+  }
+  float inv = rsqrtf(bsum<NT>(ss, red) / HID + 1e-6f);
+#pragma unroll
+  for (int i = 0; i < PER; i++) {
+    int c = t + i * NT;
+    y[c] = __float2bfloat16(v[i] * inv * (1.f + w[s * HID + c]));
+  }
+}
+
 // warp per 32-block
 __global__ void quant_mx8_kernel(const bf16* x, int ldx, int K, fp8* q, uint8_t* sf, int nkt) {
   int r = blockIdx.y, kb = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -613,9 +642,69 @@ __global__ void __launch_bounds__(SEL_T) idx_score_kernel(StepDev sd, const bf16
   const float rs = rsqrtf((float)IDX_D);
   scores[(size_t)r * maxb + j] = idx_score(q, kb, rs);
 }
+// pf082s QSA_TILE=RT (prefill): one CTA scores RT rows x SEL_T blocks; each thread keeps its block's compressed key in
+// registers and scores it against every row of the tile (q rows in smem), so a chunk's rows share one read of the keys
+// instead of each row re-reading all ctx/4 of them. Per score the arithmetic is idx_score's, in the same order
+// (c ascending, e ascending, heads, then the ReLU sum), so every score has the same bits.
+__device__ __forceinline__ float idx_score_r(const float* q, const uint4* kr, float rs) {
+  float acc[IDX_H] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int c8 = 0; c8 < IDX_D / 8; c8++) {
+    const uint4 raw = kr[c8];
+    const bf16* kv = (const bf16*)&raw;
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+      float kf = bf(kv[e]);
+#pragma unroll
+      for (int h = 0; h < IDX_H; h++) acc[h] += q[h * IDX_D + c8 * 8 + e] * kf;
+    }
+  }
+  float s = 0.f;
+#pragma unroll
+  for (int h = 0; h < IDX_H; h++) s += fmaxf(acc[h], 0.f);
+  return s * rs;
+}
+template <int RT>
+__global__ void __launch_bounds__(SEL_T) idx_score_rows_kernel(StepDev sd, const bf16* iq, const bf16* cbk,
+                                                             float* scores, int maxb, int M) {
+  __shared__ float q[RT][IDX_H * IDX_D];
+  __shared__ int s_nb[RT], s_slot[RT];
+  const int ra = blockIdx.x * RT, t = threadIdx.x, j = blockIdx.y * SEL_T + t;
+  if (t < RT) {
+    const int r = ra + t;
+    int nb = 0, slot = -1;
+    if (r < M) {
+      nb = (sd.row_pos[r] + 1) / QSA_RATIO;
+      nb = nb <= QSA_TOPB ? 0 : min(nb, maxb);
+      slot = sd.seq_slot[sd.row_seq[r]];
+    }
+    s_nb[t] = nb, s_slot[t] = slot;
+  }
+  for (int i = t; i < RT * IDX_H * IDX_D; i += SEL_T) {
+    const int rr = i / (IDX_H * IDX_D), c = i % (IDX_H * IDX_D);
+    q[rr][c] = ra + rr < M ? bf(iq[(size_t)(ra + rr) * IDX_H * IDX_D + c]) : 0.f;
+  }
+  __syncthreads();
+  const float rs = rsqrtf((float)IDX_D);
+  uint4 kr[IDX_D / 8];
+  int kslot = -1;
+  for (int rr = 0; rr < RT; rr++) {
+    if (j >= s_nb[rr]) continue;
+    const int slot = s_slot[rr];
+    if (slot != kslot) {
+      const int* bt = sd.block_table + (size_t)slot * sd.max_pages;
+      const int p0 = j * QSA_RATIO;
+      const uint4* kb = (const uint4*)(cbk + ((size_t)bt[p0 / PAGE] * (PAGE / 4) + (p0 % PAGE) / 4) * IDX_D);
+#pragma unroll
+      for (int c8 = 0; c8 < IDX_D / 8; c8++) kr[c8] = kb[c8];
+      kslot = slot;
+    }
+    scores[(size_t)(ra + rr) * maxb + j] = idx_score_r(q[rr], kr, rs);
+  }
+}
 template <bool SCORE>
 __global__ void __launch_bounds__(SEL_T) idx_select_kernel(StepDev sd, const bf16* iq, const bf16* cbk, float* scores,
-                                                         int maxb, uint32_t* sel, int selw, int* nbr) {
+                                                         int maxb, uint32_t* sel, int selw, int* nbr, int wagg = 0) {
   extern __shared__ uint32_t sbits[];  // selw words
   __shared__ float q[IDX_H * IDX_D];
   __shared__ int hist[256];
@@ -651,6 +740,15 @@ __global__ void __launch_bounds__(SEL_T) idx_select_kernel(StepDev sd, const bf1
     hist[t] = 0;
     __syncthreads();
     uint32_t pref = (uint32_t)s_pref;
+    if (wagg) {  // pf082s QSA_SEL_WAGG: one atomic per distinct bin per warp (same counts, same selection)
+      for (int base = 0; base < nb; base += SEL_T) {
+        const int j = base + t;
+        const uint32_t ub = j < nb ? __float_as_uint(sc[j]) : 0u;
+        const int bin = (j < nb && (ub & hmask) == pref) ? (int)((ub >> shift) & 255) : -1;
+        const unsigned grp = __match_any_sync(~0u, bin);
+        if (bin >= 0 && (t & 31) == __ffs(grp) - 1) atomicAdd(&hist[bin], __popc(grp));
+      }
+    } else
     for (int j = t; j < nb; j += SEL_T) {
       uint32_t ub = __float_as_uint(sc[j]);
       if ((ub & hmask) == pref) atomicAdd(&hist[(ub >> shift) & 255], 1);
@@ -707,6 +805,9 @@ void k_hc_mix(const bf16* nrm, const bf16* up, const bf16* dn, int M, bf16* mixe
 }
 void k_hc_inject(bf16* hs, const bf16* out, const float* inj, int M, cudaStream_t st) {
   hc_inject_kernel<<<dim3(M, HID / NT), NT, 0, st>>>(hs, out, inj);
+}
+void k_hc_inject_norm(bf16* hs, const bf16* out, const float* inj, const float* w, int M, bf16* nrm, cudaStream_t st) {
+  hc_inject_norm_kernel<<<dim3(M, HC), NT, 0, st>>>(hs, out, inj, w, nrm);
 }
 void k_quant_mx8(const bf16* x, int ldx, int M, int K, fp8* q, uint8_t* sf, cudaStream_t st) {
   quant_mx8_kernel<<<dim3(cdiv(K / 32, 8), M), 256, 0, st>>>(x, ldx, K, q, sf, cdiv(K, 128));
@@ -768,11 +869,21 @@ void k_idx_compress(const StepDev& sd, const bf16* idxk, const bf16* ikn, bf16* 
 void k_idx_select(const StepDev& sd, const bf16* iq, const bf16* cbk, float* scores, int maxb, uint32_t* sel, int selw,
                   int* nbr, cudaStream_t st) {
   static const int split = env_int("QSA_SPLIT", 1);
-  if (split) {
+  // pf082s (21 Dec): both on by default: byte-identical to 0.8.1 (q4_check logits, 34,816 tokens, both sequences,
+  // pfB2); Qwen4 128k prefill 2,838 -> 2,972 tok/s. QSA_TILE=0 QSA_SEL_WAGG=0 restore 0.8.1's kernels.
+  static const int tile = env_int("QSA_TILE", 16);  // 0 off, else rows per score CTA (8 or 16), steps of >= 32 rows
+  static const int wagg = env_int("QSA_SEL_WAGG", 1);  // warp-aggregated radix histogram (same selection)
+  if (split && tile && sd.M >= 32) {
+    if (tile >= 16)
+      idx_score_rows_kernel<16><<<dim3(cdiv(sd.M, 16), cdiv(maxb, SEL_T)), SEL_T, 0, st>>>(sd, iq, cbk, scores, maxb, sd.M);
+    else
+      idx_score_rows_kernel<8><<<dim3(cdiv(sd.M, 8), cdiv(maxb, SEL_T)), SEL_T, 0, st>>>(sd, iq, cbk, scores, maxb, sd.M);
+    idx_select_kernel<false><<<sd.M, SEL_T, selw * 4, st>>>(sd, iq, cbk, scores, maxb, sel, selw, nbr, wagg);
+  } else if (split) {
     idx_score_kernel<<<dim3(sd.M, cdiv(maxb, SEL_T)), SEL_T, 0, st>>>(sd, iq, cbk, scores, maxb);
-    idx_select_kernel<false><<<sd.M, SEL_T, selw * 4, st>>>(sd, iq, cbk, scores, maxb, sel, selw, nbr);
+    idx_select_kernel<false><<<sd.M, SEL_T, selw * 4, st>>>(sd, iq, cbk, scores, maxb, sel, selw, nbr, wagg);
   } else {
-    idx_select_kernel<true><<<sd.M, SEL_T, selw * 4, st>>>(sd, iq, cbk, scores, maxb, sel, selw, nbr);
+    idx_select_kernel<true><<<sd.M, SEL_T, selw * 4, st>>>(sd, iq, cbk, scores, maxb, sel, selw, nbr, wagg);
   }
 }
 
@@ -875,6 +986,7 @@ void k_argmax_prob(const bf16* logits, int n, int V, int* am, float* prob, cudaS
 void k_w4a16_experts(const bf16* x, int M, const int* ids, const uint8_t* w13, const uint8_t* sf13, const float* ws13,
                      const uint8_t* w2, const uint8_t* sf2, const float* ws2, bf16* g1, bf16* y, cudaStream_t st) {
   if (!M) return;
+  if ((long)M * TOPK > 65535) DIE("w4a16 experts: %d rows x %d experts > the 65,535 grid.y limit", M, TOPK);
   w4a16_expert_kernel<HID, false><<<dim3(2 * MOE_I / 8, M * TOPK), 256, 0, st>>>(x, HID, ids, w13, sf13, ws13, 2 * MOE_I, g1);
   w4a16_expert_kernel<MOE_I, true><<<dim3(HID / 8, M * TOPK), 256, 0, st>>>(g1, 2 * MOE_I, ids, w2, sf2, ws2, HID, y);
 }

@@ -40,6 +40,12 @@ static int cmd_check(int argc, char** argv) {
   for (auto& s : seqs) maxT = std::max(maxT, (int)s.size());
   Model m;
   int chunkmax = mode == "prefill" ? maxT : mode == "decode" ? 1 : atoi(mode.c_str() + 5);
+  // CHECK_CHUNKS=c1,c2,... (lane pf082s, 22 Dec): explicit prefill step sizes (the last repeats) instead of the mode's
+  // chunk, for the PREFILL_TAIL KL leg (steps of PREFILL_BUSY + up to 128 rows)
+  std::vector<int> csz;
+  if (const char* e = getenv("CHECK_CHUNKS"))
+    for (const char* q = e; *q;) { csz.push_back(atoi(q)); while (*q && *q != ',') q++; if (*q) q++; }
+  for (int c : csz) chunkmax = std::max(chunkmax, c);
   m.load(argv[2], std::max(std::min(chunkmax, maxT), 64), std::max(std::min(env_int("KEEP", maxT), maxT), 64), 4,
          (size_t)4 << 30);
 #ifdef FN
@@ -56,8 +62,8 @@ static int cmd_check(int argc, char** argv) {
     StepHost hs;
     int chunk = mode == "prefill" ? T : mode == "decode" ? 1 : atoi(mode.c_str() + 5);
     int got = 0;
-    for (int p = 0; p < T; p += chunk) {
-      int n = std::min(chunk, T - p);
+    for (int p = 0, n = 0, si = 0; p < T; p += n, si++) {
+      n = std::min(csz.empty() ? chunk : csz[std::min(si, (int)csz.size() - 1)], T - p);
       hs.clear();
       hs.add(0, p, s.data() + p, n, 0);
       for (int r = std::max(p, first); r < p + n; r++) hs.logit_rows.push_back(r - p);
@@ -109,8 +115,17 @@ static int cmd_bench(int argc, char** argv) {
   // BENCH_T=<n>: n rows per sequence per step as a verify block (seq_spec=1, logits for every row), like DFlash2.
   const int nopf = env_int("BENCH_NOPF", 0), bt = std::max(1, env_int("BENCH_T", 1));
   auto t0 = std::chrono::steady_clock::now();
+  // BENCH_TOKS=<file> (lane pf082s, 22 Dec; IDEAS #104: prefill profiles on real text): every sequence's prompt is the
+  // file's longest line (must hold ctx + steps + 8 tokens), not random ids. QSA's key selection depends on the text.
+  std::vector<int> real;
+  if (const char* bt_file = getenv("BENCH_TOKS"); bt_file && *bt_file) {
+    for (auto& s : read_toks(bt_file))
+      if (s.size() > real.size()) real = s;
+    if ((int)real.size() < (int)toks.size()) DIE("BENCH_TOKS: longest line has %zu tokens < %zu", real.size(), toks.size());
+  }
   for (int b = 0; b < maxB && !nopf; b++) {
-    for (auto& t : toks) t = rng() % 150000;
+    if (!real.empty()) std::copy(real.begin(), real.begin() + toks.size(), toks.begin());
+    else for (auto& t : toks) t = rng() % 150000;
     for (int p = 0; p < ctx; p += chunk) {
       hs.clear();
       hs.add(b, p, toks.data() + p, std::min(chunk, ctx - p), 1);

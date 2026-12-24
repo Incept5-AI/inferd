@@ -71,7 +71,10 @@ int main(int argc, char** argv) {
   // and the GEMMs per row), so this only changes how fast a prefill goes when nobody waits for a token: the routed
   // experts' weights are read once per step, so 4x the rows read them a quarter as often (Spark 8k: +43% with
   // NC_XMMA_MT=4). With decoders in the round the budget stays prefill_rows, so their tokens do not wait longer.
-  const int pf_idle = std::max(pf_rows, knob::i(KN::NC_PF_IDLE));
+  // Auto (-1, lane pf082m): 8192 on Macs with 192 GB or more (Mac Studio class), where its ~5.7 GiB of scratch is noise
+  // (Nano served +7-10%); 2048 elsewhere
+  const int pf_req = knob::i(KN::NC_PF_IDLE);
+  const int pf_idle = std::max(pf_rows, pf_req >= 0 ? pf_req : (unsigned long long)sysconf(_SC_PHYS_PAGES) * (unsigned long long)sysconf(_SC_PAGE_SIZE) >= 192ull << 30 ? 8192 : 2048);
   // MTP drafting (lane nemochonk, 17 Dec): depth 1..3 with the checkpoint's MTP head, single user only (max_running 1),
   // greedy requests without logits processing; verify in one step, GDP state rollback from the verify tapes.
   const int mtp_k = argc > 6 ? atoi(argv[6]) : 0;

@@ -165,7 +165,16 @@ int main(int argc, char** argv) {
     const double pf8_in_model = q.lin.pf8_bytes / gib;  // copies made at construction (PF8=1 forced)
     // The drafter (src/spec/make.h): Flash-Next's MTP head or DFlash2 (DRAFT), behind spec::Drafter; it sizes the
     // verify scratch now, before the KV pool. `drafter` is its block-drafter view (the SSD tier's identity and rings).
-    std::unique_ptr<spec::Drafter> draft = spec::make_drafter(g, m, max_running);
+    // DRAFT_KV_CTX (lane pf082m): every buffer the drafter and its verify scratch allocate is tracked, so the start can
+    // drop a DFlash2 drafter below if the KV pool it leaves would not hold max_running x DRAFT_KV_CTX tokens.
+    std::vector<id<MTLBuffer>> draft_bufs;
+    g.track = &draft_bufs;
+    const double before_draft = g.dev.currentAllocatedSize / (double)(1ull << 30);
+    // Its own autorelease pool: the command buffers it commits at load (flips, ring zeroing) are autoreleased and retain
+    // every buffer they bound until their pool drains; inside main's pool a dropped drafter kept ~0.3 GiB (M6, b16).
+    std::unique_ptr<spec::Drafter> draft;
+    @autoreleasepool { draft = spec::make_drafter(g, m, max_running); }
+    g.track = nullptr;
     spec::BlockDrafter* drafter = draft ? draft->as_block() : nullptr;
     const double budget = g.dev.recommendedMaxWorkingSetSize / gib;
     // The Neural Engine split's surfaces and the ANE service's own buffers are outside Metal's count (ANE_MARGIN_GIB,
@@ -237,6 +246,34 @@ int main(int argc, char** argv) {
       if (q.lin.pf8_on > 0) q.lin.pf8_prepare(q.lin.pf8_list);
     }
     q.log_gemm_paths();
+    // DRAFT_KV_CTX (lane pf082m, 21 Dec): with an auto-sized pool, drop a DFlash2 drafter when the pool left with it
+    // would hold fewer than max_running x DRAFT_KV_CTX tokens (run.sh passes the agents' context). On the 32 GB M6 the
+    // drafter's ~0.7 GiB cut the pool below the agents' contexts at 4 x 16k / 8 x 8k (quick64 70.6 / 58.2 tok/s against
+    // 88.4 / 88.1 without it) while it won where they fit (4 x 8k 143.3 vs 85.6); run.sh's own estimate was 0.1-0.15 GiB
+    // off, too coarse for cells 0.03 GiB apart, so the decision is made here on the allocator's numbers.
+    if (const int dctx = (int)knob::i(KN::DRAFT_KV_CTX); dctx > 0 && auto_kv && !elastic && dynamic_cast<DFlash2*>(draft.get())) {
+      const double used_with = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;
+      const double cost = used_with - (before_draft - n_blocks * (double)block_bytes / gib);
+      const double have = std::floor((budget - used_with - margin) * gib / block_bytes) * KV_BLOCK;
+      const double need = (double)max_running * ((dctx + KV_BLOCK - 1) / KV_BLOCK) * KV_BLOCK;
+      if (have < need) {
+        if (!m.disable_spec()) {
+          printf("inferd: DRAFT_KV_CTX: the pool with the drafter holds %.0f tokens, below %d x %d, but this model cannot "
+                 "drop its drafter here; kept\n", have, max_running, dctx);
+        } else {
+          draft.reset();
+          drafter = nullptr;
+          for (id<MTLBuffer> b : draft_bufs) g.release(b);
+          draft_bufs.clear();
+          printf("inferd: drafter: dropped (DRAFT_KV_CTX): with it the KV pool would hold %.0f tokens, below %d sequences x "
+                 "%d; it cost %.2f GiB, now %.2f GiB allocated\n", have, max_running, dctx, cost,
+                 g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib);
+        }
+      } else {
+        printf("inferd: DRAFT_KV_CTX: the KV pool with the drafter holds %.0f tokens >= %d x %d: kept\n", have, max_running, dctx);
+      }
+    }
+    draft_bufs.clear();
     const double used = g.dev.currentAllocatedSize / gib - n_blocks * (double)block_bytes / gib;
     // With bf16 KV (the exact preset's default), 8-bit KV holds about twice the tokens in the same memory.
     // The hint goes on every message about KV room while the preset (not the user or a model rule) chose bf16.

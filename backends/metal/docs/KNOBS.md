@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 661 knobs: 53 same-bits, 112 bit-changing, 266 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 84 experimental, 146 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 691 knobs: 53 same-bits, 119 bit-changing, 282 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 147 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -15,6 +15,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `W4A8` | 0 | 0 | 1 | 0 | bit-changing | all | OPT-IN, not in any preset (21 Nov; user, 29 Nov: fast stays clean): int8 activations x 4/8-bit weights for 3..W4A8_MAX rows (weights flipped at load; QA8 / MOE_QA8 / PF8 need it). FAILS our D10 gate on every dense Qwen m... |
 | `QA8` | 0 | 0 | -1 | 0 | bit-changing | all | OPT-IN, not in any preset: int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows; needs W4A8=1): 1 force, -1 where it applies (NAX, not Flash-Next, not with PF8=1), 0 off. FAILS D10 on the 27B (with W4A8,... |
 | `PF8` | 0 | 0 | -1 | 0 | bit-changing | all | OPT-IN, never automatic since 21 Nov: rotated int8 prefill GEMM with int8 weight copies (needs W4A8=1): 1 force, -1 the old room rule (server: by KV room, off where QA8 is on, off for Flash-Next; tools: NAX and a >= 40 G... |
+| `QA8_W8` | 0 | 1 | 0* | 0 | bit-changing | all | In `fast` for Qwen4-35B-A3B only (lane pf082m; other models: only when set by the user): prefill GEMMs of >= QA8_MIN rows on 8-bit weights (Qwen4-35B-A3B's dense linears) as int8 activations x the 8-bit codes (qa8_gemm W... |
 | `MOE_QA8` | 0 | 0 | 1 | 0 | bit-changing | qwen moe, flash-next | OPT-IN: int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows (needs QA8 on). Cost: 35B dKL +0.0004 / +0.0019, not significant (Studio P0) |
 | `ANE_UNITS` | 0 | 0 | -1 | -2 | bit-changing | qwen dense | OPT-IN since 21 Nov: FFN units split onto the Neural Engine during prefill (fp16 there, rotated W8A8): N units, -2 = the `ane` preset's rule (27B: 32 on <= 12-core NAX GPUs, else 0), -1 = the old machine rule (26 on M4 /... |
 | `INK_W8` | 0 | 2 | 0* | 0 | bit-changing | inkling | Inkling 2 Mini: 8-bit copies (symmetric int8, half scale per 64) for decode / verify steps: 1 attention projections, 2 head, 3 both. M6 B=1 2k decode 23.4 -> 25.0 tok/s with 2 (`fast`), 30.9 with 3 (16k 21.4 -> 22.7 / 27... |
@@ -22,7 +23,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (112)
+## correctness (119)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -34,6 +35,12 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FUSE_A8` | bit-changing | all | 3 | 3 | 3 | 3 | fuse the W4A8 activation quantisation: 0 off, 1 silu_mul_a8, 3 also rmsnorm_a8 |
 | `QA8` | bit-changing | all | 0 | 0 | 0 | -1 | OPT-IN, not in any preset: int8-activation prefill GEMM on packed 4-bit weights (>= QA8_MIN rows; needs W4A8=1): 1 force, -1 where it applies (NAX, not Flash-Next, not with PF8=1), 0 off. FAILS D10 on the 27B (with W4A8, see W4A8). Cost: 27B dKL +0.013-0.016; 4B / 9B 4-bit fail D10 (x2.5-3.0); Gemma... |
 | `PF8` | bit-changing | all | 0 | 0 | 0 | -1 | OPT-IN, never automatic since 21 Nov: rotated int8 prefill GEMM with int8 weight copies (needs W4A8=1): 1 force, -1 the old room rule (server: by KV room, off where QA8 is on, off for Flash-Next; tools: NAX and a >= 40 GiB budget), 0 off. Cost: 9B 8-bit fails D10 (median x3.3, M5 Pro). Gain: prefill... |
+| `GG_WH` | bit-changing | all | 0 | 0 | 0 | 0 | EXPERIMENT (lane pf082m): GGUF_NATIVE Q4_K / Q5_K expert GEMMs (gg_gqmm_nax) of >= this many gathered rows stage the weights dequantised to half (w = a * code - b, rounded) and run one matmul per K slice with no per-run fp32 epilogue, as Splash's and llama.cpp's staged tiles do; 0 = off. Changes bit... |
+| `GG_A8` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN (lane pf082m): GGUF_NATIVE expert GEMMs (gg_gqmm_nax) of >= this many gathered rows take int8 activations (one scale per row per 32 values, quantised while staged) on the integer tensor path; 0 = off. Not in any preset until it passes D10 |
+| `QA8_W8` | bit-changing | all | 0* | 0 | 1 | 0* | In `fast` for Qwen4-35B-A3B only (lane pf082m; other models: only when set by the user): prefill GEMMs of >= QA8_MIN rows on 8-bit weights (Qwen4-35B-A3B's dense linears) as int8 activations x the 8-bit codes (qa8_gemm W8; one activation scale per row per 64-group). Cost (D10 vs the build's exact du... |
+| `QA8_G32` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN (lane pf082m): QA8 / QA8_W8 quantise activations with two int8 scales per 64-group (codes 0-7 and 8-15 of each 16-run) instead of one. Not in any preset until it passes D10 |
+| `QA8_SKIP` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN search knob (lane pf082m): linears kept on bf16 activations where QA8 would take them, a mask: 1 in_proj (qkv / GDN in), 2 out_proj, 4 gate_up, 8 down, 16 lm_head; 0 none |
+| `QA8_SKIP_EDGE` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN search knob (lane pf082m): the first and last N layers keep bf16 activations everywhere under QA8; 0 none |
 | `MOE_QA8` | bit-changing | qwen moe, flash-next | 0 | 0 | 0 | 1 | OPT-IN: int8 activations for routed experts (QA8G) from MOE_QA8_MIN rows (needs QA8 on). Cost: 35B dKL +0.0004 / +0.0019, not significant (Studio P0) |
 | `STATE_BF16` | bit-changing | all | 0 | 0 | 0 | 0 | GDN recurrent state in bf16 instead of fp32 (not lossless) |
 | `ANE_UNITS` | bit-changing | qwen dense | 0 | 0 | 0 | -1 | OPT-IN since 21 Nov: FFN units split onto the Neural Engine during prefill (fp16 there, rotated W8A8): N units, -2 = the `ane` preset's rule (27B: 32 on <= 12-core NAX GPUs, else 0), -1 = the old machine rule (26 on M4 / M4 Pro <= 20 cores without NAX, 20 on the 96 GB 30-core M3 Max 27B, 0 elsewhere... |
@@ -135,17 +142,27 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_MOE_PERPAIR` | bit-changing | all | 0 | 0 | 0 | 0 | NemoChonk: 1 = routed experts per pair everywhere (no grouping); same bits |
 | `NC_ROW_MAX` | bit-changing | all | 16 | 16 | 16 | 16 | NemoChonk (Mac): bf16 linears of 9..N-row steps on the fixed-order row kernel instead of MLX's GEMM (D16 reorder, KL-gated). B=16 254 -> 282 tok/s; 8 = the old route |
 | `NC_SORT_MIN` | bit-changing | all | 17 | 17 | 17 | 17 | NemoChonk (Mac, NAX): steps of >= N rows run routed experts sorted by expert on MLX's gather_qmm (D16 reorder, KL-gated); 4k prefill 1,125 -> 2,919 tok/s |
+| `NC_GDP_CHUNK` | bit-changing | all | 0 | 0 | 0 | 0 | NemoChonk (Mac): prefill GDP scan (steps of >= 32 rows, no tape) in the chunked WY form (nc_gdpc_prep: every chunk in parallel; nc_gdpc_scan: chunks in order); value TC * 10 + RS (TC 4 / 8 tokens a chunk, RS 1 / 2 / 4 threadgroups over the value rows), 0 = nc_gdp_scan. A REORDER: D16-gated, opt-in u... |
 | `NC_FUSE` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Mac): fuse each wide-residual write with the next reads; same bits |
 | `NC_MOE_MMA` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Spark): prefill-row routed experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in another order; a reorder, KL-gated). 0 = per-pair GEMV |
 | `NC_MOE_MMA_DECODE_MIN` | bit-changing | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): a step whose decode rows carry at least this many expert pairs (160 = 16 decoders) runs them on the tensor-core experts too (k_xmma: a reorder, through the formal D10 gate 18 Dec; never in a verify step); 0 = decode rows always on the per-pair arithmetic |
 
-## perf (275)
+## perf (291)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
+| `GG_DEC_OLD` | bit-changing? | all | 0 | 0 | 0 | 0 | A/B only (lane pf082m): GGUF_NATIVE expert GEMMs with the old staging decode (codes through half, IQ4_XS codebook in fp32) instead of int8 codes straight from the blocks; the same codes, scales and bits |
+| `GG_LIVE` | bit-changing? | all | 1 | 1 | 1 | 1 | GGUF_NATIVE 32-row expert tiles (gg_gqmm_nax) that hold <= 16 live rows run as 16-row matmuls (Splash's live-row tiles; lane pf082m, 22 Dec): same bits (served --ref MATCH on Q4_K_M and IQ4_XS), +2.6-4.8% prefill (M6 IQ4_XS 16k 1,361 -> 1,400 GPU tok/s); 0 = every tile 32 rows |
+| `GG_SG` | bit-changing? | all | 0 | 0 | 0 | 0 | EXPERIMENT (lane pf082m): GGUF_NATIVE expert GEMMs on per-simdgroup staged tiles (each simdgroup decodes its own 32 columns' int8 codes into its own double-buffered stage, activations read from device memory: Splash's layout in the exact arithmetic); byte-compare before any default |
+| `GG_PF` | bit-changing? | all | 0 | 0 | 0 | 0 | EXPERIMENT (lane pf082m): GGUF_NATIVE 32-row expert GEMMs load the next K slice's raw Q4_K / Q5_K / IQ4_XS bytes into registers before the current slice's matmuls (Splash's payload prefetch) and decode them from there: the same bytes and expressions; byte-compare before any default |
+| `GG_LIVE64` | bit-changing? | all | 16 | 16 | 16 | 16 | GGUF_NATIVE expert GEMMs (NAX GPUs) on 64-row tiles from this many rows an expert (mean; 0 = off), overriding GGUF_NATIVE_NAX=32, with GG_LIVE's live-row dispatch (16 / 32 / 64-row matmuls): each expert's weights read once for up to 64 rows. Same bits (byte-compared at chunks 1-1536 and B = 1 / 16).... |
+| `GG_NOGATHER` | bit-changing? | all | 1 | 1 | 1 | 1 | GGUF_NATIVE expert gate/up GEMMs on NAX GPUs read the token rows in place through the sorted row map (no moe_gather copy); other paths gather first as before. Same rows and arithmetic, byte-compared |
+| `GG_LIVE128` | bit-changing? | all | 0 | 0 | 0 | 0 | EXPERIMENT (lane pf082m): GGUF_NATIVE Q4_K / Q5_K / IQ4_XS expert GEMMs on 128 x 128 tiles from this many rows an expert (mean; 0 = off) where GG_LIVE64 picked 64, live-row ladder 16 / 32 / 64 / 128 (2,048-row prefill steps). Same bits expected; byte legs decide |
+| `HC_INJN_REG` | bit-changing? | flash-next | 0 | 0 | 0 | 0 | EXPERIMENT (lane pf082m): Qwen4 prefill hc_inject_norm keeps each thread's updated stream values in registers for the normalised store (one read of the stream instead of two); same values and arithmetic, byte legs decide |
+| `QA8_W8_Q1` | bit-changing? | all | 0 | 0 | 0 | 0 | QA8_W8: the older 2-values-a-lane activation quantiser (A/B only: the same bytes as the default 8-values-a-lane one) |
 | `LOAD_PREFETCH` | bit-changing? | all | 3 | 3 | 3 | 3 | converted loads (LOAD_QUANT): worker threads converting linears ahead of the loader (read + dequantise + quantise overlap the GPU copies); 0 = convert on the loader's thread. Same bytes either way (weights_test --hash) |
 | `LOAD_PREFETCH_GIB` | bit-changing? | all | 4 | 4 | 4 | 4 | converted loads: most converted-but-unread output the prefetch workers may hold (GiB) |
-| `GGUF_NATIVE_NAX` | bit-changing? | all | 1 | 1 | 1 | 1 | GGUF_NATIVE prefill (steps over GGUF_NATIVE_ROWS rows) on GPUs with neural accelerators: 1 (auto) = gg_gqmm_nax with 32-row tiles when the step averages >= 4 rows an expert, else 16 (64 from 16 rows before q4opt, 19 Dec); 16 / 32 / 64 = that tile; 0 = gg_gqmm (fp32 simdgroup tiles, any GPU). The sto... |
+| `GGUF_NATIVE_NAX` | bit-changing? | all | 1 | 1 | 1 | 1 | GGUF_NATIVE prefill (steps over GGUF_NATIVE_ROWS rows) on GPUs with neural accelerators: 1 (auto) = gg_gqmm_nax with 64-row tiles when the step averages >= 64 rows an expert (GGUF types; NVFP4 from 16), 32 from 4, else 16 (64 from 16 rows before q4opt, 19 Dec; 64 from 64 since pf082m, 21 Dec); 16 / ... |
 | `GGUF_NATIVE_UROWS` | bit-changing? | all | 0 | 0 | 0 | 0 | GGUF_NATIVE (default 0 = off: slower than the sorted NAX GEMM's 16-row tiles on both machines, 16-64 rows: Studio 25.6 / 41.1 / 71.4 ms against 22.4 / 28.2 / 36.6, M6 79.8 / 138.1 / 254.6 against 69.3 / 103.3 / 154.1, ggf-bench-*-12 runs 1435 / 1436): steps over GGUF_NATIVE_ROWS and up to this many ... |
 | `NVFP4_ROWHDR` | bit-changing? | all | 0 | 0 | 0 | 0 | NVFP4 routed experts read natively (ModelOpt checkpoints, Basalt packs): 0 (default since 17 Dec, lane basalt) = type-101 rows; 1 = type-100 rows, each with a 16-byte header holding its weight_scale_2; type-101 = rows without the header and the scales in one fp32 table per stack (one entry per exper... |
 | `GGUF_NAX_REG` | bit-changing? | all | 1* | 1* | 1* | 1* | GGUF_NATIVE prefill on NAX GPUs (gg_gqmm_nax): the epilogue's per-element index lists sized to the tile's destination capacity with unrolled loops (registers), instead of 128-entry arrays with runtime-bounded loops (stack memory). Same arithmetic, same bits (q4opt, 19 Dec) [default: 1 (q4opt, 19 Dec... |
@@ -322,7 +339,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MTP_K` | bit-changing? | flash-next, qwen4-35b | 3* | 3* | 3* | 3* | MTP drafts per cycle [default: 3; 1 for Qwen4-35B-A3B on NAX GPUs under 40 cores (q4opt, 19 Dec)] |
 | `MTP_MAX_DEC` | bit-changing? | flash-next, qwen4-35b | -1* | -1* | -1* | -1* | MTP: above this many decoding sequences, decode without drafts (0 = no limit) [default: -1: the drafter's default (Qwen4-35B-A3B 4, else 0)] |
 | `MTP_WIDE` | bit-changing? | flash-next, qwen4-35b | 96 | 96 | 96 | 96 | above this many decoders Flash-Next verifies 3 rows |
-| `MTP_CTX_SKIP` | bit-changing? | flash-next, qwen4-35b | -1* | -1* | -1* | -1* | MTP: skip the head's context pass in pure decode steps above MTP_MAX_DEC decoders (no drafts there; 2: also every step with prompt rows and no verify rows, a timing diagnostic); the head's KV and saved hidden go stale for those positions, so later drafts accept less (outputs unchanged: every draft i... |
+| `MTP_CTX_SKIP` | bit-changing? | flash-next, qwen4-35b | -1* | -1* | -1* | -1* | MTP: skip the head's context pass in pure decode steps above MTP_MAX_DEC decoders (no drafts there; 2: also every step with prompt rows and no verify rows, a timing diagnostic; 3 (pf082m): only prompt steps whose every sequence is a chunk short of its prompt's end, so the prompt's last chunk keeps i... |
+| `DRAFT_KV_CTX` | bit-changing? | qwen dense (dflash2) | 0 | 0 | 0 | 0 | inferd (auto KV pool): drop a DFlash2 drafter at start when the pool left with it would hold fewer than max_running x this many tokens (run.sh sets it for Qwen4-35B-A3B on 32 GB Macs from --agent-context); 0 = off |
 | `SPEC_AUTO` | bit-changing? | qwen dense (dflash2) | 1 | 1 | 1 | 1 | self-tuning draft block per load regime |
 | `SPEC_TUNE` | bit-changing? | qwen dense (dflash2) | 0 | 0 | 0 | 0 | SPEC_AUTO's block tuner: 0 = auto by machine (the default since 28 Nov, user decision; the start-up line prints the resolved mode) (q27-gap3 26 Nov): 3 with SPEC_TUNE_WIDE and SPEC_TUNE_WIDE_Q 0.9 (unless set) for a dense DFlash2 target on a NAX GPU of at most 40 cores (M5 Pro 8 x 16k +5.0% over mod... |
 | `SPEC_TUNE_PROBE` | bit-changing? | qwen dense (dflash2) | 8 | 8 | 8 | 8 | SPEC_TUNE=2: probe a non-best block every this many steps of a regime (0 never); SPEC_TUNE=3: re-measure a close contender every 2x this many steps |
@@ -390,6 +408,10 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_ENGRAM_ASYNC` | same-bits | deepseek | 1 | 1 | 1 | 1 | DeepSeek Engram (default since 22 Nov, eg1: bit-identical, 16k prose decode 40.3 -> 42.3 tok/s): a decode / verify step's row reads run in the background, each Engram layer (1, 14) waiting for its rows just before it is encoded (the same rows: same bits) |
 | `DS_ENGRAM_MMAP` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek Engram rows by memcpy from a mapping instead of pread |
 | `DS_ENGRAM_RESIDENT` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek Engram tables held in host memory |
+| `DS_X3_BN` | bit-changing? | deepseek | 64 | 64 | 64 | 64 | EXPERIMENT (lane pf082m): DeepSeek EXL3 experts, prefill strip width on NAX GPUs: 64 (x3_mm64n) or 128 (x3_mm64w: each stage's rows staged once per 128 columns; the same 32 x 16 x 64 matmuls in the same order). Byte legs decide |
+| `DS_X3_XDEV` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek EXL3 experts, prefill on NAX GPUs: x3_mm64d, the activations read by matmul2d from device memory (no staging, no threadgroup barriers), the same 32 x 16 x 64 matmuls; 0 = x3_mm64n (staged). Byte-identical (pf082m b35 legs) |
+| `DS_X3_GLU` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek EXL3 experts, prefill: the gate / up x3_had_out, the swiglu and the down x3_had_in in one kernel (x3_glu_had), the same arithmetic in the same order; costs RK x I x 4 bytes of partials; 0 = the four kernels. Byte-identical (pf082m b31 legs) |
+| `DS_X3_BM` | bit-changing? | deepseek | 64 | 64 | 64 | 64 | EXPERIMENT (lane pf082m): DeepSeek EXL3 experts, prefill tile height on NAX GPUs: 64 (x3_mm64n) or 128 (x3_mm128n: each expert's trellis decode shared by up to 128 rows; the same 32-row matmuls, same bits). Pays with larger steps (DS_STEP 4096) |
 | `DS_X3_NAX` | bit-changing? | deepseek | 1 | 1 | 1 | 1 | DeepSeek EXL3 experts: prefill tiles on the neural accelerators (matmul2d, x3_mm64n) on NAX GPUs; 0 = 8x8 simdgroup matrices (x3_mm64) |
 | `DS_X3_SORT_ROWS` | bit-changing? | deepseek | 8 | 8 | 8 | 8 | DeepSeek EXL3 experts: decode-sized steps of at least this many rows group their (row, expert) pairs by expert (8-row tiles: an expert's tiles decoded once for all its rows) instead of one tile per pair. Default 8 (ds-256 bench, M5 Ultra, GPU ms a projection: 48 pairs 1.19 -> 0.75, 96 1.33 -> 1.26, ... |
 | `DS_NO_PREFETCH` | same-bits | deepseek | 0 | 0 | 0 | 0 | DeepSeek server: no Engram prefetch of the next chunk |
@@ -406,16 +428,18 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `Q4_BLOCK_CAP` | bit-changing? | all | 8 | 8 | 8 | 8 | DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec) |
 | `NC_GROUP_MAX` | bit-changing? | all | 2 | 2 | 2 | 2 | NemoChonk (Mac): group decode rows' experts (ds_xqmv) only in steps of <= this many grouped rows; same bits. +6% one row, -5% at 4-32 agents |
 | `NC_SORT_NAX` | bit-changing? | all | 1 | 1 | 1 | 1 | NC_SORT_MIN path: 1 NAX gather_qmm, 0 MLX's simdgroup-matrix gather_qmm (slower) |
+| `NC_GDP_BLK` | bit-changing? | all | 108* | 108* | 108* | 108* | NemoChonk (Mac): prefill GDP scan (steps of >= 32 rows, no tape) on nc_gdp_scan_blk: inputs staged TB tokens at a time, the 64 value rows split over RS threadgroups; value RS * 100 + TB (RS 1/2/4/8, TB 8: the staging fits 32 KB of threadgroup memory), 0 = nc_gdp_scan; same bits (lane pf082m). Defaul... |
 | `NC_HEAT` | bit-changing? | all | 200000 | 200000 | 200000 | 200000 | nc_server / nc_test bench (Mac): a spinning kernel on a second queue (N iterations a dispatch) while a request round ran in the last 50 ms, so the GPU clock stays up between light steps; same bits; 0 off. Default 200000 in nc_server (nc_test bench: opt-in). the 512 GB Mac Studio, one-row decode, wal... |
 | `NC_MOE_MMA_MIN` | bit-changing? | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): the fewest prefill-row expert pairs in a step that use NC_MOE_MMA |
 | `NC_SKINNY_MAX` | bit-changing? | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, opt-in): bf16 linears of 9..N-row steps on gemm_bf16_skinny (weights streamed once, split-K tensor cores; a reorder, +2-8% benchb); 0 = off |
+| `NC_SEL_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk sparse-attention prefill (nc_attn_sel) runs 2 / 4 / 8 heads a threadgroup (0 or 1 = one a threadgroup, the 0.8.1 kernel), loading each selected K / V row once for all of them (MQA); per head the same arithmetic in the same order: same bits (pf082m, 22 Dec: pfprof 32k +8.6% Nano, +8.8% Flas... |
 | `NC_IX_TILE` | bit-changing? | all | 1 | 1 | 1 | 1 | NemoChonk (Mac + Spark): tiled DSA indexer scoring (Mac nc_ix_score_t, Spark k_ix_score_t: each key read once per 16 rows; k_ix_score's arithmetic spelled out, byte-identical since 19 Dec); 0 = k_ix_score. 128k prefill with NC_IX_RADIX: 618 -> 872 tok/s (nc_check bench, DGX Spark) |
 | `NC_IX_RADIX` | bit-changing? | all | 1 | 1 | 1 | 1 | NemoChonk (Mac + Spark): the DSA indexer's top-k threshold by an 8-bit radix select (4 passes over a row's scores instead of 32 bisection passes); the same threshold and keys; 0 = bisection |
 | `NC_XMMA_MT` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): k_xmma tiles of 16 x N pairs of one expert (1, 2 or 4); each dequantised weight slice serves N row groups; every row's mma sequence unchanged |
 | `NC_ATTN_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block) |
 | `NC_SNAP_SYS` | bit-changing? | all | 4096 | 4096 | 4096 | 4096 | nc_server (NemoChonk): a leading system prompt of >= N tokens gets a prefill chunk boundary and a state snapshot at its end, so a prompt with the same system prompt and a different question (a document pack after its warm) resumes there; slots holding one are reused last; no snapshot when the chunk ... |
 | `NC_PF_SHORT` | bit-changing? | all | 32768 | 32768 | 32768 | 32768 | nc_server (NemoChonk): requests with at most N prompt tokens left to prefill take a round's prefill budget first, fewest left first; longer ones follow in arrival order (host only: same bits per request; one request alone is unchanged). 0 = arrival order for all (0.8.0) |
-| `NC_PF_IDLE` | bit-changing? | all | 2048 | 2048 | 2048 | 2048 | nc_server (NemoChonk): prefill rows in a round with no request decoding (larger chunks read the routed experts' weights fewer times; rows compute the same in any chunk size); 0 = prefill_rows |
+| `NC_PF_IDLE` | bit-changing? | all | -1* | -1* | -1* | -1* | nc_server (NemoChonk): prefill rows in a round with no request decoding (larger chunks read the routed experts' weights fewer times; rows compute the same in any chunk size); 0 = prefill_rows. 8192 costs ~5.7 GiB more scratch on Nano (59.5 -> 65.2 GiB allocated) for +7-10% served prefill on a Mac St... |
 | `NC_PF_FLOOR` | bit-changing? | all | 128 | 128 | 128 | 128 | nc_server (NemoChonk), NC_PF_SHORT: the oldest longer prefill still gets this many rows a round while short ones go first (no starvation) |
 | `NC_KEEPALIVE_S` | bit-changing? | all | 30 | 30 | 30 | 30 | nc_server (NemoChonk): a request still prefilling gets a keepalive event every N s, so the front end's INFERD_EVENT_TIMEOUT never abandons a long cold prompt; 0 = none (0.8.0) |
 
@@ -431,7 +455,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `DS_DSPARK_DUMP` | bit-changing? | deepseek | - | - | - | - | DeepSeek V4.1 DSpark: write every ingest's taps and every draft's candidates, logits and head rows to this file (offline reference check, tools/ds_dspark_ref.py; no effect on output) |
 | `INFERD_HOME` | same-bits | all | - | - | - | - | install directory: build/core.metallib is read from here (default .) |
 | `INFERD_NOCACHE` | same-bits | all | 1 | 1 | 1 | 1 | read the checkpoint past the file cache (aligned reads); 0 caches (warns when > 25% of RAM or > 50% of free memory) |
-| `INFERD_PRESET` | same-bits | all | - | - | - | - | quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ; Inkling INK_W8=2; DeepSeek DS_REPLAY=1), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only) |
+| `INFERD_PRESET` | same-bits | all | - | - | - | - | quality preset: exact (the default), fast (exact + KV8 + ATTN_IQ; Inkling INK_W8=2; DeepSeek DS_REPLAY=1; Qwen4-35B-A3B QA8_W8=1), ane (exact + the 32-unit Neural Engine FFN split in prefill, an approximation) or legacy (the pre-21-Nov defaults, comparisons only) |
 | `INFERD_MAX_LINE_MIB` | same-bits | all | 0* | 0* | 0* | 0* | largest request line (MiB) [default: a max_ctx prompt as image rows when there is a tower, 64..4096] |
 | `INFERD_INBOX_MIB` | same-bits | all | 0* | 0* | 0* | 0* | bytes queued from one client (MiB): parsed requests, 128 B a token [default: max(512, INFERD_MAX_LINE_MIB's default, running sequences x max_ctx x 128 B)] |
 | `INFERD_OUT_MIB` | same-bits | all | 64 | 64 | 64 | 64 | bytes queued to one client before it is dropped (MiB) |
@@ -468,10 +492,11 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
 
-## debug (46)
+## debug (48)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
+| `GG_DIAG` | experimental | all | 0 | 0 | 0 | 0 | Timing only (lane pf082m), wrong outputs: GGUF_NATIVE 32-row expert GEMMs with 1 = only the first K slice's weights decoded, 2 = no matmuls; splits gqmm time into decode, matmul and staging |
 | `LOOP_STATS` | experimental | all | 0 | 0 | 0 | 0 | LOOP: per step, the relative change of the core's exit state between passes (\|\|s_p - s_{p-1}\|\| / \|\|s_{p-1}\|\|, every row) into a host-readable buffer (decode_test / research tools) |
 | `INK_ARGMAX_CHECK` | experimental | inkling | 0 | 0 | 0 | 0 | ink_server: copy every row's logits to the host and abort if the GPU greedy pick (ink_argmax) differs from the host scan (testing). Read in tools/ink_server.mm |
 | `INK_SPLIT_ONLY` | experimental | inkling | 0 | 0 | 0 | 0 | Inkling 2 Mini: every sequence on the split-K attention, also chunks of 16+ rows (testing; other bits than the tiled route). Read in models/inkling/model.h |
@@ -482,6 +507,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NAX_ON_NONAX` | experimental | all | 0 | 0 | 0 | 0 | allow MLX-NAX kernels on a GPU without neural accelerators (wrong results; experiments only) |
 | `DS_ROWS_TCHK` | experimental | deepseek | 0 | 0 | 0 | 0 | DeepSeek V4.1 DS_ROWS_T diagnostic: every tile call also runs the reference row kernel into a scratch and counts differing bytes on the GPU (ds_gen prints the table per shape); slow |
 | `QSA_SEL_MEM` | experimental | flash-next | 0 | 0 | 0 | 0 | Qwen4 sparse attention: 1 = always use the memory-reading top-k selection (qsa_select_mem; the default uses it past QSA_SEL_VMAX x 1,024 groups). Same selections, slower at shorter contexts: for checking that both paths agree |
+| `DS_X3_DIAG` | experimental | deepseek | 0 | 0 | 0 | 0 | Timing only (lane pf082m), wrong outputs: DeepSeek EXL3 prefill expert GEMMs (x3_mm64n, 2.5 / 3 bits) with 1 = no trellis decode (constant weights), 2 = no matmuls; splits x3_mm64n time into decode and matmul |
 | `INFERD_DEBUG` | experimental | all | 0 | 0 | 0 | 0 | scheduler and server debug log |
 | `X1_CHECK` | experimental | all | 0 | 0 | 0 | 0 | StepPipeline test: every GPU pick against the host argmax of the same logits, and every GPU-fed token against the host's; abort on a difference |
 | `X1_PROF` | experimental | all | 0 | 0 | 0 | 0 | scheduler: where a lone decoder's step time goes (timing only): a summary line to stderr every N such steps (wall vs GPU, submissions, host waits; refactor X1) |
@@ -519,10 +545,14 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_SYNC` | experimental | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, debug): synchronise after every kernel to locate a CUDA error |
 | `NC_STEP_LOG` | experimental | all | 0 | 0 | 0 | 0 | nc_server: every N plain rounds, the mean wall ms a round split into outside / plan / step (GPU) / token handling; same bits |
 
-## experiment (38)
+## experiment (42)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
+| `AQ_EMU` | experimental | all | 0 | 0 | 0 | 0 | EXPERIMENT (lane pf082m): emulate int8 activations on prefill GEMM inputs (Qwen3.5-family dense linears): quantise-dequantise every N values (16 / 32 / 64 / 128) with absmax / 127; 0 off |
+| `AQ_ROT` | experimental | all | 0 | 0 | 0 | 0 | EXPERIMENT (lane pf082m): with AQ_EMU, rotate each block of N values (64 / 128 / 256 / 512) by an orthonormal Hadamard before quantising and back after (rotation with exact weights: an upper bound); 0 none |
+| `AQ_SKIP` | experimental | all | 0 | 0 | 0 | 0 | EXPERIMENT (lane pf082m): AQ_EMU skips these linears: 1 in_proj, 2 out_proj, 4 gate_up, 8 down, 16 lm_head |
+| `AQ_MIN` | experimental | all | 256 | 256 | 256 | 256 | EXPERIMENT (lane pf082m): AQ_EMU applies to steps of at least this many rows |
 | `INK_DEC_NAX` | experimental | inkling | 0 | 0 | 0 | 0 | Inkling 2 Mini: row-class rows past INK_ROWK on the NAX tiled attention instead of split-K. Measured slower (M5 Pro 8k: +13-25% a step at 9-32 rows): kept for A/B only. Read in models/inkling/model.h |
 | `WXA16P_MIN` | experimental | qwen dense | 0 | 0 | 0 | 0 | prefill experiment: rows from which 4-bit linears use wxa16 prefill tiles (0 off) |
 | `WXA16P_TM` | experimental | qwen dense | 64 | 64 | 64 | 64 | wxa16 prefill row tile (32/64) |
@@ -562,7 +592,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_NO_QMV` | experimental | all | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
 | `NC_MOE_GROUP_ALL` | experimental | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, test): also group prefill-row experts by expert on the GEMV path (no gain on CUDA) |
 
-## tool (78)
+## tool (79)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -642,6 +672,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `TAIL_ONLY` | tooling | all | - | - | - | - | snapgap_test: one tail scenario |
 | `NC_BENCH_NOFILL` | tooling | all | 0 | 0 | 0 | 0 | nc_test benchb: skip the prefill (cache values are zeros). NOT for MoE A/Bs: empty contexts concentrate routing on a few experts and overstate grouped / sorted expert gains (18 Dec: +29-35% no-fill vs +6-12% filled and +7-10% served) |
 | `NC_SPLIT_AT` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: an extra prefill chunk boundary at this position (the split nc_server makes at a long system prompt's end, NC_SNAP_SYS), for the split-vs-unsplit KL gate; 0 = none |
+| `PFPROF_DUMP` | tooling | all | - | - | - | - | nc_test pfprof (lane pf082m): file for every step's last-row logits (fp32) of the last rep |
 | `NC_STRIDE` | tooling | all | 1 | 1 | 1 | 1 | nc_test / nc_check logits: write every Nth position's logits |
 | `NC_DECODE_TAIL` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: run the last N positions as one-row decode steps |
 

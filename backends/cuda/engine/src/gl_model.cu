@@ -10,6 +10,7 @@
 #include <cuda_fp8.h>
 
 #include "gemv.h"
+#include "gl_fp4x.h"
 #include "quant.cuh"
 #include "json.h"
 #include "safetensors.h"
@@ -264,162 +265,7 @@ __global__ void __launch_bounds__(DH) k_attn_comb(const float* part, int nsplit,
   ob[(size_t)row * QC + h * DH + d] = f2b(a / L * (1.f / (1.f + __expf(-gt))));
 }
 
-// Prefill attention on the tensor cores (FA2-style, mma.sync m16n8k16 bf16, fp32 accumulation and online softmax):
-// grid (tiles, HKV), 4 warps; warp w = token r0 + w of the tile, its 16 query rows = the KV head's 16 q heads (all rows
-// of a warp share one position, so masking is per warp). K / V tiles of 64 keys in shared memory (rows padded to 136
-// bf16). q enters as bf16(q x log2(e) / sqrt(DH)) and the softmax runs in base 2. The output is gated as k_attn's.
-// tiles: [first row, rows (1..4)] pairs, every tile inside one sequence.
-// TOK tokens a block (one warp each; GL_TC_TOK = 4 / 8 / 16): the block reads each K / V tile once for TOK tokens, so
-// the global layers' long-context prefill re-reads K / V TOK / 4 times less than the 4-token tiles (glimspark item 1).
-// Q is staged through a 4-warp (64-row) buffer in groups of 4 warps, so shared memory stays 52,224 B for any TOK.
-constexpr int TC_TOK = 4, TC_KT = 64, TC_LD = DH + 8;
-// K / V tiles double-buffered with cp.async (the next tile loads while this one computes); the Q stage aliases buffer 0's
-// K rows (Q is in registers before the first tile is fetched).
-constexpr size_t TC_SMEM = (size_t)(4 * TC_KT) * TC_LD * 2;  // 2 x (K 64 + V 64) rows = 69,632 B
-__device__ __forceinline__ void cpa16(void* sm, const void* gm) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((uint32_t)__cvta_generic_to_shared(sm)), "l"(gm));
-}
-__device__ __forceinline__ void cpa_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cpa_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
-__device__ __forceinline__ void ldsm4(uint32_t a, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
-}
-__device__ __forceinline__ void ldsm4t(uint32_t a, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
-}
-__device__ __forceinline__ void mma16816(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-__device__ __forceinline__ uint32_t pk(float a, float b) { __nv_bfloat162 v = __floats2bfloat162_rn(a, b); return *(uint32_t*)&v; }
-template <int TOK>
-__global__ void __launch_bounds__(TOK * 32) k_attn_tc(const float* Q, const bf16* G, const uint8_t* kc, const uint8_t* vc,
-                                                 glk::KvMap km, int window, const int* tiles, const int* rpos,
-                                                 const int* rseq, const int* sslot, bf16* ob) {
-  extern __shared__ __align__(16) unsigned char tsm[];
-  bf16* Qs = (bf16*)tsm;  // aliases buffer 0's K rows
-  const int tile = blockIdx.x, kh = blockIdx.y, r0 = tiles[2 * tile], nr = tiles[2 * tile + 1];
-  const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
-  const int sq = rseq[r0], slot = sslot[sq];
-  const bool live = w < nr;
-  const int row = r0 + (live ? w : nr - 1), p = rpos[row];
-  const int p0 = rpos[r0], pl = rpos[r0 + nr - 1];
-  const int lo = window ? max(0, p0 - (window - 1)) : 0, hi = pl, mylo = window ? max(0, p - (window - 1)) : 0;
-  const float qs = 1.4426950408889634f * rsqrtf((float)DH);
-  uint32_t qa[8][4];
-  for (int grp = 0; grp < TOK / 4; grp++) {  // Q rows of warps 4 grp .. 4 grp + 3: token, head kh * 16 + j
-    for (int i = tid; i < TC_TOK * 16 * DH; i += TOK * 32) {
-      const int rr = i / DH, d = i % DH, ww = grp * 4 + rr / 16, j = rr % 16;
-      const int rw = r0 + min(ww, nr - 1);
-      Qs[rr * TC_LD + d] = f2b(Q[((size_t)rw * H + kh * GQ + j) * DH + d] * qs);
-    }
-    __syncthreads();
-    if ((w >> 2) == grp) {
-      const uint32_t base = (uint32_t)__cvta_generic_to_shared(Qs + ((w & 3) * 16 + (lane & 15)) * TC_LD + (lane >> 4) * 8);
-#pragma unroll
-      for (int kk = 0; kk < 8; kk++) ldsm4(base + kk * 32, qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3]);
-    }
-    __syncthreads();
-  }
-  float o[16][4];
-#pragma unroll
-  for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
-  float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;  // rows g and g + 8
-  auto fetch = [&](int k0, int b) {
-    bf16* kb = (bf16*)tsm + (size_t)b * 2 * TC_KT * TC_LD;
-    for (int c = tid; c < TC_KT * (DH / 8) * 2; c += TOK * 32) {
-      const int which = c / (TC_KT * DH / 8), cc = c % (TC_KT * DH / 8), kk = cc / (DH / 8), ch = cc % (DH / 8);
-      const int key = min(k0 + kk, hi);
-      cpa16(kb + (which ? TC_KT * TC_LD : 0) + kk * TC_LD + ch * 8,
-            (which ? vc : kc) + ((kvrow(km, sq, slot, key) * HKV + kh) * DH + ch * 8) * 2);
-    }
-  };
-  fetch(lo, 0);
-  cpa_commit();
-  int buf = 0;
-  for (int k0 = lo; k0 <= hi; k0 += TC_KT, buf ^= 1) {
-    __syncthreads();  // everyone is done with the buffer the next fetch overwrites
-    if (k0 + TC_KT <= hi) fetch(k0 + TC_KT, buf ^ 1);
-    cpa_commit();
-    cpa_wait1();      // this tile's group has landed (the newest, possibly empty, group may still be in flight)
-    __syncthreads();
-    const bf16* Ks = (const bf16*)tsm + (size_t)buf * 2 * TC_KT * TC_LD;
-    const bf16* Vs = Ks + TC_KT * TC_LD;
-    if (k0 > p || k0 + TC_KT - 1 < mylo) continue;  // nothing in this tile for this warp's token (warp-uniform)
-    float s[8][4];
-#pragma unroll
-    for (int nt = 0; nt < 8; nt++) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
-#pragma unroll
-    for (int np = 0; np < 4; np++) {  // pairs of n8 tiles (16 keys)
-      const uint32_t kb = (uint32_t)__cvta_generic_to_shared(Ks + (np * 16 + (lane & 7) + ((lane >> 4) << 3)) * TC_LD + ((lane >> 3) & 1) * 8);
-#pragma unroll
-      for (int kk = 0; kk < 8; kk++) {
-        uint32_t b0, b1, b2, b3;
-        ldsm4(kb + kk * 32, b0, b1, b2, b3);
-        mma16816(s[2 * np], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b0, b1);
-        mma16816(s[2 * np + 1], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b2, b3);
-      }
-    }
-    float mx0 = m0, mx1 = m1;
-#pragma unroll
-    for (int nt = 0; nt < 8; nt++)
-#pragma unroll
-      for (int e = 0; e < 4; e++) {
-        const int key = k0 + nt * 8 + 2 * t4 + (e & 1);
-        const bool ok = key <= p && key >= mylo;
-        s[nt][e] = ok ? s[nt][e] : -INFINITY;
-        if (e < 2) mx0 = fmaxf(mx0, s[nt][e]); else mx1 = fmaxf(mx1, s[nt][e]);
-      }
-#pragma unroll
-    for (int o2 = 1; o2 <= 2; o2 <<= 1) {
-      mx0 = fmaxf(mx0, __shfl_xor_sync(~0u, mx0, o2));
-      mx1 = fmaxf(mx1, __shfl_xor_sync(~0u, mx1, o2));
-    }
-    const float u0 = mx0 == -INFINITY ? 0.f : mx0, u1 = mx1 == -INFINITY ? 0.f : mx1;
-    const float c0 = exp2f(m0 - u0), c1 = exp2f(m1 - u1);
-    float sum0 = 0.f, sum1 = 0.f;
-#pragma unroll
-    for (int nt = 0; nt < 8; nt++) {
-      s[nt][0] = exp2f(s[nt][0] - u0); s[nt][1] = exp2f(s[nt][1] - u0);
-      s[nt][2] = exp2f(s[nt][2] - u1); s[nt][3] = exp2f(s[nt][3] - u1);
-      sum0 += s[nt][0] + s[nt][1]; sum1 += s[nt][2] + s[nt][3];
-    }
-    l0 = l0 * c0 + sum0; l1 = l1 * c1 + sum1;  // per-lane partial sums (reduced across the quad at the end)
-    m0 = mx0; m1 = mx1;
-#pragma unroll
-    for (int j = 0; j < 16; j++) { o[j][0] *= c0; o[j][1] *= c0; o[j][2] *= c1; o[j][3] *= c1; }
-#pragma unroll
-    for (int kp = 0; kp < 4; kp++) {  // 16 keys per k-step: P as the A operand straight from the S accumulators
-      const uint32_t a0 = pk(s[2 * kp][0], s[2 * kp][1]), a1 = pk(s[2 * kp][2], s[2 * kp][3]);
-      const uint32_t a2 = pk(s[2 * kp + 1][0], s[2 * kp + 1][1]), a3 = pk(s[2 * kp + 1][2], s[2 * kp + 1][3]);
-      const uint32_t vb = (uint32_t)__cvta_generic_to_shared(Vs + (kp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * TC_LD + (lane >> 4) * 8);
-#pragma unroll
-      for (int dp = 0; dp < 8; dp++) {  // pairs of n8 dim tiles
-        uint32_t b0, b1, b2, b3;
-        ldsm4t(vb + dp * 32, b0, b1, b2, b3);
-        mma16816(o[2 * dp], a0, a1, a2, a3, b0, b1);
-        mma16816(o[2 * dp + 1], a0, a1, a2, a3, b2, b3);
-      }
-    }
-  }
-  if (!live) return;
-#pragma unroll
-  for (int o2 = 1; o2 <= 2; o2 <<= 1) { l0 += __shfl_xor_sync(~0u, l0, o2); l1 += __shfl_xor_sync(~0u, l1, o2); }
-  const float i0 = 1.f / l0, i1 = 1.f / l1;
-  const int h0 = kh * GQ + g, h1 = h0 + 8;
-  const bf16* g0 = G + (size_t)row * NQKV + QC + 2 * KVC + h0 * DH;
-  const bf16* g1 = G + (size_t)row * NQKV + QC + 2 * KVC + h1 * DH;
-  bf16* y0 = ob + (size_t)row * QC + h0 * DH;
-  bf16* y1 = ob + (size_t)row * QC + h1 * DH;
-#pragma unroll
-  for (int j = 0; j < 16; j++) {
-    const int d = j * 8 + 2 * t4;
-    y0[d] = f2b(o[j][0] * i0 / (1.f + __expf(-b2f(g0[d]))));
-    y0[d + 1] = f2b(o[j][1] * i0 / (1.f + __expf(-b2f(g0[d + 1]))));
-    y1[d] = f2b(o[j][2] * i1 / (1.f + __expf(-b2f(g1[d]))));
-    y1[d + 1] = f2b(o[j][3] * i1 / (1.f + __expf(-b2f(g1[d + 1]))));
-  }
-}
+#include "gl_attn_tc.cuh"  // pf082s: k_attn_tc and its helpers (moved verbatim)
 
 // ------------------------------------------------------------------ token-tree verify (lane glim081s, 21 Dec 2026)
 // A verify tree's rows (root = the committed bonus token at position P, a node at depth d at P + d) write their K / V to
@@ -629,6 +475,100 @@ __global__ void k_gl_q4(const bf16* x, int rows, int K, float g, uint8_t* q, uin
   quant_fp4_block(v, g, q + (size_t)r * (K / 2) + kb * 8, sf + sf_off(r, kb, cdiv(K, 64)));
 }
 
+// ---- lane pf082s: per-row FP4 quantisation fused into the producers (GL_FP4_PREFILL 5 / 6). A row's values are the
+// bf16-rounded outputs the exact kernels write; its global scale is 2688 / (row amax) and rs[row] = 1 / that scale.
+__device__ __forceinline__ float rowscale_g(float am) { return am > 0.f ? 448.f * 6.f / am : 1.f; }
+// quantise one row held in shared memory (bf16, n values) with nthreads threads; thread 0 writes rs
+__device__ __forceinline__ void quant_row_smem(const bf16* rowv, int n, float g, int r, uint8_t* q, uint8_t* sf) {
+  const int nb = n / 16, nkt = cdiv(n, 64);
+  for (int kb = threadIdx.x; kb < nb; kb += blockDim.x) {
+    float v[16];
+#pragma unroll
+    for (int i = 0; i < 16; i++) v[i] = b2f(rowv[kb * 16 + i]);
+    quant_fp4_block(v, g, q + (size_t)r * (n / 2) + kb * 8, sf + sf_off(r, kb, nkt));
+  }
+}
+__device__ float bmax(float v, float* red) {  // block max over blockDim.x threads, every thread gets it
+#pragma unroll
+  for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, o));
+  const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  __syncthreads();
+  if ((threadIdx.x & 31) == 0) red[w] = v;
+  __syncthreads();
+  float t = 0.f;
+  for (int i = 0; i < nw; i++) t = fmaxf(t, red[i]);
+  return t;
+}
+// k_sandwich, then the per-row FP4 quantisation of Y (when q != null). Y stays written (bf16) for exact consumers.
+__global__ void __launch_bounds__(256) k_sandwich_q(float* X, const bf16* U, const bf16* w1, float eps1, const bf16* w2,
+                                                    float eps2, bf16* Y, uint8_t* q, uint8_t* sf, float* rs) {
+  __shared__ float red[32];
+  __shared__ __align__(16) bf16 rowv[D];
+  const int t = blockIdx.x;
+  float u[26], ss = 0;
+#pragma unroll
+  for (int j = 0; j < 26; j++) { u[j] = b2f(U[(size_t)t * D + threadIdx.x + j * 256]); ss += u[j] * u[j]; }
+  const float inv = rsqrtf(bsum(ss, red) / D + eps1);
+  float ss2 = 0;
+#pragma unroll
+  for (int j = 0; j < 26; j++) {
+    const int d = threadIdx.x + j * 256;
+    const float x = X[(size_t)t * D + d] + u[j] * inv * (1.f + b2f(w1[d]));
+    X[(size_t)t * D + d] = x;
+    u[j] = x;
+    ss2 += x * x;
+  }
+  if (!w2) return;
+  const float inv2 = rsqrtf(bsum(ss2, red) / D + eps2);
+  float am = 0.f;
+#pragma unroll
+  for (int j = 0; j < 26; j++) {
+    const int d = threadIdx.x + j * 256;
+    const bf16 yv = f2b(u[j] * inv2 * (1.f + b2f(w2[d])));
+    Y[(size_t)t * D + d] = yv;
+    rowv[d] = yv;
+    am = fmaxf(am, fabsf(b2f(yv)));
+  }
+  if (!q) return;
+  am = bmax(am, red);  // (its __syncthreads also orders the rowv writes)
+  const float g = rowscale_g(am);
+  if (threadIdx.x == 0) rs[t] = 1.f / g;
+  quant_row_smem(rowv, D, g, t, q, sf);
+}
+// SwiGLU (k_swiglu's arithmetic) with the per-row FP4 quantisation of its output; the bf16 output row is written only
+// for logit rows (lflag), which the exact recompute reads. One row per block.
+__global__ void __launch_bounds__(512) k_swiglu_q(const bf16* GU, bf16* Hh, const uint8_t* lflag, uint8_t* q, uint8_t* sf,
+                                                  float* rs) {
+  __shared__ float red[32];
+  __shared__ __align__(16) bf16 rowv[I];
+  const int t = blockIdx.x;
+  const bool keep = lflag[t] != 0;
+  float am = 0.f;
+  for (int c = threadIdx.x; c < I; c += blockDim.x) {
+    const float g = b2f(GU[(size_t)t * 2 * I + c]), u = b2f(GU[(size_t)t * 2 * I + I + c]);
+    const bf16 h = f2b(g / (1.f + __expf(-g)) * u);
+    rowv[c] = h;
+    if (keep) Hh[(size_t)t * I + c] = h;
+    am = fmaxf(am, fabsf(b2f(h)));
+  }
+  am = bmax(am, red);
+  const float g = rowscale_g(am);
+  if (threadIdx.x == 0) rs[t] = 1.f / g;
+  quant_row_smem(rowv, I, g, t, q, sf);
+}
+// per-row FP4 quantisation of a bf16 matrix [T][n] (n <= 8192): the attention output before o_proj, layer 0's input
+__global__ void __launch_bounds__(256) k_rowq(const bf16* A, int n, uint8_t* q, uint8_t* sf, float* rs) {
+  __shared__ float red[32];
+  __shared__ __align__(16) bf16 rowv[8192];
+  const int t = blockIdx.x;
+  float am = 0.f;
+  for (int c = threadIdx.x; c < n; c += blockDim.x) { const bf16 v = A[(size_t)t * n + c]; rowv[c] = v; am = fmaxf(am, fabsf(b2f(v))); }
+  am = bmax(am, red);
+  const float g = rowscale_g(am);
+  if (threadIdx.x == 0) rs[t] = 1.f / g;
+  quant_row_smem(rowv, n, g, t, q, sf);
+}
+
 // a long chunk's newest WIN - 1 rows: step scratch -> the slot's ring (after the attention that read the older rows)
 __global__ void __launch_bounds__(128) k_ring_store(uint8_t* cache, glk::KvMap km, const int* rseq, const int* rpos,
                                                     const int* sslot) {
@@ -750,11 +690,30 @@ void GlModel::init(const std::string& dir_) {
   ring_cap = (WIN - 1 + RING_DIRECT + 1 + 31) / 32 * 32;  // 2112: longer chunks go through the step scratch
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   att_tc = env_int("GL_ATT_TC", 1) != 0;  // rows of multi-row sequences (prefill, verify) on the tensor-core attention
-  tc_tok = env_int("GL_TC_TOK", 16);
-  if (tc_tok != 4 && tc_tok != 8 && tc_tok != 16) tc_tok = 16;
+  // pf082s: default 8 (was 16). The global layers' tiles change no arithmetic (same bits, checked against 0.8.1 at c2048
+  // and l8k); 16 tokens = 512 threads capped the kernel at 128 registers and spilled 200 B, 8 runs 1.46x faster at 128k
+  // (gl_attnbench). The sliding layers keep 4-token tiles unless GL_TC_SLIDE.
+  tc_tok = env_int("GL_TC_TOK", 8);
+  if (tc_tok != 4 && tc_tok != 8 && tc_tok != 16) tc_tok = 8;
+  // pf082s (21 Dec): defaults = "t8m2": the sliding layers on the 8-token tiles too, 32-key K / V tiles (half the shared
+  // memory), k_attn_tc2<8, 32> at 2 blocks an SM. A reorder (key-tile partial sums), through the formal D10 gate: 8k leg
+  // PASS (median ratio 1.002) and 1k leg PASS (0.994), runs 4215 / 4284. Attention 1.5-2.2x faster (gl_attnbench);
+  // exact prefill 4k 1,311 / 32k 1,247 / 128k 1,057 tok/s against 0.8.1's 1,255 / 1,158 / 933.
+  // GL_TC_SLIDE=0 GL_TC_KT=64 GL_TC_MINB=1 GL_TC_TOK=16 restore 0.8.1's attention exactly.
+  tc_slide = env_int("GL_TC_SLIDE", 1) != 0;  // sliding layers on the global layers' tc_tok tiles
+  tc_kt = env_int("GL_TC_KT", 32) == 64 ? 64 : 32;  // keys a K / V tile
+  tc_st = env_int("GL_TC_ST", 2) == 4 ? 4 : 2;  // pf082s: 4-stage ring (with GL_TC_KT=32 only)
+  tc_minb2 = env_int("GL_TC_MINB", 2) == 2;  // <8, 32> at 2 blocks an SM (128 registers)
   CK(cudaFuncSetAttribute(k_attn_tc<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
   CK(cudaFuncSetAttribute(k_attn_tc<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
   CK(cudaFuncSetAttribute(k_attn_tc<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
+  CK(cudaFuncSetAttribute(k_attn_tc<4, 32>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM / 2));
+  CK(cudaFuncSetAttribute(k_attn_tc<8, 32>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM / 2));
+  CK(cudaFuncSetAttribute(k_attn_tc<16, 32>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM / 2));
+  CK(cudaFuncSetAttribute(k_attn_tc<4, 32, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
+  CK(cudaFuncSetAttribute(k_attn_tc<8, 32, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
+  CK(cudaFuncSetAttribute(k_attn_tc<16, 32, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
+  CK(cudaFuncSetAttribute(k_attn_tc2<8, 32>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM / 2));
   CK(cudaFuncSetAttribute(k_attn_tree<TREE_TOK>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM));
   gemm_init(64 << 20);
   gemv_init(256 << 20);
@@ -863,10 +822,20 @@ void GlModel::init(const std::string& dir_) {
   }
   fp4pf = env_int("GL_FP4_PREFILL", 0);
   fp4_min = env_int("GL_FP4_MIN", 64);
+  // pf082s GL_FP4_NLR=0: logit rows of an FP4 step stay on the FP4 path (no exact recompute, which streams every weight
+  // once per prefill chunk with logit rows: ~70 ms on the Spark). Changes the served first token's numerics: D10 first.
+  fp4_nlr = env_int("GL_FP4_NLR", 1) != 0;
+  // pf082s GL_FP4_KEEP (mode 5 only): attention linears kept on the exact W4A16 path: bit 1 = qkv, bit 2 = o_proj
+  fp4_keep = env_int("GL_FP4_KEEP", 0);
+  // GL_FP4_PREFILL=7 (pf082s, 21 Dec): Glimmer's fast prefill = mode 5 (per-row FP4) with o_proj kept exact (KEEP=2).
+  // D10 (bf16 R0, R1 = exact, band tc0; pfR): 1k median ratio 1.063 (hi 1.116), D 0.0026, 4 material flips (cap
+  // 9); 8k 1.093 (hi 1.119), D 0.0023, 3 (cap 8): PASS both. Mode 2 (0.8.1's fast): 8k 1.157 (hi 1.221). Paired speed
+  // level with mode 2 (pfV: 4k 3,057 / 32k 2,889 / 128k 2,053-2,089 tok/s vs 3,100 / 2,832 / 2,037).
+  if (fp4pf == 7) { fp4pf = 5; fp4_keep |= 2; }
   if (fp4pf) {  // the layer weights' scales also in the CUTLASS layout (q is shared with the exact path)
     for (GlLayer& y : L)
       for (Fp4W* w : {&y.qkvg, &y.o, &y.gu, &y.down}) {
-        if (!(w == &y.gu || w == &y.down) && fp4pf > 2) continue;
+        if (!(w == &y.gu || w == &y.down) && fp4_mlp_only()) continue;
         const size_t sb = sf_bytes(w->N, w->K), n = (size_t)w->N * (w->K / 16);
         w->sf = dalloc<uint8_t>(sb);
         CK(cudaMemset(w->sf, 0, sb));
@@ -877,10 +846,14 @@ void GlModel::init(const std::string& dir_) {
     asf4 = dalloc<uint8_t>(sf_bytes(rp, kmax));
     CK(cudaMemset(asf4, 0, sf_bytes(rp, kmax)));
     d_amax = dalloc<float>(1);
+    d_rs = dalloc<float>(rp);
+    d_lflag = dalloc<uint8_t>(rp);
+    CK(cudaMallocHost(&h_lflag, rp));
     xg = dalloc<bf16>((size_t)max_logits * kmax);
     yg = dalloc<bf16>((size_t)max_logits * std::max(2 * I, NQKV));
     CK(cudaDeviceSynchronize());
-    fprintf(stderr, "glimmer: FP4 prefill mode %d (>= %d rows; 1 all dynamic, 2 MLP static, 3 MLP dynamic, 4 MLP static)\n", fp4pf, fp4_min);
+    fprintf(stderr, "glimmer: FP4 prefill mode %d (>= %d rows; 1 all dynamic, 2 MLP static, 3 MLP dynamic, 4 MLP static, 5 all per-row, 6 MLP per-row, 7 = 5 with o_proj exact; kept exact: %s%s; tile cfg %d)\n", fp4pf, fp4_min,
+            fp4_keep & 1 ? "qkv " : "", fp4_keep & 2 ? "o_proj" : "-", gl_fp4x_cfg());
   }
   // caches: per sliding layer the slots' rings, then max_rows rows of step scratch; per global layer the page pool
   kc.assign(NL, nullptr); vc.assign(NL, nullptr); sidx.assign(NL, -1);
@@ -1077,8 +1050,12 @@ __global__ void k_gl_scatter(const bf16* src, const int* rows, int N, bf16* dst)
 // logits give the first reply token) is recomputed through the exact W4A16 path from its own input, so those rows (and
 // the K/V they write) are what an exact 1-row step over the FP4-prefilled cache would compute.
 void GlModel::lin(const bf16* A, const Fp4W& w, bf16* C, int M, bool mlp, float s_static) {
-  const bool on = fp4pf && M - NLR >= fp4_min && w.sf && (mlp || fp4pf <= 2);
+  const bool on = fp4pf && M - NLR >= fp4_min && w.sf && (mlp || !fp4_mlp_only()) && !lin_keep;
   if (!on) { gl_exact_fp4(A, w, C, nullptr, M, st); return; }
+  if (fp4pf >= 5) {  // per-row: the producer already quantised A into aq4 / asf4 / d_rs
+    if (!fq) DIE("glimmer: per-row FP4 GEMM without a quantised step");
+    gl_gemm_fp4_rows(aq4, asf4, d_rs, w, C, M, st);
+  } else {
   float g;
   if (mlp && (fp4pf == 2 || fp4pf == 4) && s_static > 0.f) g = 1.f / s_static;
   else {
@@ -1095,7 +1072,8 @@ void GlModel::lin(const bf16* A, const Fp4W& w, bf16* C, int M, bool mlp, float 
   Fp4Act a;
   a.q = aq4; a.sf = asf4; a.gin = g;
   gemm_fp4(a, w, C, nullptr, M, st);
-  if (NLR > 0) {
+  }
+  if (NLR > 0 && fp4_nlr) {
     k_gl_gather<<<NLR, 256, 0, st>>>(A, d_lrows, w.K, xg);
     gl_exact_fp4(xg, w, yg, nullptr, NLR, st);
     k_gl_scatter<<<NLR, 256, 0, st>>>(yg, d_lrows, w.N, C);
@@ -1105,8 +1083,15 @@ void GlModel::lin(const bf16* A, const Fp4W& w, bf16* C, int M, bool mlp, float 
 void GlModel::layer(int l) {
   const GlLayer& y = L[l];
   const glk::KvMap km = kvmap(y.global);
-  if (l == 0) k_cnorm<<<T, 256, 0, st>>>(X, y.n_in, xn, EPS);  // later layers: the previous k_sandwich wrote xn
+  const bool fq_all = fq && !fp4_mlp_only();  // pf082s mode 5: attention linears per-row FP4 too
+  const bool fq_qkv = fq_all && !(fp4_keep & 1), fq_o = fq_all && !(fp4_keep & 2);  // GL_FP4_KEEP
+  if (l == 0) {
+    k_cnorm<<<T, 256, 0, st>>>(X, y.n_in, xn, EPS);  // later layers: the previous k_sandwich wrote xn
+    if (fq_qkv) k_rowq<<<T, 256, 0, st>>>(xn, D, aq4, asf4, d_rs);
+  }
+  lin_keep = fq_all && !fq_qkv;
   lin(xn, y.qkvg, G, T);
+  lin_keep = false;
   k_qkv<<<dim3(T, H + 2 * HKV), DH, 0, st>>>(G, d_rpos, d_rseq, d_sslot, qf, kc[l], vc[l], km, y.global ? 0 : 1, d_tix,
                                              tk[l], tv[l]);
   if (n_tt) {
@@ -1123,25 +1108,48 @@ void GlModel::layer(int l) {
     k_attn_comb<<<dim3(n_t1, H), DH, 0, st>>>(apart, ns, d_tiles1, G, ob);
   } else if (n_t1) k_attn<1><<<dim3(n_t1, HKV), 1 * GQ * 4, 0, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles1, d_rpos, d_rseq, d_sslot, ob);
   if (n_t8 && att_tc) {
-    if (window || tc_tok == 4)
-      k_attn_tc<4><<<dim3(n_t8, HKV), 128, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles8, d_rpos, d_rseq, d_sslot, ob);
-    else if (tc_tok == 16)
-      k_attn_tc<16><<<dim3(n_t16, HKV), 512, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles16, d_rpos, d_rseq, d_sslot, ob);
-    else
-      k_attn_tc<8><<<dim3(n_t16, HKV), 256, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles16, d_rpos, d_rseq, d_sslot, ob);
+    const bool t4 = (window && !tc_slide) || tc_tok == 4;
+    const int* tl = t4 ? d_tiles8 : d_tiles16;
+    const int nt = t4 ? n_t8 : n_t16, tk = t4 ? 4 : tc_tok;
+    if (tc_kt == 32 && tc_st == 4) {  // pf082s GL_TC_ST=4: 32-key tiles in a 4-stage ring (the 64-key tiles' smem)
+      if (tk == 4) k_attn_tc<4, 32, 4><<<dim3(nt, HKV), 128, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, tl, d_rpos, d_rseq, d_sslot, ob);
+      else if (tk == 16) k_attn_tc<16, 32, 4><<<dim3(nt, HKV), 512, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, tl, d_rpos, d_rseq, d_sslot, ob);
+      else k_attn_tc<8, 32, 4><<<dim3(nt, HKV), 256, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, tl, d_rpos, d_rseq, d_sslot, ob);
+    } else if (tc_kt == 64) {
+      if (tk == 4) k_attn_tc<4><<<dim3(nt, HKV), 128, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, tl, d_rpos, d_rseq, d_sslot, ob);
+      else if (tk == 16) k_attn_tc<16><<<dim3(nt, HKV), 512, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, tl, d_rpos, d_rseq, d_sslot, ob);
+      else k_attn_tc<8><<<dim3(nt, HKV), 256, TC_SMEM, st>>>(qf, G, kc[l], vc[l], km, window, tl, d_rpos, d_rseq, d_sslot, ob);
+    } else {
+      if (tk == 4) k_attn_tc<4, 32><<<dim3(nt, HKV), 128, TC_SMEM / 2, st>>>(qf, G, kc[l], vc[l], km, window, tl, d_rpos, d_rseq, d_sslot, ob);
+      else if (tk == 16) k_attn_tc<16, 32><<<dim3(nt, HKV), 512, TC_SMEM / 2, st>>>(qf, G, kc[l], vc[l], km, window, tl, d_rpos, d_rseq, d_sslot, ob);
+      else if (tc_minb2) k_attn_tc2<8, 32><<<dim3(nt, HKV), 256, TC_SMEM / 2, st>>>(qf, G, kc[l], vc[l], km, window, tl, d_rpos, d_rseq, d_sslot, ob);
+      else k_attn_tc<8, 32><<<dim3(nt, HKV), 256, TC_SMEM / 2, st>>>(qf, G, kc[l], vc[l], km, window, tl, d_rpos, d_rseq, d_sslot, ob);
+    }
   }
   else if (n_t8) k_attn<8><<<dim3(n_t8, HKV), 8 * GQ * 4, 0, st>>>(qf, G, kc[l], vc[l], km, window, d_tiles8, d_rpos, d_rseq, d_sslot, ob);
   if (!y.global && any_long) {
     k_ring_store<<<T, 128, 0, st>>>(kc[l], km, d_rseq, d_rpos, d_sslot);
     k_ring_store<<<T, 128, 0, st>>>(vc[l], km, d_rseq, d_rpos, d_sslot);
   }
+  if (fq_o) k_rowq<<<T, 256, 0, st>>>(ob, QC, aq4, asf4, d_rs);
+  lin_keep = fq_all && !fq_o;
   lin(ob, y.o, Y, T);
+  lin_keep = false;
+  const GlLayer* nx = l + 1 < NL ? &L[l + 1] : nullptr;
+  if (fq) {  // pf082s: the producers quantise per row (modes 5 / 6)
+    k_sandwich_q<<<T, 256, 0, st>>>(X, Y, y.n_pa, PEPS, y.n_pf, EPS, xn, aq4, asf4, d_rs);
+    lin(xn, y.gu, GU, T, true, y.s_in);
+    k_swiglu_q<<<T, 512, 0, st>>>(GU, Hh, d_lflag, aq4, asf4, d_rs);
+    lin(Hh, y.down, Y, T, true, y.s_dn);
+    k_sandwich_q<<<T, 256, 0, st>>>(X, Y, y.n_pff, PEPS, nx ? nx->n_in : nullptr, EPS, xn, fq_qkv && nx ? aq4 : nullptr,
+                                    asf4, d_rs);
+  } else {
   k_sandwich<<<T, 256, 0, st>>>(X, Y, y.n_pa, PEPS, y.n_pf, EPS, xn);
   lin(xn, y.gu, GU, T, true, y.s_in);
   k_swiglu<<<std::min(4096, cdiv(T * I, 256)), 256, 0, st>>>(GU, Hh, T);
   lin(Hh, y.down, Y, T, true, y.s_dn);
-  const GlLayer* nx = l + 1 < NL ? &L[l + 1] : nullptr;
   k_sandwich<<<T, 256, 0, st>>>(X, Y, y.n_pff, PEPS, nx ? nx->n_in : nullptr, EPS, xn);
+  }
   if (spec_on)
     for (int j = 0; j < NTAP; j++)
       if (TAP_LAYERS[j] == l) k_tap<<<T, 256, 0, st>>>(X, taps, j);
@@ -1161,6 +1169,12 @@ void GlModel::commit(const int* rows, int n) {
 
 int GlModel::forward(const StepHost& h) {
   set_step(h);
+  fq = fp4pf >= 5 && T - NLR >= fp4_min;
+  if (fq) {
+    memset(h_lflag, 0, T);
+    if (fp4_nlr) for (int r : h.logit_rows) h_lflag[r] = 1;
+    CK(cudaMemcpyAsync(d_lflag, h_lflag, T, cudaMemcpyHostToDevice, st));
+  }
   k_embed<<<T, 256, 0, st>>>(d_tok, emb_q, emb_s, emb_a, X, d_img, d_imgrow, n_img);
   for (int l = 0; l < NL; l++) layer(l);
   if (NLR) {

@@ -13,6 +13,99 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-24
+
+Faster prefill (the prompt pass, before the first token) for the tier-1 models on the DGX Spark and the Mac, and
+random seeds for requests that give none. Every default below is exact: either byte-identical to 0.8.1 (marked "same
+bits") or, where a step size or a summation order changes, passed through the many-position KL gate against the bf16
+reference in the same way as any reorder (marked "D16"). Replies under a D16 change differ from 0.8.1 at the same
+seed on the prompts it touches; how to opt out is given beside each one. Speed figures are served (through the front
+end) from the release files at their defaults, exact preset, single user unless stated: medians of two fresh servers
+per release, run alternately against 0.8.1, two requests each (one for the figures beside decoding agents). Figures
+marked "GPU-only engine timing" were measured on the engine alone, without the front end, and are not served numbers.
+
+### Changed
+- **Seeds:** a request without `seed` now draws a random seed per server process. Until 0.8.1 the Mac core (and the
+  DGX Spark NemoChonk server, which links it) derived it from the request id, and ids restart with the server, so a
+  fresh server repeated the previous one's "random" replies. Every request logs its effective seed on stderr
+  (`req <id> seed <s> (given|generated)`), and sending that value back as `seed` replays the request. Requests that
+  give a seed are unchanged.
+- **Qwen4-35B-A3B, DGX Spark (FP8 exact) prefill:**
+  - Prompt step sizes (D16; `run.sh`): a prompt with nobody decoding runs in steps of up to 8,192 rows
+    (`PREFILL_SOLO`), a prompt beside decoders in steps of 2,048 (`PREFILL_BUSY`), and a step may finish a prompt whose
+    remainder is at most 128 rows over its budget (`PREFILL_TAIL`, also the default for DeepSeek and Glimmer on the
+    DGX Spark). A lone 4,177-token prompt runs as one step instead of 2,048 + 2,048 + 81. Opt out: `PREFILL_SOLO=0
+    PREFILL_BUSY=1024 PREFILL_TAIL=0`.
+  - Same bits: the QSA sparse-attention selection on 16-token tiles with a warp-aggregated select (`QSA_TILE` 16,
+    `QSA_SEL_WAGG` 1), the fused hyper-connection mix (`HC_FUSE`, also Flash-Next) and the fused MoE weight swizzle
+    (`Q4_M2_QSW`).
+  - Measured, 0.8.1 -> 0.8.2: 4k 3,799 -> 4,040 tok/s, 16k 3,677 -> 4,237, 32k 3,487 -> 4,031, 60k 3,250 -> 3,776; a
+    32k prompt's first token 9.2 -> 8.0 s alone and 11.3 -> 9.6 s beside 8 decoding agents.
+  - **The cost, stated plainly:** while a long prompt prefills beside them, decoding agents now wait longer between
+    tokens, because each prefill step is 2,048 rows instead of 1,024: the decoders' p99 gap beside a 32k prompt rose
+    from 384 to 632 ms (their total tok/s level: 157.8 -> 157.6). `PREFILL_BUSY=1024` restores 0.8.1's spacing.
+- **NemoChonk-Nano, DGX Spark prefill** (same bits: logits and served replies byte-identical to 0.8.1): the gated
+  delta scan staged over 2 blocks (`NC_GDP_STAGE` 2), 128-pair expert tiles (`NC_XMMA_MT` 8), a parallel MoE pair plan,
+  the indexer scores in one fused pass, fused activation and write-back epilogues (`NC_XMMA_ACT`, `NC_WR_FUSE`); and
+  `run_nc.sh` prefills 1,024 rows a step beside decoders (`PREFILL_ROWS`, was 512; served replies identical). Measured,
+  0.8.1 -> 0.8.2: 4k 1,640 -> 2,403 tok/s, 16k 1,510 -> 2,405, 32k 1,377 -> 2,312, 128k 889 -> 1,700; a 32k prompt's
+  first token 23.3 -> 13.9 s alone and 32.0 -> 18.4 s beside 6 decoding agents. Cost: beside a long prompt the
+  decoders' p99 gap is 626 ms against 583 ms in 0.8.1 (`PREFILL_ROWS=512` restores 0.8.1's steps).
+- **Muse Glimmer 1.5, DGX Spark prefill:** global-layer attention on 8-token tiles (`GL_TC_TOK` 8, same bits, 1.46x
+  faster attention at 128k, GPU-only engine timing) and sliding layers on the same tiles with 32-key tiles and 2 blocks
+  an SM (`t8m2`: a summation reorder, KL gate PASS at 1k and 8k). Served exact prefill, 0.8.1 -> 0.8.2: 4k 1,207 ->
+  1,267 tok/s, 32k 1,148 -> 1,229, 120k 947 -> 1,063 (a 120k prompt's first token 126.9 -> 113.1 s).
+  `GL_TC_SLIDE=0 GL_TC_KT=64 GL_TC_MINB=1 GL_TC_TOK=16` restores 0.8.1's attention exactly.
+- **Qwen4-35B-A3B, Mac (GGUF experts, native path)** (same bits): 32-row expert tiles with 16 or fewer live rows run
+  16-row matmuls, 64-row tiles likewise, and rows are read in place instead of gathered (`GG_LIVE`, `GG_LIVE64` 16,
+  `GG_NOGATHER`); experts with 64 rows or more take 64-row tiles. These kernels serve the native GGUF path, which
+  `run.sh` uses by default only on 32 GB Macs; Macs with 64 GB or more convert a GGUF at load and are unchanged (served
+  on a 64 GB Mac mini M5 Pro, UD-IQ4_XS: 4k 2,762 -> 2,759 tok/s, 32k 2,411 -> 2,439). GPU-only engine timing with the
+  native path forced, 4k / 16k: `GG_LIVE` +2.6-2.9% on a Mac mini M6 and +3-5% on an M5 Pro, then `GG_LIVE64` +
+  `GG_NOGATHER` a further +7.5-7.8% (M6) and +9.5-11.3% (M5 Pro).
+- **Qwen4-35B-A3B, 32 GB Macs:** a one-agent start prefills in 2,048-row steps (was 1,024; D16 PASS in bf16 and
+  8-bit KV). `PREFILL_STEP=1024` opts out. With the GGUF expert kernels above, served prefill on a 32 GB Mac mini M6
+  (UD-IQ4_XS): 4k 1,297 -> 1,530 tok/s (+17.9%), 16k 1,231 -> 1,426 (+15.9%), 32k 1,147 -> 1,305 (+13.7%).
+  A DFlash2 drafter whose context pool would not leave KV for the agents is dropped at start (logged), as
+  `--draft none`.
+- **DeepSeek V4.1 Flash 1214, Mac** (same bits): on the 256 GB form (EXL3 expert pack) the expert GEMMs read
+  activations straight from device memory (`DS_X3_XDEV`) and the gate / up / SwiGLU / down transforms are fused
+  (`DS_X3_GLU`); below 448 GB `run.sh` uses 4,096-row prompt chunks (`DS_STEP`, was 2,048; +1.7 GiB). 256 GB Mac
+  Studio, served prefill with all three: 8k 1,670 -> 2,112 tok/s (+26.5%), 32k 2,012 -> 2,845 (+41.4%), 128k 2,082 ->
+  3,040 (+46.0%); a 128k prompt's first token 63.1 -> 43.2 s.
+- **NemoChonk-Nano and -Flash, Mac** (same bits): a blocked gated-delta scan (`NC_GDP_BLK` 108), 4 heads sharing each
+  selected K / V row in sparse attention (`NC_SEL_HG` 4), and on Macs with 192 GB or more 8,192-row steps on an idle
+  server (`NC_PF_IDLE` auto; about 5.7 GiB). 512 GB Mac Studio, served prefill: Nano 4k 3,320 -> 3,726 tok/s, 16k
+  3,198 -> 3,844, 32k 2,980 -> 3,567, 128k 2,086 -> 2,455; Flash 8k 1,164 -> 1,408, 32k 1,081 -> 1,306, 128k 805 ->
+  936.
+- `fast` preset, Qwen4-35B-A3B only: W8A8 prefill GEMMs on its 8-bit dense linears (`QA8_W8`; passes the D10 KL gate),
+  +7-8% prefill on the M6 and M5 Pro (GPU-only engine timing). Exact is unchanged.
+
+### Added
+- DGX Spark, NemoChonk-Nano: `NC_ATTN_TC` (opt-in 1-3, bf16 KV only): prefill attention on the tensor cores, +14% at
+  8k-32k (GPU-only engine timing). It does not pass the D10 KL gate, so it is in no preset.
+- Mac, NemoChonk: `NC_IX_MM` (opt-in): the DSA indexer scores on the tensor units, +13-15% Mac Studio prefill (GPU-only
+  engine timing); it fails
+  the D16 gate at 32k, so it is in no preset.
+- DGX Spark, Glimmer: `GL_FP4_PREFILL=7` (opt-in, fast prefill: per-row FP4 activations with the output projection
+  exact), documented in docs/SPARK.md.
+- `STEP_LOG=1` (DGX Spark, diagnostic): one stderr line per scheduler step; `BENCH_TOKS=<file>` and `CHECK_CHUNKS` for
+  the check tools.
+
+### Fixed
+- DGX Spark, Qwen4-35B-A3B: a prefill step of 8,192 rows or more computed wrong expert activations with no error (the
+  SwiGLU launch's grid of rows x 8 experts passed CUDA's 65,535 limit, the launch failed unchecked and stale values were
+  used). 0.8.1's default steps never reached it; `PREFILL_STEP` / `PREFILL_SOLO` at 8,192+ did. The kernels now split
+  the grid, and the forward pass stops with an error on any pending launch failure instead of serving output from it.
+- Mac: a step with more rows than the model's scratch was sized for now stops with an error instead of overrunning it,
+  and `PREFILL_MIN` is clamped to the prompt budget the model was sized for (no default reached it; same bits).
+- The embeds decoder no longer calls `memcpy` with a null pointer on an empty payload (undefined behaviour, caught by
+  UBSan in CI; same bits).
+
+### Known issues
+- Muse Glimmer (Mac and DGX Spark): the front end still takes no decode snapshots, so a follow-up after a reply of 16+
+  tokens re-prefills that reply (0.8.1's notes said this would be fixed in this release; it is not).
+
 ## [0.8.1] - 2026-12-19
 
 Faster prefill and decode for the three main models (NemoChonk-Nano, DeepSeek V4.1 Flash 1214, Qwen4-35B-A3B) on the Mac

@@ -357,6 +357,8 @@ struct QLinear {
   bool stile = false;    // WXA16T_STILE / WXA16T_64: scales and biases tile-major in the codes' tile order
   bool t64 = false;      // WXA16T_64: tile-major in 64-row tiles (a 32-row tail tile when N % 64 == 32)
   bool tiled = false;    // WXA16_TILED (prototype): 4-bit codes moved tile-major (kernels/linear/wxa16.metal); only wxa16t reads them
+  uint8_t aqk = 0;       // AQ_EMU (pf082m experiment): 1 in_proj, 2 out_proj, 4 gate_up, 8 down, 16 lm_head
+  bool no_a8 = false;    // QA8_SKIP / QA8_SKIP_EDGE (pf082m): this linear keeps bf16 activations where QA8 would take it
   bool flipped = false;  // W4A8/W8A8: values flipped in place to signed (4-bit q ^ 8, 8-bit q ^ 0x80); readers flip back
   BufRef r8, r8s;  // PF8 (large prefill steps): Hadamard-rotated int8 copy [N][K] and its per-row scales (kernels/linear/pf8.metal)
   int N = 0, K = 0, bits = 4;

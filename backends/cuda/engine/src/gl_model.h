@@ -104,6 +104,15 @@ class GlModel {
   int fp4pf = 0, fp4_min = 64;  // GL_FP4_PREFILL (opt-in W4A4 prefill), GL_FP4_MIN rows
   uint8_t *aq4 = nullptr, *asf4 = nullptr;
   float* d_amax = nullptr;
+  // lane pf082s, GL_FP4_PREFILL 5 (every layer linear) / 6 (MLP only): one global scale per row (2688 / row amax, the
+  // QAD recipe's per-token scale), quantised by the producing kernel (sandwich, swiglu, attention-output quantiser)
+  // straight into aq4 / asf4 with rs[row] = 1 / scale; the GEMM applies rs per row in its epilogue (gl_fp4x.cu)
+  float* d_rs = nullptr;
+  uint8_t *d_lflag = nullptr, *h_lflag = nullptr;  // 1 on logit rows (their bf16 swiglu output is still written)
+  bool fq = false;  // this step: per-row FP4 prefill on (mode >= 5 and enough rows)
+  int fp4_keep = 0;        // GL_FP4_KEEP (pf082s): mode 5 attention linears kept exact (1 qkv, 2 o)
+  bool lin_keep = false;   // set around one lin() call: run it on the exact path
+  bool fp4_mlp_only() const { return fp4pf == 3 || fp4pf == 4 || fp4pf == 6; }
   bf16 *xg = nullptr, *yg = nullptr;  // logit rows gathered for their exact recompute under FP4 prefill
   int* d_tab = nullptr;
   int* h_tab = nullptr;  // pinned
@@ -111,7 +120,12 @@ class GlModel {
       *d_thr = nullptr, *d_lrows = nullptr, *d_tiles1 = nullptr, *d_tiles8 = nullptr, *d_tiles16 = nullptr;
   int T = 0, S = 0, NLR = 0, n_t1 = 0, n_t8 = 0, n_t16 = 0;
   bool any_long = false, att_tc = true;
-  int tc_tok = 16;  // tokens per tensor-core attention block (GL_TC_TOK)
+  int tc_tok = 8;  // tokens per tensor-core attention block (GL_TC_TOK; pf082s: default 8, was 16)
+  bool tc_slide = true;   // GL_TC_SLIDE (pf082s; default on since 21 Dec)
+  int tc_kt = 32;         // GL_TC_KT (pf082s; default 32 since 21 Dec)
+  int tc_st = 2;          // GL_TC_ST (pf082s)
+  bool tc_minb2 = true;   // GL_TC_MINB=2 (pf082s; default since 21 Dec)
+  bool fp4_nlr = true;    // GL_FP4_NLR (pf082s)
   static constexpr int SPLIT_MAX = 64;
   int ns_glob = 1, ns_slide = 1, split_chunk = 256, split_chunk_s = 256;
   float* apart = nullptr;

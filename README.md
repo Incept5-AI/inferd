@@ -19,7 +19,7 @@ decoding for every agent, a paged KV cache, a prefix cache that hands one agent'
 contexts that do not fit in memory, and an API that lets the agent framework decide what the cache keeps. Apache 2.0.
 
 **Website: [inferd.incept5.ai](https://inferd.incept5.ai)** · [Get started](#getting-started) ·
-[Benchmarks](#benchmarks) · [Release 0.8.1](https://github.com/Incept5-AI/inferd/releases/tag/v0.8.1)
+[Benchmarks](#benchmarks) · [Release 0.8.2](https://github.com/Incept5-AI/inferd/releases/tag/v0.8.2)
 
 ## What each machine runs
 
@@ -95,6 +95,23 @@ under exact and 2,813 under fast (18% less; `quick64.py`). On a DGX Spark, 64 ag
 less; agent-test sweep), and exact's full-precision cache holds fewer agents: the Spark was sized for 128 under exact
 against 256 under fast. The quality data: [docs/BENCHMARKS.md §4](docs/BENCHMARKS.md#4-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
+
+## What's new in 0.8.2
+
+24 December 2026 ([CHANGELOG](CHANGELOG.md)). **Faster prefill for the tier-1 models on the DGX Spark and the Mac, and
+random seeds.** Every default stays exact (byte-identical, or a step size / order change that passed the KL gate).
+
+- **DGX Spark, NemoChonk-Nano:** served prefill 4k 1,640 -> 2,403 tok/s, 32k 1,377 -> 2,312, 128k 889 -> 1,700.
+- **DGX Spark, Muse Glimmer 1.5 (NVFP4):** served prefill 32k 1,148 -> 1,229 tok/s, 120k 947 -> 1,063.
+- **DGX Spark, Qwen4-35B-A3B (FP8):** served prefill 16k 3,677 -> 4,237 tok/s, 60k 3,250 -> 3,776. Wider prompt steps
+  beside decoders raise their p99 gap during a long prefill (384 -> 632 ms at 32k); `PREFILL_BUSY=1024` restores
+  0.8.1's.
+- **Mac, served prefill:** DeepSeek V4.1 Flash on a 256 GB Mac Studio +26.5% at 8k to +46.0% at 128k; Qwen4 GGUF on a
+  32 GB Mac mini M6 +13.7-17.9% at 4k-32k (64 GB+ Macs convert GGUF at load and are unchanged); NemoChonk-Nano +12-20%
+  and NemoChonk-Flash +16-21% on a 512 GB Mac Studio.
+- **Seeds:** a request without `seed` gets a random one per server (logged, and replayable); 0.8.1 repeated the
+  previous server's replies after a restart.
+- **Fixed:** wrong expert output on DGX Spark Qwen4 steps of 8,192+ rows (not reached at 0.8.1's defaults).
 
 ## What's new in 0.8.1
 
@@ -605,23 +622,23 @@ download stays `inferd-0.6.0-spark-cuda13-arm64.tar.gz` from the v0.6.0 release.
 ## Getting started
 
 You need a Mac with Apple Silicon on macOS 27 or 26 and Python 3.12, or an NVIDIA DGX Spark. The steps are for release
-0.8.1. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
+0.8.2. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
 steps, with a client example in 14 languages, are on **[inferd.incept5.ai](https://inferd.incept5.ai/start.html)**.
 
-<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.8.1 release</summary>
+<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.8.2 release</summary>
 
-Download [inferd-0.8.1-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.8.1/inferd-0.8.1-macos27-arm64.tar.gz)
-and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.8.1/inferd-0.8.1-macos27-arm64.tar.gz.sha256)
-from the [v0.8.1 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.8.1). No Xcode needed. The release gate
+Download [inferd-0.8.2-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.8.2/inferd-0.8.2-macos27-arm64.tar.gz)
+and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.8.2/inferd-0.8.2-macos27-arm64.tar.gz.sha256)
+from the [v0.8.2 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.8.2). No Xcode needed. The release gate
 passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: the
-`inferd-0.8.1-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
+`inferd-0.8.2-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
 
 ```bash
-cd ~/Downloads && shasum -a 256 -c inferd-0.8.1-macos27-arm64.tar.gz.sha256   # prints OK
-tar xzf inferd-0.8.1-macos27-arm64.tar.gz && cd inferd-0.8.1
+cd ~/Downloads && shasum -a 256 -c inferd-0.8.2-macos27-arm64.tar.gz.sha256   # prints OK
+tar xzf inferd-0.8.2-macos27-arm64.tar.gz && cd inferd-0.8.2
 ```
 
-**macOS 26 (beta): build from source.** 0.8.1 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
+**macOS 26 (beta): build from source.** 0.8.2 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
 kernels are built and checked with macOS 27's Metal tools, and in our tests a build made for macOS 26 gave wrong answers
 when run on macOS 27 (MLX's neural-accelerator matrix kernels, on long prompts), so each build only runs on the macOS it
 was made for. Building on your macOS 26 Mac compiles it for that system, and it should work: release 0.4.0 passed the
@@ -631,7 +648,7 @@ It needs Xcode (not just the Command Line Tools) and its Metal compiler, once: `
 MetalToolchain` (see [Building from source](#building-from-source)). Then carry on from step 2 in `backends/metal/` (the Mac engine's directory since 0.7.3; it was `engine/` up to v0.7.2):
 
 ```bash
-git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.8.1 && cd backends/metal
+git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.8.2 && cd backends/metal
 ./build.sh                                   # under a minute
 ```
 

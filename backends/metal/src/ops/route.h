@@ -248,6 +248,13 @@ struct RoutePolicy {
   }
   // The route for (W, M): the first entry that takes it. Aborts when a kernel cannot read the weight (capability
   // table) or nothing matches (no silent fallthrough; the affine table always ends in a catch-all).
+  // pick without one kernel (QA8_SKIP: a linear kept on bf16 activations takes the next route in the table)
+  Kern pick_skip(const Shape& W, int M, bool a8, Kern skip) const {
+    for (const Route& r : kAffine)
+      if (r.k != skip && takes(r, W, M, a8)) return checked(r.k, W);
+    fprintf(stderr, "route: no GEMM route for N=%d K=%d bits=%d at %d rows\n", W.N, W.K, W.bits, M);
+    exit(1);
+  }
   Kern pick(const Shape& W, int M, bool a8) const {
     for (const Route& r : kAffine)
       if (takes(r, W, M, a8)) return checked(r.k, W);

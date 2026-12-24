@@ -737,6 +737,15 @@ q4_drafter() {
             continue
           fi
         fi
+        # The 32 GB class (pf082m, 21 Dec): the engine drops the drafter if, with it, the KV pool would not hold every
+        # agent's context (--agent-context + 1,024 tokens of turns, capped at --context): DRAFT_KV_CTX in tools/server.mm,
+        # which has the allocator's numbers (this script's estimate is 0.1-0.15 GiB off). Mac mini M6, quick64: kept at
+        # 4 x 4k / 4 x 8k (149 / 143 tok/s vs 88 / 86 with none), dropped at 4 x 16k / 8 x 8k (88 vs 71 / 58).
+        if [[ $ch == auto && $CHIP_CLASS == 32gb && -z ${DRAFT_KV_CTX:-} ]]; then
+          local -i dkc=$(( ACTX + 1024 ))
+          [[ ${MAXCTX:-} == <-> ]] && (( MAXCTX > 0 && dkc > MAXCTX )) && dkc=$MAXCTX
+          export DRAFT_KV_CTX=$dkc
+        fi
         DRAFT=$d dwhy="$MI_DRAFT_REPO, $REPLY; $src"; unset MTP; why="$c $d"; break ;;
     esac
   done
@@ -864,6 +873,11 @@ elif [[ ${1:-} == start ]]; then
     [[ $GGUF_ARCH == qwen4exp || -f $MODEL/inferd-ple-multipliers.safetensors ]] || grep -q layer_multipliers $MODEL/model.safetensors.index.json 2>/dev/null ||
       need "$MODEL lacks the n-gram layer multipliers (mlx-lm conversions drop them): run python3 tools/qwen4_ple_multipliers.py $MODEL"
     if (( RAM_GB < 128 )); then
+      # pf082m (21 Dec): a 32 GB start for one agent (--agents 1) takes 2,048-row steps: served B=1 prefill on the M6
+      # +6..8% (with 64-row expert tiles; pfd-q4-m62-s2k64) for a 56k- instead of 72k-token bf16 KV pool, still above
+      # one request's context there. Two agents keep 1,024 (2 x 32k needs the 72k). 4,096 left 24k and refused 32k
+      # prompts (pfd-q4-m62-s4k64).
+      if (( RAM_GB < 48 )) && [[ ${o_agents:-} == 1 ]]; then export PREFILL_STEP=${PREFILL_STEP:-2048}; fi
       export PREFILL_STEP=${PREFILL_STEP:-$(( RAM_GB < 48 ? 1024 : 2048 ))}
       SNAP_PER=1
     fi
@@ -952,6 +966,10 @@ elif [[ ${1:-} == start ]]; then
     o_spill=off DRAFT=
     case $BR in
       ds)    RUNNING=${o_agents:-8} MAXCTX=${o_ctx:-135168} STEP=2048 BRNAME="DeepSeek V4.1 Flash" BRMIN=512
+             # pf082m (22 Dec): below 448 GB (the 256 GB form: EXL3 experts, FP8 Engram read from the SSD) 4,096-row prompt
+             # chunks fill the EXL3 expert tiles better: served ttft 32k +5.8%, 128k +8.4% (8k -3%), +1.7 GiB allocated,
+             # same bits (pfm-b27-dsbytes-s256), degen 2 / 4 x 16k PASS; results/pf082m-2026-12-21
+             if (( RAM_GB < 448 )); then STEP=4096; fi
              if (( ${DS_STEP:-0} > 0 )); then STEP=$DS_STEP; fi  # DS_STEP: ds_server's step_tokens (dsopt A/Bs)
              # DSpark drafts (the checkpoint's own mtp.0-2 head) by default when the checkpoint has it, for up to 8
              # requests decoding together (ds-mac: drafted replies equal plain ones, served --ref n = 1 / 4 / 8 / 16; 0.7.7

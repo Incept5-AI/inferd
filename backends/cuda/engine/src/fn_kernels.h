@@ -28,6 +28,7 @@ void k_hc_mix(const bf16* nrm, const bf16* up, const bf16* dn, int M, bf16* mixe
               cudaStream_t st);
 // hs_s = bf16(hs_s + bf16(out * inj_s))
 void k_hc_inject(bf16* hs, const bf16* out, const float* inj, int M, cudaStream_t st);
+void k_hc_inject_norm(bf16* hs, const bf16* out, const float* inj, const float* w, int M, bf16* nrm, cudaStream_t st);
 // MXFP8 activation quant of x [M][K] (K % 32 == 0) into the Sm1xx MX layout
 void k_quant_mx8(const bf16* x, int ldx, int M, int K, fp8* q, uint8_t* sf, cudaStream_t st);
 // shared expert: q/sf = mx8(bf16(bf16(silu(g)) * u)) for gu [M][2*I] = gate | up

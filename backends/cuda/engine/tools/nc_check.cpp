@@ -233,6 +233,40 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  if (cmd == "pfprof") {  // nc_test pfprof MODEL_DIR TOKENS CHUNK [REPS=2] [MAXLEN=0]: prefill timing on real text
+    // (lane pf082m, 21 Dec): the first line of TOKENS prefilled in CHUNK-row steps, REPS times from a zeroed slot;
+    // wall and GPU tok/s per rep; PROF_KERNELS=1 profiles the last rep's steps (each dispatch its own command buffer)
+    if (argc < 5) { fprintf(stderr, "usage: nc_test pfprof MODEL_DIR TOKENS CHUNK [REPS] [MAXLEN]\n"); return 1; }
+    auto seqs = read_toks(argv[3]);
+    const int chunk = atoi(argv[4]), reps = argc > 5 ? atoi(argv[5]) : 2, maxlen = argc > 6 ? atoi(argv[6]) : 0;
+    if (seqs.empty() || chunk < 1) { fprintf(stderr, "pfprof: no tokens or bad chunk\n"); return 1; }
+    std::vector<int> toks = seqs[0];
+    if (maxlen > 0 && (int)toks.size() > maxlen) toks.resize(maxlen);
+    const int L = (int)toks.size();
+    nc::Model m(dir, params, chunk, 1, (L + 8 + 31) / 32 * 32, 1);
+    fprintf(stderr, "loaded %.1f GiB in %.1f s; device memory in use %.1f GiB\n", m.weight_bytes / 1073741824.0, now() - t0,
+            gpu_used_gib());
+    for (int rep = 0; rep < reps; rep++) {
+      m.zero_slot(0);
+      double t1 = now(), gpu = 0;
+      // PFPROF_DUMP=FILE (lane pf082m): every step's last-row logits (fp32, V each) appended to FILE on the last rep, for
+      // comparing two builds or knobs offline (a few positions; timing includes the copies)
+      static const char* dump = knob::raw(KN::PFPROF_DUMP);
+      FILE* df = dump && rep == reps - 1 ? fopen(dump, "wb") : nullptr;
+      for (int p = 0; p < L; p += chunk) {
+        gpu += m.step(0, toks.data() + p, p, std::min(chunk, L - p), 1);
+        if (df) fwrite(m.logit_rows(), 4, (size_t)m.cfg.V, df);
+      }
+      if (df) fclose(df);
+      const double pf = now() - t1;
+      uint64_t hsh = 1469598103934665603ull;  // FNV-1a over the last row's logits bytes (a same-bits check)
+      const unsigned char* lb = (const unsigned char*)m.logit_rows();
+      for (size_t i = 0; i < (size_t)m.cfg.V * 4; i++) hsh = (hsh ^ lb[i]) * 1099511628211ull;
+      printf("pfprof rep %d: %d tokens chunk %d: wall %.3f s = %.1f tok/s; GPU %.3f s = %.1f tok/s; top-1 %d; logits fnv %016llx\n", rep, L,
+             chunk, pf, L / pf, gpu, L / gpu, argmax(m.logit_rows(), m.cfg.V), (unsigned long long)hsh);
+    }
+    return 0;
+  }
   if (cmd == "bench") {
     const int L = atoi(argv[3]), N = argc > 4 ? atoi(argv[4]) : 64, chunk = argc > 5 ? atoi(argv[5]) : 512;
     nc::Model m(dir, params, chunk, 1, L + N + 8, 1);
@@ -240,6 +274,18 @@ int main(int argc, char** argv) {
             gpu_used_gib());
     std::vector<int> toks(L);
     for (int i = 0; i < L; i++) toks[i] = 1000 + (i * 7919) % 100000;
+    // BENCH_TOKS=<file> (lane pf082s, 22 Dec; IDEAS #104): the prompt is the first L ids of the file's longest line (real
+    // text: routing and the indexer's key selection depend on it), not the synthetic ids above. Empty = synthetic.
+    if (const char* bt = getenv("BENCH_TOKS"); bt && *bt) {
+      std::ifstream f(bt);
+      std::string line, best;
+      while (std::getline(f, line)) if (line.size() > best.size()) best = line;
+      std::istringstream is(best);
+      std::vector<int> real;
+      for (int v; is >> v;) real.push_back(v);
+      if ((int)real.size() < L) { fprintf(stderr, "BENCH_TOKS: %zu ids < %d\n", real.size(), L); return 1; }
+      std::copy(real.begin(), real.begin() + L, toks.begin());
+    }
     for (int rep = 0; rep < 2; rep++) {
       m.zero_slot(0);
       double t1 = now(), gpu = 0;

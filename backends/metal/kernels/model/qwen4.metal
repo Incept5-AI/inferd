@@ -404,6 +404,44 @@ kernel void hc_inject_norm(device bfloat* hx [[buffer(0)]], device const bfloat*
   for (int i = tid; i < p.H; i += 1024) o[i] = bfloat(float(xr[i]) * r * (1.f + float(w[s * p.H + i])));
 }
 
+// hc_inject_norm with each thread's updated values kept in registers for the normalised store (pf082m, HC_INJN_REG):
+// the same values (bf16-rounded sums) and arithmetic, one read of the stream instead of two. H <= 4 x 1024.
+kernel void hc_inject_norm_r(device bfloat* hx [[buffer(0)]], device const bfloat* branch [[buffer(1)]],
+                             device const float* injw [[buffer(2)]], device const bfloat* w [[buffer(3)]],
+                             device bfloat* out [[buffer(4)]], constant HcNormArgs& p [[buffer(5)]],
+                             uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[32];
+  const int s = tg.x, t = tg.y;
+  device bfloat* xr = hx + (size_t)t * p.hc * p.H + s * p.H;
+  device const bfloat* br = branch + (size_t)t * p.H;
+  const float wi = injw[t * p.hc + s];
+  float ss = 0;
+  bfloat keep[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int i = tid + j * 1024;
+    if (i < p.H) {
+      const float v = float(bfloat(float(xr[i]) + float(bfloat(float(br[i]) * wi))));
+      keep[j] = bfloat(v);
+      xr[i] = keep[j];
+      ss += v * v;
+    }
+  }
+  ss = simd_sum(ss);
+  if (lane == 0) part[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) part[0] = simd_sum(lane < 32 ? part[lane] : 0.f);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float r = rsqrt(part[0] / p.H + p.eps);
+  device bfloat* o = out + (size_t)t * p.hc * p.H + s * p.H;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int i = tid + j * 1024;
+    if (i < p.H) o[i] = bfloat(float(keep[j]) * r * (1.f + float(w[s * p.H + i])));
+  }
+}
+
 // ---- Two-launch hyper-connection for decode-sized steps (HC_V2; Qwen35::hyper_pre) ----
 // Launch 1 (hc_nd): threadgroup (g, s, t) RMS-normalises stream s of row t (after applying a pending injection of
 // the previous block's output: x + bf16(branch * injw[t, s]), rounded as hc_inject does) into threadgroup memory,

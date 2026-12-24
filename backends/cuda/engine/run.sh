@@ -67,6 +67,22 @@ elif [ "${MODEL:-27b}" = q4 ]; then  # Qwen4-35B-A3B in Qwen's FP8 layout (-DFN 
   # GGUF has no MTP layer, so drafting is off there.
   grep -q '"mtp\.' $SNAP/model.safetensors.index.json || { SPEC=0; echo "q4: no MTP layer in $SNAP: drafting off"; }
   export MAX_CTX=${MAX_CTX:-65536} DRAFT_BLOCK=${DRAFT_BLOCK:-4} MTP_LM8=${MTP_LM8:-1} MTP_VOCAB=${MTP_VOCAB:-98304} FN_GRAPH=${FN_GRAPH:-1}
+  # PREFILL_SOLO=4096 (pf082s, 21 Dec): a lone prefill takes 4096-row steps (each 128-token expert tile re-reads its
+  # weights half as often): q4_check 4k +4.5%, 32k +2% (paired, pfM); logits byte-identical to 2048, served
+  # replies identical (sref, spec 0 and 1); +1.2 GiB scratch. Steps beside decoders keep PREFILL_BUSY (1024).
+  # 8192 since 22 Dec (pf082s, main's ruling): with the grid.y fix (8c6828f3) 8,192-row steps score like 4,096 against the
+  # chunked bf16 reference (pfBP: D16 PASS, D 0, median ratio 1.0; before the fix they were wrong, pfBB). 32k lone prefill
+  # 4,096 -> 8,192-row steps: pfBR6. 16384 stays off (more memory for little more).
+  export PREFILL_SOLO=${PREFILL_SOLO:-8192}
+  # GEMM_SWZ_MIN=4096 (pf082s, 22 Dec; IDEAS #166): bf16 GEMMs of >= 4,096 rows take CUTLASS's 8-wide swizzled tile order
+  # (tile order only: logits byte-identical, pfAV; served --ref MATCH at spec 0 and 1 at the production unit's settings, pfAZ).
+  # 32k real-text lone prefill at 4,096-row steps 3,810/3,759 -> 3,986/3,947 tok/s (pfAV6); 1,024 / 2,048-row steps keep
+  # the identity order (pfAY6: within noise either way). Memory unchanged (80.0 GiB allocated both ways).
+  export GEMM_SWZ_MIN=${GEMM_SWZ_MIN:-4096}
+  # PREFILL_BUSY=2048 (pf082s, 22 Dec; scheduler default 1024): prefill rows per step beside decoders. quick64 16 x 16k prime
+  # 85.7/85.8 -> 75.1/75.1 s (pfBC6); a 32k cold prompt's TTFT under 8 decoders 11.07/11.0 -> 9.69/9.76 s, the decoders' p99 gap
+  # during it 379/364 -> 636/650 ms (1.7x; main's bar 2x; pfBH6). D16 of the 2,048-row schedule vs 1,024 PASS (pfAE dumps).
+  export PREFILL_BUSY=${PREFILL_BUSY:-2048}
   # the checkpoint keeps its tokenizer and chat template in tokenizer-compat/: the front end gets them plus the configs
   FE=$(cd .. && pwd)/data/q4fe; mkdir -p $FE
   cp -L $SNAP/tokenizer-compat/* $SNAP/config.json $SNAP/generation_config.json $FE/ || { echo "q4: no tokenizer-compat in $SNAP"; exit 1; }

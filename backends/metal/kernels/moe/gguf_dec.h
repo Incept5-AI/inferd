@@ -134,6 +134,71 @@ inline void gg_dec16(device const uchar* row, int k, thread GG16& d, threadgroup
 }
 // sum_i w_i x[i] = a * sum_i q[i] x[i] - b * sx (sx = sum_i x[i]); the symmetric types skip the b term
 
+// gg_dec16's codes straight to int8 (lane pf082m, 21 Dec): the same codes, a and b, without the half round trip
+// (code -> half -> int -> char was two conversions a value in the staging loop) and, for IQ4_XS, the codebook as int8
+// in threadgroup memory (tqc, gg_tqc_init). The NVFP4 types keep gg_dec16 (their codes are not integers).
+template <int ET>
+inline void gg_tqc_init(threadgroup char* tqc, uint tid) {
+  if (ET == 23) {
+    if (tid < 16) tqc[tid] = (char)(int)kIQ4NL[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+template <int ET>
+inline void gg_dec16c(device const uchar* row, int k, thread char* c, thread float& a, thread float& bb,
+                      threadgroup const char* tqc) {
+  uchar q[16];
+  bb = 0;
+  if (ET == 8) {
+    device const uchar* b = row + (k >> 5) * 34;
+    gg_ld16s(b + 2 + (k & 31), q);
+#pragma unroll
+    for (int i = 0; i < 16; i++) c[i] = as_type<char>(q[i]);
+    a = gg_half(b);
+  } else if (ET == 12 || ET == 13) {
+    constexpr int BB = ET == 12 ? 144 : 176, QS = ET == 12 ? 16 : 48;
+    device const uchar* b = row + (k >> 8) * BB;
+    const int o = k & 255, j = o >> 5, l0 = o & 31, sh = (j & 1) * 4;
+    int sc, m;
+    gg_scale_min_k4(b + 4, j, sc, m);
+    gg_ld16a(b + QS + (j >> 1) * 32 + l0, q);
+    thread uint* qw = (thread uint*)q;
+    thread uint* cw = (thread uint*)c;
+    if (ET == 12) {
+#pragma unroll
+      for (int w = 0; w < 4; w++) cw[w] = (qw[w] >> sh) & 0x0F0F0F0Fu;
+    } else {
+      uchar h[16];
+      gg_ld16a(b + 16 + l0, h);
+      thread uint* hw = (thread uint*)h;
+#pragma unroll
+      for (int w = 0; w < 4; w++) cw[w] = ((qw[w] >> sh) & 0x0F0F0F0Fu) | (((hw[w] >> j) & 0x01010101u) << 4);
+    }
+    a = gg_half(b) * float(sc);
+    bb = gg_half(b + 2) * float(m);
+  } else if (ET == 14) {
+    device const uchar* b = row + (k >> 8) * 210;
+    const int o = k & 255, hf = o >> 7, g = (o & 127) >> 5, l0 = o & 31;
+    uchar h[16];
+    gg_ld16s(b + hf * 64 + (g & 1) * 32 + l0, q);
+    gg_ld16s(b + 128 + hf * 32 + l0, h);
+    const int nsh = (g >> 1) * 4, hsh = 2 * g;
+#pragma unroll
+    for (int i = 0; i < 16; i++) c[i] = (char)((int)(((q[i] >> nsh) & 15) | (((h[i] >> hsh) & 3) << 4)) - 32);
+    a = gg_half(b + 208) * float(((device const char*)b)[192 + (o >> 4)]);
+  } else {  // IQ4_XS (ET 23)
+    device const uchar* b = row + (k >> 8) * 136;
+    const int o = k & 255, j = o >> 5, hi = (o >> 4) & 1;
+    const int shw = b[2] | (b[3] << 8);
+    const int ls = ((b[4 + (j >> 1)] >> (4 * (j & 1))) & 15) | (((shw >> (2 * j)) & 3) << 4);
+    gg_ld16b(b + 8 + j * 16, q);
+    const int s4 = hi ? 4 : 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++) c[i] = tqc[(q[i] >> s4) & 15];
+    a = gg_half(b) * float(ls - 32);
+  }
+}
+
 // The gathered GEMMs' tile list (gg_tiles, kernels/moe/moe_gg.metal): tiles[0].x = the number of tiles, tiles[1 + t] =
 // (expert, first sorted row, rows) of tile t, TM rows each. Written once per launch by one thread; each GEMM
 // threadgroup reads its own entry (it used to walk every expert's offsets itself, all 128 threads, every threadgroup).
@@ -142,4 +207,66 @@ inline bool gg_tile(device const int4* tiles, uint y, thread int& e, thread int&
   const int4 t = tiles[1 + y];
   e = t.x, r0 = t.y, nr = t.z;
   return true;
+}
+
+// GG_PF (lane pf082m, 22 Dec): gg_dec16c split into a load of the raw bytes (gg_raw_ld, issued a K slice ahead, before
+// the slice's matmuls, so its DRAM latency overlaps them: Splash's payload prefetch) and the decode from registers
+// (gg_dec16r): the same bytes and the same expressions as gg_dec16c, so the same codes, a and b. Q4_K, Q5_K, IQ4_XS.
+struct GGRaw { uint4 h, q, x; };
+template <int ET>
+inline void gg_raw_ld(device const uchar* row, int k, thread GGRaw& r) {
+  const int o = k & 255, j = o >> 5, l0 = o & 31;
+  if (ET == 12) {
+    device const uchar* b = row + (k >> 8) * 144;
+    r.h = *(device const uint4*)b;
+    r.q = *(device const uint4*)(b + 16 + (j >> 1) * 32 + l0);
+  } else if (ET == 13) {
+    device const uchar* b = row + (k >> 8) * 176;
+    r.h = *(device const uint4*)b;
+    r.q = *(device const uint4*)(b + 48 + (j >> 1) * 32 + l0);
+    r.x = *(device const uint4*)(b + 16 + l0);
+  } else {  // IQ4_XS: 8-byte header, 16 code bytes (8-aligned)
+    device const uchar* b = row + (k >> 8) * 136;
+    r.h.xy = *(device const uint2*)b;
+    r.q.xy = *(device const uint2*)(b + 8 + j * 16);
+    r.q.zw = *(device const uint2*)(b + 8 + j * 16 + 8);
+  }
+}
+inline float gg_half_t(thread const uchar* p) { return float(as_type<half>(ushort(p[0] | (ushort(p[1]) << 8)))); }
+inline void gg_scale_min_k4_t(thread const uchar* s, int j, thread int& sc, thread int& m) {
+  if (j < 4) { sc = s[j] & 63; m = s[j + 4] & 63; }
+  else { sc = (s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4); m = (s[j + 4] >> 4) | ((s[j] >> 6) << 4); }
+}
+template <int ET>
+inline void gg_dec16r(thread const GGRaw& r, int k, thread char* c, thread float& a, thread float& bb,
+                      threadgroup const char* tqc) {
+  const int o = k & 255, j = o >> 5;
+  thread const uchar* hb = (thread const uchar*)&r.h;
+  bb = 0;
+  if (ET == 12 || ET == 13) {
+    const int sh = (j & 1) * 4;
+    int sc, m;
+    gg_scale_min_k4_t(hb + 4, j, sc, m);
+    thread const uint* qw = (thread const uint*)&r.q;
+    thread uint* cw = (thread uint*)c;
+    if (ET == 12) {
+#pragma unroll
+      for (int w = 0; w < 4; w++) cw[w] = (qw[w] >> sh) & 0x0F0F0F0Fu;
+    } else {
+      thread const uint* hw = (thread const uint*)&r.x;
+#pragma unroll
+      for (int w = 0; w < 4; w++) cw[w] = ((qw[w] >> sh) & 0x0F0F0F0Fu) | (((hw[w] >> j) & 0x01010101u) << 4);
+    }
+    a = gg_half_t(hb) * float(sc);
+    bb = gg_half_t(hb + 2) * float(m);
+  } else {
+    const int hi = (o >> 4) & 1;
+    const int shw = hb[2] | (hb[3] << 8);
+    const int ls = ((hb[4 + (j >> 1)] >> (4 * (j & 1))) & 15) | (((shw >> (2 * j)) & 3) << 4);
+    thread const uchar* q = (thread const uchar*)&r.q;
+    const int s4 = hi ? 4 : 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++) c[i] = tqc[(q[i] >> s4) & 15];
+    a = gg_half_t(hb) * float(ls - 32);
+  }
 }

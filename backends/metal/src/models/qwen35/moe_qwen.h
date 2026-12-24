@@ -46,10 +46,22 @@ inline bool Qwen35::moe2(const Layer& ly, int T) const {
          cfg.hidden % 64 == 0 && cfg.moe_inter % 128 == 0 && ly.router.N <= cfg.experts + 1;
 }
 
-inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R) {
+inline void Qwen35::gqmm(Enc& e, const BufRef& A0, const MoeW& W, const BufRef& C, int R, const BufRef* perm, int pdiv) {
+  // perm (GG_NOGATHER, pf082m): A0 holds the token rows and sorted row r reads token perm[r] / pdiv, as moe_gather
+  // would have copied it. Kernels that cannot read rows in place get the gather here, so every caller stays correct.
+  BufRef A = A0;
+  const auto gather_here = [&] {
+    if (!perm) return;
+    struct { int K, div; } ga{W.K, pdiv};
+    e.k("moe_gather").buf(0, A0).buf(1, *perm).buf(2, mxs).args(3, ga);
+    e.threads(S3(W.K, R), S3(256));
+    A = mxs;
+    perm = nullptr;
+  };
+  if (!W.gt) gather_here();
   if (W.gt) {  // GGUF_NATIVE: kernels/moe/moe_gg.metal gg_gqmm (any GPU: fp32 simdgroup matrices)
     if (W.N % 32 || W.K % 64) { fprintf(stderr, "GGUF_NATIVE: gathered GEMM needs N %% 32 == 0 and K %% 64 == 0\n"); exit(1); }
-    struct { int R, N, K, E, rb; } a{R, W.N, W.K, W.E, (int)W.rb};
+    struct { int R, N, K, E, rb, div; } a{R, W.N, W.K, W.E, (int)W.rb, 0};
     char nm[40];
     static const int nax_mode = knob::i(KN::GGUF_NATIVE_NAX);
     if (!gg_tiles.buf) { fprintf(stderr, "GGUF_NATIVE: no tile list (the knob was off when the model was built)\n"); exit(1); }
@@ -59,8 +71,24 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
     // 1,024-token step (8,192 routed rows, ~32 an expert), random blocks, ms a launch: IQ4_XS gate/up 64-row 8.27, 32-row
     // 7.48; Q4_K down 4.98 / 4.19 (the 64-row tiles run half empty); every tile shape writes the same bytes (scratch qbench).
     // NVFP4 stacks (types 100 / 101: Basalt packs, nvfp4-mac) keep the 0.8.0 rule: their tile shapes were not byte-compared.
+    // pf082m (21 Dec): GGUF types take 64-row tiles again from 64 rows an expert (2,048-row prefill steps and up): M6,
+    // IQ4_XS, engine prefill at 2,048-row steps 1,430 -> 1,489 tok/s at 4k (pfe3-q4-m62-c2048); 1,024-row steps (~32 an
+    // expert) keep 32-row tiles.
     const bool q4o = W.gt < 100;
-    const int tm = !nax ? 32 : nax_mode == 16 || nax_mode == 32 || nax_mode == 64 ? nax_mode : per >= (q4o ? 1 << 30 : 16) ? 64 : per >= 4 ? 32 : 16;
+    int tm = !nax ? 32 : nax_mode == 16 || nax_mode == 32 || nax_mode == 64 ? nax_mode : per >= (q4o ? 64 : 16) ? 64 : per >= 4 ? 32 : 16;
+    // GG_LIVE64 (pf082m, experiment): 64-row tiles from GG_LIVE64 rows an expert on the mean, whatever GGUF_NATIVE_NAX
+    // says, with live-row dispatch inside (a tile of <= 32 live rows multiplies 32): each expert's weights read once for
+    // up to 64 rows instead of once a 32-row tile. Same per-output arithmetic (every tile shape writes the same bytes).
+    static const int gg_l64 = knob::i(KN::GG_LIVE64);
+    if (nax && q4o && gg_l64 > 0 && per >= gg_l64 && tm == 32) tm = 64;
+    // GG_LIVE128 (pf082m, experiment): 128-row tiles (128-wide, live ladder 16 / 32 / 64 / 128) from this many rows an
+    // expert on the mean, for the 32-value-run types (Q4_K / Q5_K / IQ4_XS): 2,048-row steps (~64 an expert) put many
+    // experts over 64 rows, which 64-row tiles read twice
+    static const int gg_l128 = knob::i(KN::GG_LIVE128);
+    if (nax && gg_l128 > 0 && per >= gg_l128 && tm == 64 && (W.gt == 12 || W.gt == 13 || W.gt == 23) && W.N % 128 == 0 &&
+        knob::i(KN::GGUF_NAX_TILE) != 0 && knob::on(KN::GGUF_NAX_REG) && knob::on(KN::GG_LIVE) && !knob::i(KN::GG_WH) && !knob::i(KN::GG_A8) &&
+        !knob::on(KN::GG_DEC_OLD) && !knob::i(KN::GG_DIAG))
+      tm = 128;
     struct { int R, E, TM; } ta{R, W.E, tm};
     e.k("gg_tiles").buf(0, moffs).buf(1, gg_tiles).args(2, ta);  // (expert, row tile) list, once per launch
     e.threads(S3(1), S3(1));
@@ -75,12 +103,39 @@ inline void Qwen35::gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C
       const bool wide = (wide_k == 1 || (wide_k == 2 && wide_auto)) && tm >= 32 && W.N % 128 == 0 && W.K % 64 == 0;
       static const bool reg_k = knob::on(KN::GGUF_NAX_REG);  // q4opt: register-resident epilogue indices (same bits)
       const bool reg = reg_k && (q4o || knob::user_set(KN::GGUF_NAX_REG));
-      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s%s", W.gt, tm, wide ? "_n128" : "", reg ? "_r" : "");
-      e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
+      // GG_A8 (lane pf082m, Approx, opt-in): int8 activations (one scale per row per 32 values, quantised while staged)
+      // x the GGUF codes on the integer tensor path, for launches of >= GG_A8 gathered rows (prefill); `fast` only after D10
+      static const int gg_a8 = knob::i(KN::GG_A8);
+      const bool a8 = gg_a8 > 0 && R >= gg_a8 && q4o;
+      // GG_WH (lane pf082m, experiment, Approx until D10): the weights dequantised to half while staged (scales folded in),
+      // one matmul per K slice and no per-run epilogue, for launches of >= GG_WH gathered rows (Splash's staged tile)
+      static const int gg_wh = knob::i(KN::GG_WH);
+      static const bool gg_old = knob::on(KN::GG_DEC_OLD);  // A/B only: the pre-pf082m decode (same bits)
+      // GG_LIVE (pf082m, exact candidate: byte-compare): a 32-row tile holding <= 16 live rows runs as a 16-row matmul
+      // (Splash's moe_live_rows); GG_DIAG (timing only): 1 = decode only the first K slice's weights, 2 = no matmuls
+      static const bool gg_live = knob::on(KN::GG_LIVE);
+      static const int gg_diag = knob::i(KN::GG_DIAG);
+      static const bool gg_pf = knob::on(KN::GG_PF);  // pf082m: next K slice's raw bytes loaded during the matmuls (same bits)
+      const bool wh = gg_wh > 0 && R >= gg_wh && q4o && !a8 && (W.gt == 12 || W.gt == 13);  // Q4_K / Q5_K only: the b-term types it speeds up
+      // GG_SG (pf082m, experiment): per-simdgroup staged tiles, 4 x 32 columns a threadgroup (moe_gg_nax.metal gg_gqmm_sg)
+      static const bool gg_sg = knob::on(KN::GG_SG);
+      const bool sgk = gg_sg && !wh && !a8 && !gg_old && !gg_diag && (tm == 16 || tm == 32) && W.N % 128 == 0 && W.K % 64 == 0 &&
+                       (W.gt == 8 || W.gt == 12 || W.gt == 13 || W.gt == 14 || W.gt == 23);
+      if (sgk) {
+        gather_here();
+        snprintf(nm, sizeof nm, "gg_gqmm_sg_%u_m%d", W.gt, tm);
+        e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
+        e.groups(S3(W.N / 128, (R + tm - 1) / tm + std::min(W.E, R)), S3(128));
+        return;
+      }
+      if (perm) a.div = pdiv;  // rows read in place: buffer 3 is the row map
+      snprintf(nm, sizeof nm, "gg_gqmm_nax_%u_m%d%s%s", W.gt, tm, wide ? "_n128" : "", wh ? "_wh" : a8 ? "_a8" : reg ? (gg_old ? "_rold" : tm == 32 && gg_diag ? (gg_diag == 1 ? "_d1" : "_d2") : tm == 32 && gg_pf ? (gg_live ? "_rlp" : "_rp") : (tm == 32 || tm == 128 || (tm == 64 && gg_l64 > 0)) && gg_live ? "_rl" : "_r") : "");
+      e.k(nm).buf(0, A).buf(1, W.wq).buf(3, perm ? *perm : gg_tiles).buf(4, gg_tiles).buf(5, C).args(6, a);
       if (W.nvs.buf) e.buf(2, W.nvs);  // NVFP4 type 101: the weight_scale_2 table
       e.groups(S3(W.N / (wide ? 128 : 64), (R + tm - 1) / tm + std::min(W.E, R)), S3(wide ? 256 : 128));
       return;
     }
+    gather_here();
     snprintf(nm, sizeof nm, "gg_gqmm_%u", W.gt);
     e.k(nm).buf(0, A).buf(1, W.wq).buf(4, gg_tiles).buf(5, C).args(6, a);
     if (W.nvs.buf) e.buf(2, W.nvs);
@@ -384,9 +439,13 @@ inline void Qwen35::encode_moe(Enc& e, const Layer& ly, int T) {
     e.threads(S3(cfg.moe_inter, R), S3(256));
     ogq(e, eact, ly.edown, edown_out, R, T, 1, 0);
   } else {
-  e.k("moe_gather").buf(0, xn).buf(1, mperm).buf(2, mxs).args(3, ga);
-  e.threads(S3(H, R), S3(256));
-  gqmm(e, mxs, ly.egu, egu_out, R);
+  static const bool gg_ng = knob::on(KN::GG_NOGATHER);
+  if (gg_ng && ly.egu.gt && !lora_cur) gqmm(e, xn, ly.egu, egu_out, R, &mperm, k);  // rows read in place (GGUF native)
+  else {
+    e.k("moe_gather").buf(0, xn).buf(1, mperm).buf(2, mxs).args(3, ga);
+    e.threads(S3(H, R), S3(256));
+    gqmm(e, mxs, ly.egu, egu_out, R);
+  }
   e.k("moe_silu_mul").buf(0, egu_out).buf(1, eact).args(2, ma);
   e.threads(S3(cfg.moe_inter, R), S3(256));
   gqmm(e, eact, ly.edown, edown_out, R);

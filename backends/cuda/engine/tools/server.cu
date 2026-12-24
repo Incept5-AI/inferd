@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
           dr ? (ddir == "mtp" ? "MTP" : "DFlash2") : "off", blk);
 
   Inbox inbox;
+  static const bool step_log_arrive = getenv("STEP_LOG") && atoi(getenv("STEP_LOG"));
   std::thread acceptor([&] {
     while (true) {
       int fd = accept(ls, nullptr, nullptr);
@@ -148,6 +149,9 @@ int main(int argc, char** argv) {
           if (line.empty()) continue;
           try {
             JVal v = JParse(line).parse();
+            if (step_log_arrive && v["op"].s == "gen")  // pf082s STEP_LOG=1: when each request reached the engine (wall)
+              fprintf(stderr, "steplog-arrive id %ld wall %.4f bytes %zu\n", (long)v["id"].i(),
+                      std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(), line.size());
             std::lock_guard<std::mutex> lk(inbox.mu);
             inbox.q.push_back(std::move(v));
           } catch (std::exception& e) {
@@ -213,9 +217,10 @@ int main(int argc, char** argv) {
         if (r->top_p <= 0.f || r->top_p > 1.f) r->top_p = 1.f;
         if (r->top_k < 0) r->top_k = 0;
         if (r->rep <= 0.f) r->rep = 1.f;
-        if (v.has("seed")) {  // JSON numbers are doubles: the seed is hashed from its value
-          uint64_t k = (uint64_t)(int64_t)v["seed"].f(0) * 0x9E3779B97F4A7C15ULL + 0x632BE59BD9B4E019ULL;
-          r->seed0 = (uint32_t)k | 1u, r->seed1 = (uint32_t)(k >> 32);
+        if (v.has("seed")) {  // JSON numbers are doubles: the seed is the value's integer part (sampler.h seed_key)
+          r->seed = (uint64_t)(int64_t)v["seed"].f(0);
+          r->seeded = true;
+          seed_key(r->seed, r->seed0, r->seed1);
         }
         for (auto& t : v["stop"].a) r->stop.insert((int)t.i());
         if (v.has("think_budget")) {  // thinking budget {"at":A,"end":E,"force":[ids]} (thinkstop; src/scheduler.h Req)

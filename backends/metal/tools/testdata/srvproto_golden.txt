@@ -86,23 +86,23 @@ DROP
 {"id":100,"done":"cancelled","p":2,"c":0,"cached":0}
 > {"op":"stats","id":102}
 {"id":102,"done":"ok","stats":{}}
-ACCEPT id=1 max=3 temp=0 top_p=1 top_k=0 rng0=18166583390611423225 proc=0 lp=-1 pres=0 prompt=[1,2,3] stop=[9]
-ACCEPT id=2 max=8 temp=0 top_p=1 top_k=0 rng0=13299778662232264830 proc=0 lp=-1 pres=0 prompt=[1,2] stop=[9]
+ACCEPT id=1 max=3 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1,2,3] stop=[9]
+ACCEPT id=2 max=8 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1,2] stop=[9]
 ACCEPT id=3 max=4 temp=0.699999988 top_p=0.899999976 top_k=40 rng0=5777523539921853504 proc=0 lp=-1 pres=0 prompt=[5] stop=[]
 ACCEPT id=4 max=4 temp=0 top_p=1 top_k=0 rng0=1032058322950273649 proc=0 lp=-1 pres=0 prompt=[5,6] stop=[]
 ACCEPT id=5 max=4 temp=0 top_p=1 top_k=0 rng0=13413667935818076950 proc=0 lp=-1 pres=0 prompt=[5] stop=[]
-ACCEPT id=13 max=3 temp=0 top_p=1 top_k=0 rng0=777972110714431135 proc=1 lp=2 pres=1.5 prompt=[1,2] stop=[]
-ACCEPT id=16 max=3 temp=0 top_p=1 top_k=0 rng0=15890717184386794820 proc=0 lp=-1 pres=0 prompt=[3] stop=[]
-ACCEPT id=17 max=6 temp=0 top_p=1 top_k=0 rng0=15109389248110317257 proc=0 lp=-1 pres=0 prompt=[1,2,3,4,5,6,7,8,9,10] stop=[]
-ACCEPT id=18 max=5 temp=0 top_p=1 top_k=0 rng0=8215255146125864639 proc=0 lp=-1 pres=0 prompt=[1,2,3,4,5,6,7,8,9,10] stop=[]
-ACCEPT id=19 max=2 temp=0 top_p=1 top_k=0 rng0=1701822644111397859 proc=0 lp=-1 pres=0 prompt=[1] stop=[]
-ACCEPT id=-3 max=2 temp=0 top_p=1 top_k=0 rng0=9064866732200279730 proc=0 lp=-1 pres=0 prompt=[1] stop=[]
-ACCEPT id=24 max=3 temp=0 top_p=1 top_k=0 rng0=11943262052384002162 proc=1 lp=-1 pres=0 prompt=[1] stop=[]
-ACCEPT id=29 max=12 temp=0 top_p=1 top_k=0 rng0=12750557885533997170 proc=1 lp=-1 pres=0 prompt=[7,7,7] stop=[14]
-ACCEPT id=30 max=3 temp=0 top_p=1 top_k=0 rng0=3716078366516691813 proc=0 lp=0 pres=0 prompt=[1] stop=[]
-ACCEPT id=33 max=8 temp=0 top_p=1 top_k=0 rng0=15238772717215933471 proc=0 lp=-1 pres=0 prompt=[1,2] stop=[6]
-ACCEPT id=100 max=2 temp=0 top_p=1 top_k=0 rng0=11649243424288597205 proc=0 lp=-1 pres=0 prompt=[1,2] stop=[]
-ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=2587918163596336046 proc=0 lp=-1 pres=0 prompt=[1] stop=[]
+ACCEPT id=13 max=3 temp=0 top_p=1 top_k=0 rng0=random_device proc=1 lp=2 pres=1.5 prompt=[1,2] stop=[]
+ACCEPT id=16 max=3 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[3] stop=[]
+ACCEPT id=17 max=6 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1,2,3,4,5,6,7,8,9,10] stop=[]
+ACCEPT id=18 max=5 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1,2,3,4,5,6,7,8,9,10] stop=[]
+ACCEPT id=19 max=2 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1] stop=[]
+ACCEPT id=-3 max=2 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1] stop=[]
+ACCEPT id=24 max=3 temp=0 top_p=1 top_k=0 rng0=random_device proc=1 lp=-1 pres=0 prompt=[1] stop=[]
+ACCEPT id=29 max=12 temp=0 top_p=1 top_k=0 rng0=random_device proc=1 lp=-1 pres=0 prompt=[7,7,7] stop=[14]
+ACCEPT id=30 max=3 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=0 pres=0 prompt=[1] stop=[]
+ACCEPT id=33 max=8 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1,2] stop=[6]
+ACCEPT id=100 max=2 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1,2] stop=[]
+ACCEPT id=101 max=2 temp=0 top_p=1 top_k=0 rng0=random_device proc=0 lp=-1 pres=0 prompt=[1] stop=[]
 {"id":1,"t":[4]}
 {"id":1,"t":[5]}
 {"id":1,"t":[6]}

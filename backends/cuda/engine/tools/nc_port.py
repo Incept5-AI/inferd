@@ -75,6 +75,7 @@ def common(s):
     s = re.sub(r"\n\s*std::atomic<double> heat_last\{0\.0\};[^\n]*", "", s)
     s = re.sub(r"\n\s*heat_last\.store\(now\(\)\);", "", s)
     s = re.sub(r"\n\s*if \(Enc::prof\) Enc::prof->clear\(\);[^\n]*", "", s)
+    s = re.sub(r"\n\s*if \(Enc::prof && [^)]*\) Enc::prof->clear\(\);[^\n]*", "", s)  # pfprof's last-rep clear (pf082m)
     while "if (Enc::prof) {" in s:
         s = cut_block(s, "if (Enc::prof) {")
     s = cut_block(s, 'if (cmd == "moecheck") {')
@@ -83,7 +84,7 @@ def common(s):
 
 def check(s, name):
     bad = [w for w in ("@autoreleasepool", "NSString", "Gpu ", "json::", "BufRef", "g.dev", "id<MTL", "Enc ", "Enc::",
-                       "heat", "MTLSize") if w in s]
+                       "heat", "MTLSize", "NSProcessInfo") if w in s]
     if bad:
         sys.exit(f"nc_port: {name}: Metal code left over: {bad}")
 
@@ -109,6 +110,25 @@ def port_test():
     body = src[src.index("static double now()"):]
     body = common(body)
     body = body.replace("nc_test logits|gen|bench", "nc_check logits|gen|spec|bench")
+    # BENCH_TOKS=<file> (Spark only; lane pf082s, 22 Dec; IDEAS #104): bench prefills real text instead of synthetic ids
+    bt_at = "    for (int i = 0; i < L; i++) toks[i] = 1000 + (i * 7919) % 100000;\n"
+    bi = body.find(bt_at, body.index('if (cmd == "bench")'))
+    if bi < 0:
+        sys.exit("nc_port: nc_test.mm: bench's synthetic prompt not found (BENCH_TOKS)")
+    bi += len(bt_at)
+    body = body[:bi] + (
+        "    // BENCH_TOKS=<file> (lane pf082s, 22 Dec; IDEAS #104): the prompt is the first L ids of the file's longest line (real\n"
+        "    // text: routing and the indexer's key selection depend on it), not the synthetic ids above. Empty = synthetic.\n"
+        "    if (const char* bt = getenv(\"BENCH_TOKS\"); bt && *bt) {\n"
+        "      std::ifstream f(bt);\n"
+        "      std::string line, best;\n"
+        "      while (std::getline(f, line)) if (line.size() > best.size()) best = line;\n"
+        "      std::istringstream is(best);\n"
+        "      std::vector<int> real;\n"
+        "      for (int v; is >> v;) real.push_back(v);\n"
+        "      if ((int)real.size() < L) { fprintf(stderr, \"BENCH_TOKS: %zu ids < %d\\n\", real.size(), L); return 1; }\n"
+        "      std::copy(real.begin(), real.begin() + L, toks.begin());\n"
+        "    }\n") + body[bi:]
     old = re.search(r"  const json::Value params = json::parse\(ps\.str\(\)\);\n  NSString\* exe = [^\n]*\n  std::string bdir = [^\n]*\n  Gpu g\([^\n]*\n", body)
     if not old:
         sys.exit("nc_port: nc_test.mm: device setup not found")
@@ -130,7 +150,9 @@ def port_server():
            ('#include "../src/core/server_loop.h"', '#include "../../../metal/src/core/server_loop.h"'),
            ('#include "../src/models/nemochonk/model.h"', '#include "../src/nc_model.h"'),
            ('    const json::Value params = json::parse(ps.str());', '    const std::string ptxt = ps.str();\n    const JVal params = JParse(ptxt).parse();'),
-           ('e.iter = [&](const std::function<void()>& body) { @autoreleasepool { body(); } };', 'e.iter = [&](const std::function<void()>& body) { body(); };')]
+           ('e.iter = [&](const std::function<void()>& body) { @autoreleasepool { body(); } };', 'e.iter = [&](const std::function<void()>& body) { body(); };'),
+           # NC_PF_IDLE auto (pf082m): the machine's memory from sysconf (a Spark: 128 GB -> 2048; run_nc.sh sets 4096)
+           ('[NSProcessInfo processInfo].physicalMemory', '(unsigned long long)sysconf(_SC_PHYS_PAGES) * (unsigned long long)sysconf(_SC_PAGE_SIZE)')]
     for a, b in rep:
         if a not in s:
             sys.exit(f"nc_port: nc_server.mm: not found: {a[:70]}")

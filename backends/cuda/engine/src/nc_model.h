@@ -133,6 +133,7 @@ struct Model {
   // scores instead of 32 bisection passes); the same threshold, so the same selected keys
   const bool ix_radix = !getenv("NC_IX_RADIX") || atoi(getenv("NC_IX_RADIX"));
   // NC_XMMA_MT (lane ncopt, 19 Dec): k_xmma tiles of 16 x MT pairs (1, 2 or 4); each row's arithmetic is unchanged
+  // (8: lane pf082s, 21 Dec: 128-pair tiles, so a busy expert's weights are read once per chunk up to 128 pairs)
   const int xmma_mt = getenv("NC_XMMA_MT") ? atoi(getenv("NC_XMMA_MT")) : 4;
   const int moe_mma_decode_min = getenv("NC_MOE_MMA_DECODE_MIN") ? atoi(getenv("NC_MOE_MMA_DECODE_MIN")) : 160;
 
@@ -179,6 +180,8 @@ struct Model {
   void quant_w8(const SafeTensors& ts);
   void read(const float* r, const bf16* w, bf16* Y, int T);
   void write(const Conn& c, const bf16* U0, const bf16* U1, int T);
+  void write_read(const Conn& c, const bf16* U0, const bf16* U1, int T, const float* ra, const bf16* wa, bf16* Ya,
+                  const float* rb, const bf16* wb, bf16* Yb);  // pf082s NC_WR_FUSE
   void gdp(const Layer& y, int T, int S);
   void attn(const Layer& y, int T, int maxn);
   void moe(const Layer& y, int T);

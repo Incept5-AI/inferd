@@ -871,6 +871,7 @@ struct Dsv41 {
       x3s.max_tiles = (int)(RK + c.experts);
       x3s.xa = B(RK * W_ * 2); x3s.xb = B(RK * W_ * 2); x3s.part = B(RK * W_ * 4); x3s.part_floats = RK * W_;
       x3s.nax = g.nax && knob::on(KN::DS_X3_NAX);
+      if (knob::on(KN::DS_X3_GLU)) x3s.part2 = B(RK * I * 4);  // pf082m: the up expert's partials (+RK x I x 4 bytes)
       x3s.tiles = B((size_t)x3s.max_tiles * 16); x3s.tcount = B(16);
       fprintf(stderr, "deepseek_v41: EXL3 routed experts, %.1f GiB; dense EXL3 linears folded to bf16\n", x3_bytes / 1073741824.0);
     }
@@ -2022,14 +2023,23 @@ struct Dsv41 {
               struct { int K, div; } gta{H, K};
               e.k("moe_gather").buf(0, xe).buf(1, perm).buf(2, xs).args(3, gta);
               e.threads(MTLSizeMake(H, RK, 1), MTLSizeMake(256, 1, 1));
-              const int bm = R <= gather_rows ? 8 : 64, mt = (RK + bm - 1) / bm + std::min(E_, RK);  // x3_mm64: each expert decoded once per 64 rows
+              // DS_X3_BM=128 (pf082m, same bits: x3_mm128n runs x3_mm64n's 32-row matmuls): tiles of up to 128 rows on NAX GPUs
+              static const int x3_bm = knob::i(KN::DS_X3_BM);
+              const int bm = R <= gather_rows ? 8 : x3_bm == 128 && x3s.nax ? 128 : 64, mt = (RK + bm - 1) / bm + std::min(E_, RK);  // x3_mm64: each expert decoded once per 64 rows
               struct { int E, M, BM, max_tiles; } ta{E_, RK, bm, mt};
               e.k("ds_a8_tiles").buf(0, offs).buf(1, x3s.tiles).buf(2, x3s.tcount).args(3, ta);
               e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+              if (x3s.part2.buf != nil && !qx && y.xw2.K == I && I % 128 == 0) {  // DS_X3_GLU (pf082m, same bits): had_out x 2 + swiglu + had_in in one pass
+                x3_run(e, x3s, y.xw1, xs, H, iota, x3s.xa, g1, I, mt, bm, RK, 3);
+                x3_run(e, x3s, y.xw3, xs, H, iota, x3s.xb, u3, I, mt, bm, RK, 3, &x3s.part2);
+                x3_glu_had(e, x3s, y.xw1, y.xw3, y.xw2, x3s.xa, mt, bm, c.swiglu_limit);
+                x3_run(e, x3s, y.xw2, act, I, iota, x3s.xa, dn, H, mt, bm, RK, 6);
+              } else {
               x3_run(e, x3s, y.xw1, xs, H, iota, x3s.xa, g1, I, mt, bm, RK);
               x3_run(e, x3s, y.xw3, xs, H, iota, x3s.xb, u3, I, mt, bm, RK);
               swiglu_routed(perm);
               x3_run(e, x3s, y.xw2, act, I, iota, x3s.xa, dn, H, mt, bm, RK);
+              }
             }
           } else if (R <= gather_rows && xqmv_rows > 0 && R >= xqmv_rows && mx4) {
             // several rows: each expert's weights once for every pair that picked it (same per-pair bits as below)

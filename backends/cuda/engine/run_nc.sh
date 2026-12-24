@@ -6,7 +6,7 @@
 # Spark model (stop: ./stop.sh). Lane nc-spark, 18 Dec 2026.
 #   SNAP        the checkpoint folder (default ~/models/NemoChonk-Nano-95B-A7B-Preview, else the HF cache snapshot)
 #   MAX_SEQS    concurrent requests (8); MAX_CTX tokens per request (32768; above 2,048 the DSA indexer is on)
-#   PREFILL_ROWS prompt rows per step (512); spec=1: the checkpoint's MTP head, depth 1, when MAX_SEQS <= 4
+#   PREFILL_ROWS prompt rows per step beside decoders (1024); spec=1: the checkpoint's MTP head, depth 1, when MAX_SEQS <= 4
 #   VISION      1 (default when the checkpoint has a vision encoder) / 0; the tower runs in torch in the front end
 # Presets: exact (the default; NC_MOE_MMA=1 is part of it). fast = exact for NemoChonk (18 Dec, both platforms);
 # NC_KV8 / NC_IXQ are KV-capacity opt-ins, NC_W8 a decode-speed opt-in, all KL-stated in KNOBS.md.
@@ -17,7 +17,15 @@ if [ -z "${SNAP:-}" ]; then
   [ -f "$SNAP/params.json" ] || SNAP=$(ls -d ~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/* 2>/dev/null | head -1)
 fi
 [ -f "$SNAP/params.json" ] && [ -f "$SNAP/tekken.json" ] || { echo "nc: no NemoChonk checkpoint (params.json + tekken.json) at SNAP=$SNAP"; exit 1; }
-MAX_SEQS=${MAX_SEQS:-8}; MAX_CTX=${MAX_CTX:-32768}; PREFILL_ROWS=${PREFILL_ROWS:-512}
+# PREFILL_ROWS 1024 (pf082s, 22 Dec; was 512): a cold 32k prompt beside 6 decoders 24.1/23.8 -> 18.5/18.5 s, the decoders'
+# p99 gap during it 421/406 -> 628/635 ms (1.5x; the 2x policy of Qwen4's BUSY 2048), +0.7 GiB (pfCE6); rows are
+# byte-identical across step sizes. 2048 rows: 15.7 s but p99 2.5x.
+MAX_SEQS=${MAX_SEQS:-8}; MAX_CTX=${MAX_CTX:-32768}; PREFILL_ROWS=${PREFILL_ROWS:-1024}
+# NC_PF_IDLE=4096 + GEMM_SWZ_MIN=4096 (pf082s, 22 Dec; IDEAS #166): a round with nothing decoding prefills 4,096 rows (was 2,048)
+# and bf16 GEMMs of >= 4,096 rows use CUTLASS's swizzled tile order. Rows compute the same in any step size and order: logits
+# byte-identical (pfAW), served --ref MATCH (pfBA6). 32k real-text prefill 1,958/1,951 -> 2,138/2,137 tok/s (nc_check, pfAW);
+# +3.9 GiB device memory (93.2 -> 97.1 of 123.2 GiB at 8 x 262,144). Steps must stay below 8,192 rows (moe grid.y = T x K).
+export NC_PF_IDLE=${NC_PF_IDLE:-4096} GEMM_SWZ_MIN=${GEMM_SWZ_MIN:-4096}
 MTP=0; [ "$SPEC" = 1 ] && [ "$MAX_SEQS" -le 4 ] && MTP=1
 NAME=${NAME:-nemochonk-nano-95b-a7b}
 ROOT=$(cd .. && pwd); RUN=$ROOT/run; LOGS=$ROOT/logs; mkdir -p $RUN $LOGS; chmod 700 $RUN

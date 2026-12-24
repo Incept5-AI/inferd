@@ -453,6 +453,15 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     tmp = g.alloc((size_t)B * H * 2);
     lin.tmp = tmp;  // mode 1 results on the qmm paths go through it
     lin.splitk = g.alloc((size_t)kSplitRows * pmax * 4);  // split-K float partials, S * M <= kSplitRows
+    {  // AQ_EMU (lane pf082m, experiment): emulated int8 activations for prefill GEMMs (scratch + each linear's kind)
+      for (auto& l : L) { l.in_proj.aqk = 1; l.out_proj.aqk = 2; l.gate_up.aqk = 4; l.down.aqk = 8; }
+      lm_head.aqk = 16;
+      if (aq_g) aq_buf = g.alloc((size_t)B * std::max(amax, H) * 2);
+    }
+    // QA8_W8 from a preset (`fast`) applies to Qwen4-35B-A3B only: its formal D10 passed there (pf082m D15); other
+    // models with 8-bit linears (Flash-Next, Qwen3.8 8-bit checkpoints) take it only when the user sets QA8_W8
+    if (!cfg.qwen4_moe && !knob::user_set(KN::QA8_W8)) lin.qa8w8_on = false;
+    lin.qa8w8_prepare(std::max({amax, H, pmax}));  // QA8_W8 (pf082m): int8 activation scratch
     if (lin.use_w4a8) {
       const int kmax = std::max(amax, H);
       lin.a8u = g.alloc((size_t)B * kmax);
@@ -871,13 +880,39 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     }
   }
 
+  bool disable_spec() override {
+    cap_layers.clear();
+    hcap = {}; tape_xs = {}; ple_tape = {};
+    tape_x.clear(); tape_c.clear(); tape_g.clear(); tape_b.clear();
+    mem_tapes = 0;
+    io.max_out = max_seqs;  // as constructed (the verify logits stay allocated, unused)
+    spec_rows = 0, tape_rows = 0, spec_sized = false;
+    return true;
+  }
+
   void reset_slot(int s) { cache.zero_slot(s); }
 
   // GEMM routing and its scratch (src/ops/linear.h, refactor P11b): every linear of the model runs through lin. Declared
   // here, where its knob-reading members were, so they are read in the same order as before.
   LinearOps lin{OpCtx(g, max_tokens), cfg.qwen4};
+  // AQ_EMU / AQ_ROT / AQ_SKIP / AQ_MIN (lane pf082m, experiment, Approx): the GEMM input of steps >= AQ_MIN rows goes
+  // through aq_emu (int8 quantise-dequantise per AQ_EMU values, optionally inside AQ_ROT-sized Hadamard blocks) first.
+  const int aq_g = knob::i(KN::AQ_EMU), aq_rot = knob::i(KN::AQ_ROT), aq_skip = knob::i(KN::AQ_SKIP), aq_min = knob::i(KN::AQ_MIN);
+  BufRef aq_buf;
   void gemm(Enc& e, const BufRef& A, const QLinear& W, const BufRef& C, int M, int mode, bool defer = false) {
     if (!on("gemm")) return;
+    if (aq_g && M >= aq_min && W.aqk && !(W.aqk & aq_skip) && !W.ldk && !W.flipped) {
+      const int B = aq_rot ? aq_rot : (aq_g > 64 ? 128 : 64);
+      if (W.K % B == 0 && B % aq_g == 0) {
+        struct { int M, K, G; } a{M, W.K, aq_g};
+        char nm[32];
+        snprintf(nm, sizeof nm, "aq_emu_%d_%s", B, aq_rot ? "true" : "false");
+        e.k(nm).buf(0, A).buf(1, aq_buf).args(2, a);
+        e.groups(MTLSizeMake(W.K / B, M, 1), MTLSizeMake(32, 1, 1));
+        lin.gemm(e, aq_buf, W, C, M, mode, defer);
+        return;
+      }
+    }
     lin.gemm(e, A, W, C, M, mode, defer);
   }
   int fill_rows(int T) const override { return lin.fill_rows(T); }
@@ -890,6 +925,18 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     lin.tile(ws);
   }
   void flip_weights() {
+    {  // QA8_SKIP / QA8_SKIP_EDGE (pf082m, fast-preset search): linears that keep bf16 activations under QA8
+      const int m = knob::i(KN::QA8_SKIP), edge = knob::i(KN::QA8_SKIP_EDGE), nl = (int)L.size();
+      for (int i = 0; i < nl; i++) {
+        auto& l = L[i];
+        const bool all = i < edge || i >= nl - edge;
+        l.in_proj.no_a8 = all || (m & 1);
+        l.out_proj.no_a8 = all || (m & 2);
+        l.gate_up.no_a8 = all || (m & 4);
+        l.down.no_a8 = all || (m & 8);
+      }
+      lm_head.no_a8 = m & 16;
+    }
     std::vector<QLinear*> ws = {&lm_head};
     for (auto& l : L) for (QLinear* q : {&l.in_proj, &l.out_proj, &l.gate_up, &l.down}) ws.push_back(q);
     if (spec::MtpHead* h = mtp_head.get())
@@ -1113,7 +1160,7 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   void encode_moe_gg(Enc& e, const Layer& ly, int T);    // GGUF_NATIVE MoE: native-block experts (moe_qwen.h)
   void encode_moe_ggu(Enc& e, const Layer& ly, int T);   // GGUF_NATIVE MoE, mid-size steps: unique-expert launches
   int moe_sort_min = knob::i(KN::MOE_SORT_MIN);  // routed rows from which to sort (fewer: per-row GEMV, faster to ~8 tokens)
-  void gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R);
+  void gqmm(Enc& e, const BufRef& A, const MoeW& W, const BufRef& C, int R, const BufRef* perm = nullptr, int pdiv = 0);
   // QA8G (2026-11-05): the 35B-A3B's routed experts on int8 activations (one scale per row per 64-group, as QA8) x the
   // packed 4-bit expert weights (kernels/linear/qa8.metal qa8g_gemm) in every step that takes the sorted path (prefill chunks,
   // verify steps of >= 16 rows), instead of MLX's bf16 gathered qmm: a 1,024-row turn at 8k 386 -> 320 ms, 8 x 8
@@ -1192,6 +1239,13 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
   // The model's part of a step: StepDev::fill (io) uploads the generic tables, then each sequence gets its attention
   // route (rflag), flash runs, QSA rows and PLE n-gram ids, and the step its cascade / chunk tiles and tree inputs.
   int set_batch(const core::StepHost& h) override {
+    // pf082m (22 Dec, IDEAS #167): every per-row buffer (activations, MoE routing / gather, step tables, linear
+    // scratch) is sized for max_tokens rows; a step with more would write past them. The scheduler keeps steps inside
+    // this bound, so the check only turns a planning bug into a clean stop (as ds_server / nc_server already do).
+    if (h.T() > max_tokens) {
+      fprintf(stderr, "qwen35: step of %d rows > the %d rows its scratch was sized for\n", h.T(), max_tokens);
+      abort();
+    }
     ms_dst = -1;  // a mid-step snapshot is armed per step (set_mid_snap after this)
     ms_n = 0;     // MID_SNAP=2 likewise (set_mid_snaps)
     if (rs_any) {  // replay snapshots are armed per step too (set_replay_snap after this)
@@ -1585,11 +1639,16 @@ struct Qwen35 : Model, StepHooks, core::RowTiling, spec::TargetTaps, spec::Layer
     } else {
       rmsnorm_for(e, x, ly.in_norm, xn, T, H, ly.in_proj);
     }
+    const uint64_t w8_c0 = lin.w8_calls;
     gemm(e, xn, ly.in_proj, proj, T, 0);
+    const bool w8_in = lin.w8_calls == w8_c0 + 1;  // in_proj really ran on QA8_W8 (not the ANE, not another route)
     if (lora_cur) loop_lora(e, lora_cur->in, xn, proj, ly.in_proj.N, T, false);  // LOOP: q/k/v or qkv/z/b/a LoRAs
     if (ly.has_qsa && qsa_on && on("attn") && !ly.iproj_fused) {
       // the in_proj GEMM left xn's int8 rows in a8u when both take the W4A8 path (same K): reuse them
       if (lin.w4a8_route(ly.in_proj, T) && lin.w4a8_route(ly.iproj, T) && ly.in_proj.K == ly.iproj.K && on("gemm")) lin.a8_ready = true;
+      // QA8_W8 likewise (lane pf082m): both on the W8A8 path with the same K reuse in_proj's int8 rows (same bytes)
+      if (w8_in && lin.qa8w8_takes(ly.iproj, T) && ly.in_proj.K == ly.iproj.K && !aq_g && !lora_cur &&
+          on("gemm")) lin.w8_ready = true;
       gemm(e, xn, ly.iproj, qsa_proj, T, 0);
     }
     if (!ly.linear) {  // per-layer attention shape (Gemma-4 global layers differ from its sliding ones)

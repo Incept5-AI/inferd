@@ -1005,7 +1005,10 @@ struct Scheduler {
       const int skip = s.req.embeds_skip;
       for (int t : s.tokens) s.ext_idx.push_back(t >= mi.vocab ? (k++ < skip ? -2 : k - 1 - skip) : -1);  // -2: omitted
     }
-    s.rng.seed(s.req.has_seed ? s.req.seed : s.req.id * 0x9E3779B97F4A7C15ull);  // seed 0 is a seed (Codex F05)
+    // seed 0 is a seed (Codex F05); unseeded: lproc::fresh_seed() (0.8.2; was the request id x 0x9E3779B97F4A7C15)
+    const uint64_t seed = s.req.has_seed ? s.req.seed : lproc::fresh_seed();
+    s.rng.seed(seed);
+    lproc::log_seed("inferd", (unsigned long long)s.req.id, seed, s.req.has_seed);
     if (s.req.prefill_only) {  // a saved context: whole KV blocks only (the tail is recomputed by each launch)
       s.tokens.resize(s.tokens.size() / KV_BLOCK * KV_BLOCK);
       s.req.prompt = s.tokens;
@@ -2862,7 +2865,10 @@ struct Scheduler {
     if (!prio)
       for (size_t i = 0; i < running.size(); i++)
         if (running[i].decoding()) budget -= rows_for(running[i]);
-    if (prefill_min > 0) budget = std::max(budget, prefill_min);
+    // pf082m (22 Dec, IDEAS #167): PREFILL_MIN may not raise a step past the prompt budget the model was sized for
+    // (max(step_tokens, PREFILL_STEP); the server adds max_running x 16 rows for decoders on top), or a user value
+    // could plan a step larger than the activations. At the default (0) and at any value up to that bound: unchanged.
+    if (prefill_min > 0) budget = std::max(budget, std::min(prefill_min, std::max(step_tokens, prefill_step)));
     // ROW_CLASS: with decoders and prompts both present, alternate a decode-only step with a step of ONE prompt's chunk
     // (the first prefilling sequence in running order), cut with the budget it has when nothing decodes (the alone cut)
     bool cls_dec = false, cls_pf = false;
@@ -3218,9 +3224,19 @@ struct Scheduler {
     if (trees_first) install_trees();
     m.encode_step(rec, T, (int)work.size());
     static const int ctx_skip_k = knob::i(KN::MTP_CTX_SKIP);
+    // MTP_CTX_SKIP=3: every sequence of the step is a prompt chunk that stops short of its prompt's end, so no draft or
+    // fold reads this step's MTP rows soon (the prompt's last chunk still runs the context pass and the fold)
+    auto mid_prompt_step = [&] {
+      for (size_t j = 0; j < who.size(); j++) {
+        const Seq& s = running[who[j]];
+        if (work[j].spec || counts[j] < 2 || s.computed + counts[j] >= (int)s.tokens.size()) return false;
+      }
+      return !who.empty();
+    };
     const bool ctx_skip = mtp && (ctx_skip_k >= 0 ? ctx_skip_k == 1 : mtp->ctx_skip);
     const bool skip_ctx = (ctx_skip && mtp && !any_spec && mtp->max_dec > 0 && cur_ndec > mtp->max_dec && T == (int)work.size()) ||
-                          (ctx_skip_k == 2 && !any_spec && T > (int)work.size());  // 2: diagnostic (q4opt), prefill steps too
+                          (ctx_skip_k == 2 && !any_spec && T > (int)work.size()) ||  // 2: diagnostic (q4opt), prefill steps too
+                          (ctx_skip_k == 3 && !any_spec && mid_prompt_step());  // 3 (pf082m): prompt chunks that end no prompt
     if (mtp && !skip_ctx) {
       mtp->encode_context(rec, T, (int)work.size(), any_spec, last_prompt);
       rec.end_pass();

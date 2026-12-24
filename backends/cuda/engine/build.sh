@@ -74,11 +74,16 @@ for t in $targets; do
            for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/ink_dflash2.cu src/sampler.cu tools/server.cu; do
              OS="$OS $(cobj build/inkobj/$(basename ${f%.*}).o $f -DINK)"; done
            nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_inferd -lcuda -lpthread ;;
+    gl_fp4bench) mkdir -p build/globj  # lane pf082s: Glimmer fast-prefill NVFP4 GEMM sweep
+             OS="$(cobj build/globj/gl_fp4x.o src/gl_fp4x.cu -DGL) $(cobj build/globj/gl_fp4bench.o tools/gl_fp4bench.cu -DGL)"
+             nvcc $NVFLAGS $GEMM $OS -o build/gl_fp4bench -lcuda ;;
+    gl_attnbench) mkdir -p build/globj  # lane pf082s: k_attn_tc (src/gl_attn_tc.cuh) on synthetic K / V
+             nvcc $NVFLAGS tools/gl_attnbench.cu -DGL -o build/gl_attnbench ;;
     gl_check) OS=""; mkdir -p build/globj  # Muse Glimmer 1.5 (-DGL; lane glimspark)
-             for f in src/gl_model.cu src/gl_gemm.cu tools/gl_check.cu; do OS="$OS $(cobj build/globj/$(basename ${f%.*}).o $f -DGL)"; done
+             for f in src/gl_model.cu src/gl_gemm.cu src/gl_fp4x.cu tools/gl_check.cu; do OS="$OS $(cobj build/globj/$(basename ${f%.*}).o $f -DGL)"; done
              nvcc $NVFLAGS $GEMM $OS -o build/gl_check -lcuda -lpthread ;;
     gl_inferd) OS=""; mkdir -p build/globj
-             for f in src/gl_model.cu src/gl_gemm.cu src/gl_drafter.cu src/skinny.cu src/sampler.cu tools/server.cu; do OS="$OS $(cobj build/globj/$(basename ${f%.*}).o $f -DGL)"; done
+             for f in src/gl_model.cu src/gl_gemm.cu src/gl_fp4x.cu src/gl_drafter.cu src/skinny.cu src/sampler.cu tools/server.cu; do OS="$OS $(cobj build/globj/$(basename ${f%.*}).o $f -DGL)"; done
              nvcc $NVFLAGS $GEMM $OS -o build/gl_inferd -lcuda -lpthread ;;
     ink_check) OS=""; for f in src/ink_kernels.cu src/ink_model.cu src/ink_drafter.cu src/ink_dflash2.cu tools/ink_check.cu; do OS="$OS $(obj $f | tail -1)"; done
            nvcc $NVFLAGS $GEMM $OS $(vck) -o build/ink_check -lcuda -lpthread ;;  # Inkling 2 Mini

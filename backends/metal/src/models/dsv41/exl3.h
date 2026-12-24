@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include "../../backend/metal/gpu.h"
+#include "../../core/config.h"
 #include "../../core/json.h"
 #include "../../formats/names.h"
 #include "../../weights.h"
@@ -194,6 +195,7 @@ inline BufRef ds_load_as(Gpu& g, const Checkpoint& ck, const std::string& name, 
 // Scratch for one MoE block's routed experts (sized by the model at load).
 struct X3Scratch {
   BufRef xa, xb, part, tiles, tcount;
+  BufRef part2;  // DS_X3_GLU: the up expert's fp32 partials beside the gate's (part)
   int max_tiles = 0;
   size_t part_floats = 0;  // the part buffer's size: K-split partials need ksplit x rows x N
   int ksplit_max = 8;
@@ -201,16 +203,32 @@ struct X3Scratch {
 };
 // out[tile rows] = (x[rowmap[row]] @ W_e) for every tile (row0, e, rows); x bf16 rows of stride ldx.
 // bm: the tile list's most rows a tile (8: x3_mm, decoded per 8 rows; 64: x3_mm64, simdgroup matrices).
+// stages (DS_X3_GLU): 1 = x3_had_in, 2 = the trellis GEMM (into part, s.part when null), 4 = x3_had_out.
 inline void x3_run(Enc& e, const X3Scratch& s, const X3Experts& W, const BufRef& x, int ldx, const BufRef& rowmap,
-                   const BufRef& xh, const BufRef& out, int ldo, int max_tiles, int bm = 8, int rows = 0) {
+                   const BufRef& xh, const BufRef& out, int ldo, int max_tiles, int bm = 8, int rows = 0,
+                   int stages = 7, const BufRef* part = nullptr) {
   if (rows <= 0) rows = max_tiles * bm;  // rows the tiles cover (row0 + n <= rows)
+  const BufRef& pt = part ? *part : s.part;
   struct { int K, ldx, max_tiles; } ia{W.K, ldx, max_tiles};
-  e.k("x3_had_in").buf(0, x).buf(1, rowmap).buf(2, W.suh).buf(3, xh).buf(4, s.tiles).buf(5, s.tcount).args(6, ia);
-  e.groups(MTLSizeMake(W.K / 128, bm, max_tiles), MTLSizeMake(32, 1, 1));
-  char name[16];
-  snprintf(name, sizeof name, bm > 8 ? (s.nax ? "x3_mm64n_%d" : "x3_mm64_%d") : "x3_mm_%d", W.hb);
+  if (stages & 1) {
+    e.k("x3_had_in").buf(0, x).buf(1, rowmap).buf(2, W.suh).buf(3, xh).buf(4, s.tiles).buf(5, s.tcount).args(6, ia);
+    e.groups(MTLSizeMake(W.K / 128, bm, max_tiles), MTLSizeMake(32, 1, 1));
+  }
+  char name[24];
+  snprintf(name, sizeof name, bm > 64 ? "x3_mm128n_%d" : bm > 8 ? (s.nax ? "x3_mm64n_%d" : "x3_mm64_%d") : "x3_mm_%d", W.hb);
+  static const int x3_diag = knob::i(KN::DS_X3_DIAG);  // timing only (pf082m): wrong outputs
+  if (x3_diag > 0 && bm > 8 && bm <= 64 && s.nax && (W.hb == 5 || W.hb == 6))
+    snprintf(name, sizeof name, "x3_mm64n_%d_d%d", W.hb, x3_diag);
+  // DS_X3_BN=128 (pf082m, same matmul2d calls): 128-column strips on NAX prefill tiles (x3_mm64w)
+  static const int x3_bn = knob::i(KN::DS_X3_BN);
+  const bool wide = x3_bn == 128 && x3_diag == 0 && bm > 8 && bm <= 64 && s.nax;
+  if (wide) snprintf(name, sizeof name, "x3_mm64w_%d", W.hb);
+  // DS_X3_XDEV=1 (pf082m): xh read by matmul2d from device memory, no threadgroup barriers (x3_mm64d); K % 64 == 0
+  static const bool x3_xdev = knob::on(KN::DS_X3_XDEV);
+  if (x3_xdev && !wide && x3_diag == 0 && bm > 8 && bm <= 64 && s.nax && W.K % 64 == 0)
+    snprintf(name, sizeof name, "x3_mm64d_%d", W.hb);
   // split-K for few tiles (decode): enough threadgroups to fill the GPU; partials of max_tiles rows each
-  const int strips = (W.N / 16 + 3) / 4, KT = W.K / 16;
+  const int strips = wide ? (W.N / 16 + 7) / 8 : (W.N / 16 + 3) / 4, KT = W.K / 16;
   int ks = 1;
   if (bm <= 8) {
     if (strips * max_tiles < 1024) ks = std::max(1, std::min({s.ksplit_max, KT / 8, (2048 + strips * max_tiles - 1) / (strips * max_tiles)}));
@@ -218,9 +236,21 @@ inline void x3_run(Enc& e, const X3Scratch& s, const X3Experts& W, const BufRef&
   }
   const uint64_t pss = (uint64_t)rows * W.N;
   struct { int K, N; uint64_t estride; int ksplit; uint64_t pss; } ma{W.K, W.N, (uint64_t)W.estride, ks, pss};
-  e.k(name).buf(0, xh).buf(1, W.tr).buf(2, s.part).buf(3, s.tiles).buf(4, s.tcount).args(5, ma);
-  e.groups(MTLSizeMake(strips, max_tiles, bm > 8 ? 1 : ks), MTLSizeMake(128, 1, 1));
-  struct { int N, ldo, ksplit; uint64_t pss; } oa{W.N, ldo, bm > 8 ? 1 : ks, pss};
-  e.k("x3_had_out").buf(0, s.part).buf(1, W.svh).buf(2, out).buf(3, s.tiles).buf(4, s.tcount).args(5, oa);
-  e.groups(MTLSizeMake(W.N / 128, bm, max_tiles), MTLSizeMake(32, 1, 1));
+  if (stages & 2) {
+    e.k(name).buf(0, xh).buf(1, W.tr).buf(2, pt).buf(3, s.tiles).buf(4, s.tcount).args(5, ma);
+    e.groups(MTLSizeMake(strips, max_tiles, bm > 8 ? 1 : ks), MTLSizeMake(128, 1, 1));
+  }
+  if (stages & 4) {
+    struct { int N, ldo, ksplit; uint64_t pss; } oa{W.N, ldo, bm > 8 ? 1 : ks, pss};
+    e.k("x3_had_out").buf(0, pt).buf(1, W.svh).buf(2, out).buf(3, s.tiles).buf(4, s.tcount).args(5, oa);
+    e.groups(MTLSizeMake(W.N / 128, bm, max_tiles), MTLSizeMake(32, 1, 1));
+  }
+}
+// DS_X3_GLU (pf082m): gate / up partials (s.part, s.part2; prefill tiles, one K split) -> the down expert's xh.
+inline void x3_glu_had(Enc& e, const X3Scratch& s, const X3Experts& Wg, const X3Experts& Wu, const X3Experts& Wd,
+                       const BufRef& xh, int max_tiles, int bm, float limit) {
+  struct { int I; float limit; } ga{Wg.N, limit};
+  e.k("x3_glu_had").buf(0, s.part).buf(1, s.part2).buf(2, Wg.svh).buf(3, Wu.svh).buf(4, Wd.suh).buf(5, xh)
+      .buf(6, s.tiles).buf(7, s.tcount).args(8, ga);
+  e.groups(MTLSizeMake(Wg.N / 128, bm, max_tiles), MTLSizeMake(32, 1, 1));
 }

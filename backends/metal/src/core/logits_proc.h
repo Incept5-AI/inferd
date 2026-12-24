@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <mutex>
 #include <random>
 #include <string>
 #include <utility>
@@ -251,9 +253,22 @@ inline int sample_active(const float* row, int V, const Params& p, const State& 
   return pick(x.data(), V, temp, top_p, top_k, p.min_p, rng);
 }
 
-// An unseeded request's generator seed (the core scheduler's rule): distinct per request id, so n > 1 choices and
-// repeated unseeded requests differ, as the API promises.
-inline uint64_t default_seed(uint64_t id) { return id * 0x9E3779B97F4A7C15ull; }
+// An unseeded request's generator seed (0.8.2, user decision 22 Dec 2026): drawn from one generator per server process,
+// seeded from std::random_device, so unseeded replies differ between requests AND between server restarts (until
+// 0.8.1 it was the request id x 0x9E3779B97F4A7C15, and request ids restart with the server, so a fresh server repeated
+// the previous one's "random" replies). Kept below 2^53: the logged value, sent back as the request's "seed", replays
+// the request exactly on every path (a JSON double holds it exactly). An explicit seed is unchanged (seed_of).
+inline uint64_t fresh_seed() {
+  static std::mutex mu;
+  static std::mt19937_64 g{((uint64_t)std::random_device{}() << 32) ^ (uint64_t)std::random_device{}()};
+  std::lock_guard<std::mutex> lk(mu);
+  return g() & ((1ull << 53) - 1);
+}
+// One log line per request with its effective seed (stderr = the engine log): "<who>: req <id> seed <s> (given)" or
+// "(generated)". A generated seed sent back as "seed" reproduces the reply.
+inline void log_seed(const char* who, unsigned long long id, uint64_t seed, bool given) {
+  fprintf(stderr, "%s: req %llu seed %llu (%s)\n", who, id, (unsigned long long)seed, given ? "given" : "generated");
+}
 // A request's "seed" as the RNG's 64-bit seed (IDEAS #114, 28 Nov): any integer is taken modulo 2^64 (exact int64, exact
 // values up to 2^64 - 1, and larger integral numbers reduced from the double), so serve.py's seed + k for n > 1 choices can
 // never make a server throw. Returns "" or the reason (the server answers "error: bad request: ..."): a seed must be an

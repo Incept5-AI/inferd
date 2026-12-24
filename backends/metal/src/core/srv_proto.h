@@ -405,7 +405,7 @@ inline std::vector<uint16_t> base64_u16(const std::string& s) {
   }
   if (out.size() % 2) throw std::runtime_error("embeds: odd byte count");
   std::vector<uint16_t> r(out.size() / 2);
-  memcpy(r.data(), out.data(), r.size() * 2);
+  if (!r.empty()) memcpy(r.data(), out.data(), r.size() * 2);  // memcpy with a null pointer is UB even at 0 bytes (UBSan, CI)
   return r;
 }
 
@@ -434,7 +434,7 @@ inline std::string op_done(uint64_t id, const std::string& why, const std::strin
 struct Dialect {
   const char* name;            // "hy4_server", ... (error texts)
   bool ds = false;             // ds_server: strict integers (json i(), which throws), id 0 when absent, seed from
-                               // random_device when absent, nested stop arrays skipped, its done line ("spec":0 always,
+                               // lproc::fresh_seed() when absent, nested stop arrays skipped, its done line ("spec":0 always,
                                // stop_tok whenever set) and its own error texts
   bool one_unsupported = false;  // (unused since S3: one unknown-op text for every server)
   bool unsupported_yet = false;  // ink / glm5f: "... not supported by <name> yet"
@@ -443,7 +443,7 @@ struct Dialect {
   bool cancel_cached = true;   // the cancelled line carries the stream's cached count (hy4: 0)
   int max_tokens = 256;        // when the request has none (ds: 16)
   bool seed_exact = false;     // sampling ea7e2be: the seed through lproc::seed_of (any integer modulo 2^64; refused when
-                               // not an integer), unseeded requests lproc::default_seed(id): hy4 / ink / glm5f
+                               // not an integer), unseeded requests lproc::fresh_seed() (0.8.2): hy4 / ink / glm5f
   bool u64_id = false;         // ids printed unsigned (server.mm: an id is a uint64_t; ds prints them so too)
 };
 inline const Dialect kInk{"ink_server", false, false, true, 1, true, 256, true};
@@ -594,14 +594,21 @@ inline void parse_fields(const Dialect& d, const json::Value& v, Stream& r) {
   if (v.has("top_p")) r.top_p = (float)num("top_p");
   if (v.has("top_k")) r.top_k = ival(v["top_k"], "top_k");
   if (d.ds) {
-    r.rng.seed(v.has("seed") ? (uint64_t)v["seed"].i64() : std::random_device{}());
+    const bool given = v.has("seed");
+    const uint64_t seed = given ? (uint64_t)v["seed"].i64() : lproc::fresh_seed();
+    r.rng.seed(seed);
+    lproc::log_seed(d.name, (unsigned long long)r.id, seed, given);
   } else if (d.seed_exact) {  // IDEAS #114 (ea7e2be): a seed never stops a server
-    uint64_t seed = lproc::default_seed((uint64_t)r.id);
-    if (v.has("seed")) {
+    uint64_t seed = 0;
+    const bool given = v.has("seed");
+    if (given) {
       if (const std::string bad = lproc::seed_of(v["seed"], seed); !bad.empty())
         throw std::runtime_error(bad);  // parse_gen answers "error: bad request: <bad>"
+    } else {
+      seed = lproc::fresh_seed();  // 0.8.2: random per server process (was lproc::default_seed(id))
     }
     r.rng.seed(seed);
+    lproc::log_seed(d.name, (unsigned long long)r.id, seed, given);
   } else if (v.has("seed")) {
     r.rng.seed((uint64_t)num("seed"));
   }

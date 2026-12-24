@@ -203,7 +203,8 @@ template <int HB>
 // x3_mm64n: x3_mm64 on the neural accelerators (matmul2d, half x half -> float, NAX GPUs): the same staging (4 k tiles
 // a stage, Ws [64 k][64 n], Xs [64 rows][64 k]); each simdgroup runs Xs[32 rows] x Ws[:, its 16 columns] for the
 // first 32 rows and, if the tile has more, the next 32 (multiply-accumulate into cooperative tensors).
-template <int HB>
+// P (DS_X3_DIAG, timing only, wrong outputs): 1 = no trellis decode (constant weights), 2 = no matmuls.
+template <int HB, int P = 0>
 [[kernel]] void x3_mm64n(device const half* xh [[buffer(0)]], device const uint* tr [[buffer(1)]],
                          device float* part [[buffer(2)]], device const uint4* tiles [[buffer(3)]],
                          device const uint* tcount [[buffer(4)]], constant X3MmArgs& p [[buffer(5)]],
@@ -227,7 +228,8 @@ template <int HB>
     const int nk = min(4, KT - kt0);
     for (int u = 0; u < 4; u++) {
       half v[8];
-      if (live && u < nk) x3_decode_lane<HB>(w + (size_t)(kt0 + u) * NT * 4 * HB, int(lane), v);
+      if (P == 1) { for (int j = 0; j < 8; j++) v[j] = half(float(j) * 0.01f); }
+      else if (live && u < nk) x3_decode_lane<HB>(w + (size_t)(kt0 + u) * NT * 4 * HB, int(lane), v);
       else for (int j = 0; j < 8; j++) v[j] = 0.h;
       for (int j = 0; j < 8; j++)
         Ws[(u * 16 + 2 * q + (j & 1) + 8 * ((j >> 1) & 1)) * 64 + int(sg) * 16 + g + 8 * (j >> 2)] = v[j];
@@ -240,12 +242,16 @@ template <int HB>
       *(threadgroup half4*)(Xs + r * 64 + k4) = x4;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    TT mB(Ws + int(sg) * 16, X3DT2(16, 64), array<int32_t, 2>{1, 64});
-    TT mA0(Xs, X3DT2(64, 32), array<int32_t, 2>{1, 64});
-    op.run(mA0, mB, acc0);
-    if (two) {
-      TT mA1(Xs + 32 * 64, X3DT2(64, 32), array<int32_t, 2>{1, 64});
-      op.run(mA1, mB, acc1);
+    if (P == 2) {
+      acc0[0] += float(Ws[(int(lane) * 67) & 4095]) + float(Xs[(int(lane) * 71) & 4095]);
+    } else {
+      TT mB(Ws + int(sg) * 16, X3DT2(16, 64), array<int32_t, 2>{1, 64});
+      TT mA0(Xs, X3DT2(64, 32), array<int32_t, 2>{1, 64});
+      op.run(mA0, mB, acc0);
+      if (two) {
+        TT mA1(Xs + 32 * 64, X3DT2(64, 32), array<int32_t, 2>{1, 64});
+        op.run(mA1, mB, acc1);
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -262,6 +268,200 @@ template <int HB>
 #define X3_MM64N(HB) template [[host_name("x3_mm64n_" #HB)]] [[kernel]] void x3_mm64n<HB>(device const half*, device const uint*, \
     device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint, uint);
 X3_MM64N(4) X3_MM64N(5) X3_MM64N(6) X3_MM64N(8) X3_MM64N(10) X3_MM64N(12) X3_MM64N(16)
+#define X3_MM64N_DIAG(HB, P) template [[host_name("x3_mm64n_" #HB "_d" #P)]] [[kernel]] void x3_mm64n<HB, P>(device const half*, \
+    device const uint*, device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint, uint);
+X3_MM64N_DIAG(5, 1) X3_MM64N_DIAG(6, 1) X3_MM64N_DIAG(5, 2) X3_MM64N_DIAG(6, 2)
+
+// x3_mm64w (lane pf082m, DS_X3_BN=128): x3_mm64n over a 128-column strip a threadgroup (each simdgroup two 16-column
+// tiles), so each stage's xh rows are staged once per 128 columns instead of per 64 (DS_X3_DIAG: staging + barriers
+// were ~40% of x3_mm64n). Every output still comes from the same 32 x 16 x 64 matmul2d calls in the same k order.
+template <int HB>
+[[kernel]] void x3_mm64w(device const half* xh [[buffer(0)]], device const uint* tr [[buffer(1)]],
+                         device float* part [[buffer(2)]], device const uint4* tiles [[buffer(3)]],
+                         device const uint* tcount [[buffer(4)]], constant X3MmArgs& p [[buffer(5)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup half Ws[64 * 128];  // [64 k][128 n]
+  threadgroup half Xs[64 * 64];   // [64 rows][64 k]
+  if (tg.y >= tcount[0]) return;
+  const uint4 t = tiles[tg.y];
+  const int NT = p.N / 16, KT = p.K / 16, tn0 = int(tg.x) * 8 + int(sg) * 2;
+  const int rows = min(int(t.z), 64), g = int(lane) >> 2, q = int(lane) & 3;
+  const bool live0 = tn0 < NT, live1 = tn0 + 1 < NT, two = rows > 32;
+  device const uint* w0 = tr + (size_t)t.y * p.estride + (size_t)(live0 ? tn0 : 0) * 4 * HB;
+  device const uint* w1 = tr + (size_t)t.y * p.estride + (size_t)(live1 ? tn0 + 1 : 0) * 4 * HB;
+  constexpr auto desc = matmul2d_descriptor(32, 16, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<1>> op;
+  using TT = tensor<threadgroup half, X3DT2, tensor_inline>;
+  auto a00 = op.template get_destination_cooperative_tensor<TT, TT, float>();
+  auto a01 = op.template get_destination_cooperative_tensor<TT, TT, float>();
+  auto a10 = op.template get_destination_cooperative_tensor<TT, TT, float>();
+  auto a11 = op.template get_destination_cooperative_tensor<TT, TT, float>();
+  for (uint16_t i = 0; i < a00.get_capacity(); ++i) { a00[i] = 0; a01[i] = 0; a10[i] = 0; a11[i] = 0; }
+  for (int kt0 = 0; kt0 < KT; kt0 += 4) {
+    const int nk = min(4, KT - kt0);
+    for (int u = 0; u < 4; u++)
+      for (int c = 0; c < 2; c++) {
+        half v[8];
+        const bool lv = c ? live1 : live0;
+        if (lv && u < nk) x3_decode_lane<HB>((c ? w1 : w0) + (size_t)(kt0 + u) * NT * 4 * HB, int(lane), v);
+        else for (int j = 0; j < 8; j++) v[j] = 0.h;
+        for (int j = 0; j < 8; j++)
+          Ws[(u * 16 + 2 * q + (j & 1) + 8 * ((j >> 1) & 1)) * 128 + int(sg) * 32 + c * 16 + g + 8 * (j >> 2)] = v[j];
+      }
+    for (int i = int(tid); i < 64 * 16; i += 128) {
+      const int r = i >> 4, k4 = (i & 15) * 4;
+      if (r >= (two ? 64 : 32)) continue;
+      half4 x4 = half4(0.h);
+      if (r < rows && k4 < nk * 16) x4 = *(device const half4*)(xh + (size_t)(t.x + r) * p.K + kt0 * 16 + k4);
+      *(threadgroup half4*)(Xs + r * 64 + k4) = x4;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TT mB0(Ws + int(sg) * 32, X3DT2(16, 64), array<int32_t, 2>{1, 128});
+    TT mB1(Ws + int(sg) * 32 + 16, X3DT2(16, 64), array<int32_t, 2>{1, 128});
+    TT mA0(Xs, X3DT2(64, 32), array<int32_t, 2>{1, 64});
+    op.run(mA0, mB0, a00);
+    op.run(mA0, mB1, a01);
+    if (two) {
+      TT mA1(Xs + 32 * 64, X3DT2(64, 32), array<int32_t, 2>{1, 64});
+      op.run(mA1, mB0, a10);
+      op.run(mA1, mB1, a11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const int n0 = tn0 * 16;
+  for (uint16_t i = 0; i < a00.get_capacity(); ++i) {
+    if (!a00.is_valid_element(i)) continue;
+    auto ix = a00.get_multidimensional_index(i);
+    const int n = ix[0], m = ix[1];
+    if (live0 && m < rows) part[(size_t)(t.x + m) * p.N + n0 + n] = a00[i];
+    if (live1 && m < rows) part[(size_t)(t.x + m) * p.N + n0 + 16 + n] = a01[i];
+    if (two && live0 && m + 32 < rows) part[(size_t)(t.x + m + 32) * p.N + n0 + n] = a10[i];
+    if (two && live1 && m + 32 < rows) part[(size_t)(t.x + m + 32) * p.N + n0 + 16 + n] = a11[i];
+  }
+}
+#define X3_MM64W(HB) template [[host_name("x3_mm64w_" #HB)]] [[kernel]] void x3_mm64w<HB>(device const half*, device const uint*, \
+    device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint, uint);
+X3_MM64W(4) X3_MM64W(5) X3_MM64W(6) X3_MM64W(8) X3_MM64W(10) X3_MM64W(12) X3_MM64W(16)
+
+// x3_mm64d (lane pf082m, DS_X3_XDEV=1): x3_mm64n with the xh operand read by matmul2d straight from device memory (a
+// tensor over the tile's rows: rows past them read as zero, as Xs's zero fill did). Each simdgroup's weight columns are
+// written and read by that simdgroup alone, so the threadgroup barriers go (simdgroup barriers around Ws remain).
+// DS_X3_DIAG / BN=128 showed x3_mm64n's stages run serially with ~40% in staging + barriers; the same 32 x 16 x 64 calls.
+template <int HB>
+[[kernel]] void x3_mm64d(device const half* xh [[buffer(0)]], device const uint* tr [[buffer(1)]],
+                         device float* part [[buffer(2)]], device const uint4* tiles [[buffer(3)]],
+                         device const uint* tcount [[buffer(4)]], constant X3MmArgs& p [[buffer(5)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half Ws[64 * 64];  // [64 k][64 n], 16 columns a simdgroup
+  if (tg.y >= tcount[0]) return;
+  const uint4 t = tiles[tg.y];
+  const int NT = p.N / 16, KT = p.K / 16, tn = int(tg.x) * 4 + int(sg);
+  if (tn >= NT) return;  // no threadgroup barrier below: a simdgroup past N can leave
+  const int rows = min(int(t.z), 64), g = int(lane) >> 2, q = int(lane) & 3;
+  const bool two = rows > 32;
+  device const uint* w = tr + (size_t)t.y * p.estride + (size_t)tn * 4 * HB;
+  auto tA = tensor<device half, X3DT2, tensor_inline>((device half*)xh + (size_t)t.x * p.K, X3DT2(p.K, rows));
+  constexpr auto desc = matmul2d_descriptor(32, 16, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<1>> op;
+  using TT = tensor<threadgroup half, X3DT2, tensor_inline>;
+  using AT = decltype(tA.slice(0, 0));
+  auto acc0 = op.template get_destination_cooperative_tensor<AT, TT, float>();
+  auto acc1 = op.template get_destination_cooperative_tensor<AT, TT, float>();
+  for (uint16_t i = 0; i < acc0.get_capacity(); ++i) { acc0[i] = 0; acc1[i] = 0; }
+  TT mB(Ws + int(sg) * 16, X3DT2(16, 64), array<int32_t, 2>{1, 64});
+  for (int kt0 = 0; kt0 < KT; kt0 += 4) {
+    for (int u = 0; u < 4; u++) {
+      half v[8];
+      x3_decode_lane<HB>(w + (size_t)(kt0 + u) * NT * 4 * HB, int(lane), v);
+      for (int j = 0; j < 8; j++)
+        Ws[(u * 16 + 2 * q + (j & 1) + 8 * ((j >> 1) & 1)) * 64 + int(sg) * 16 + g + 8 * (j >> 2)] = v[j];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto mA0 = tA.slice(kt0 * 16, 0);
+    op.run(mA0, mB, acc0);
+    if (two) { auto mA1 = tA.slice(kt0 * 16, 32); op.run(mA1, mB, acc1); }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const int n0 = tn * 16;
+  for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+    if (!acc0.is_valid_element(i)) continue;
+    auto ix = acc0.get_multidimensional_index(i);
+    const int n = ix[0], m = ix[1];
+    if (m < rows) part[(size_t)(t.x + m) * p.N + n0 + n] = acc0[i];
+    if (two && m + 32 < rows) part[(size_t)(t.x + m + 32) * p.N + n0 + n] = acc1[i];
+  }
+}
+#define X3_MM64D(HB) template [[host_name("x3_mm64d_" #HB)]] [[kernel]] void x3_mm64d<HB>(device const half*, device const uint*, \
+    device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint);
+X3_MM64D(4) X3_MM64D(5) X3_MM64D(6) X3_MM64D(8) X3_MM64D(10) X3_MM64D(12) X3_MM64D(16)
+
+// x3_mm128n (lane pf082m, DS_X3_BM=128): x3_mm64n for tiles of up to 128 rows of one expert, so the trellis decode
+// (the kernel's cost) is shared by up to 128 rows. Each 32-row block runs x3_mm64n's matmul2d (32 x 16 x 64, the same
+// k stages in the same order), so every row's result has the same bits as in a 64-row tile.
+template <int HB>
+[[kernel]] void x3_mm128n(device const half* xh [[buffer(0)]], device const uint* tr [[buffer(1)]],
+                          device float* part [[buffer(2)]], device const uint4* tiles [[buffer(3)]],
+                          device const uint* tcount [[buffer(4)]], constant X3MmArgs& p [[buffer(5)]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup half Ws[64 * 64];   // [64 k][64 n]
+  threadgroup half Xs[128 * 64];  // [128 rows][64 k]
+  if (tg.y >= tcount[0]) return;
+  const uint4 t = tiles[tg.y];
+  const int NT = p.N / 16, KT = p.K / 16, tn = int(tg.x) * 4 + int(sg);
+  const int rows = min(int(t.z), 128), g = int(lane) >> 2, q = int(lane) & 3, nb = (rows + 31) / 32;
+  const bool live = tn < NT;
+  device const uint* w = tr + (size_t)t.y * p.estride + (size_t)(live ? tn : 0) * 4 * HB;
+  constexpr auto desc = matmul2d_descriptor(32, 16, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<1>> op;
+  using TT = tensor<threadgroup half, X3DT2, tensor_inline>;
+  auto acc0 = op.template get_destination_cooperative_tensor<TT, TT, float>();
+  auto acc1 = op.template get_destination_cooperative_tensor<TT, TT, float>();
+  auto acc2 = op.template get_destination_cooperative_tensor<TT, TT, float>();
+  auto acc3 = op.template get_destination_cooperative_tensor<TT, TT, float>();
+  for (uint16_t i = 0; i < acc0.get_capacity(); ++i) { acc0[i] = 0; acc1[i] = 0; acc2[i] = 0; acc3[i] = 0; }
+  for (int kt0 = 0; kt0 < KT; kt0 += 4) {
+    const int nk = min(4, KT - kt0);
+    for (int u = 0; u < 4; u++) {
+      half v[8];
+      if (live && u < nk) x3_decode_lane<HB>(w + (size_t)(kt0 + u) * NT * 4 * HB, int(lane), v);
+      else for (int j = 0; j < 8; j++) v[j] = 0.h;
+      for (int j = 0; j < 8; j++)
+        Ws[(u * 16 + 2 * q + (j & 1) + 8 * ((j >> 1) & 1)) * 64 + int(sg) * 16 + g + 8 * (j >> 2)] = v[j];
+    }
+    for (int i = int(tid); i < 128 * 16; i += 128) {
+      const int r = i >> 4, k4 = (i & 15) * 4;
+      if (r >= nb * 32) continue;
+      half4 x4 = half4(0.h);
+      if (r < rows && k4 < nk * 16) x4 = *(device const half4*)(xh + (size_t)(t.x + r) * p.K + kt0 * 16 + k4);
+      *(threadgroup half4*)(Xs + r * 64 + k4) = x4;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TT mB(Ws + int(sg) * 16, X3DT2(16, 64), array<int32_t, 2>{1, 64});
+    TT mA0(Xs, X3DT2(64, 32), array<int32_t, 2>{1, 64});
+    op.run(mA0, mB, acc0);
+    if (nb > 1) { TT mA1(Xs + 32 * 64, X3DT2(64, 32), array<int32_t, 2>{1, 64}); op.run(mA1, mB, acc1); }
+    if (nb > 2) { TT mA2(Xs + 64 * 64, X3DT2(64, 32), array<int32_t, 2>{1, 64}); op.run(mA2, mB, acc2); }
+    if (nb > 3) { TT mA3(Xs + 96 * 64, X3DT2(64, 32), array<int32_t, 2>{1, 64}); op.run(mA3, mB, acc3); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const int n0 = int(tg.x) * 64 + int(sg) * 16;
+  if (!live) return;
+  for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+    if (!acc0.is_valid_element(i)) continue;
+    auto ix = acc0.get_multidimensional_index(i);
+    const int n = ix[0], m = ix[1];
+    if (m < rows) part[(size_t)(t.x + m) * p.N + n0 + n] = acc0[i];
+    if (m + 32 < rows) part[(size_t)(t.x + m + 32) * p.N + n0 + n] = acc1[i];
+    if (m + 64 < rows) part[(size_t)(t.x + m + 64) * p.N + n0 + n] = acc2[i];
+    if (m + 96 < rows) part[(size_t)(t.x + m + 96) * p.N + n0 + n] = acc3[i];
+  }
+}
+#define X3_MM128N(HB) template [[host_name("x3_mm128n_" #HB)]] [[kernel]] void x3_mm128n<HB>(device const half*, device const uint*, \
+    device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint, uint);
+X3_MM128N(4) X3_MM128N(5) X3_MM128N(6) X3_MM128N(8) X3_MM128N(10) X3_MM128N(12) X3_MM128N(16)
 
 #define X3_MM64(HB) template [[host_name("x3_mm64_" #HB)]] [[kernel]] void x3_mm64<HB>(device const half*, device const uint*, \
     device float*, device const uint4*, device const uint*, constant X3MmArgs&, uint2, uint, uint, uint);
@@ -286,6 +486,37 @@ kernel void x3_had_out(device const float* part [[buffer(0)]], device const half
   device const half* sv = svh + (size_t)t.y * p.N + col;
   device bfloat* o = out + (size_t)row * p.ldo + col;
   for (int j = 0; j < 4; j++) o[j] = bfloat(v[j] * X3_HAD_SCALE * float(sv[j]));
+}
+
+// x3_glu_had (lane pf082m, DS_X3_GLU): prefill tiles (one K split), the gate and up experts' x3_had_out, ds_swiglu and
+// the down expert's x3_had_in in one pass: each lane's 4 columns go gate / up partials -> FWHT -> bf16 (x3_had_out's
+// expression) -> swiglu (ds_swiglu's expression, bf16) -> times the down expert's suh -> FWHT -> half (x3_had_in's). The
+// same values in the same order as the three kernels, without the g1 / u3 / act round trips through memory.
+struct X3GluArgs { int I; float limit; };
+kernel void x3_glu_had(device const float* pg [[buffer(0)]], device const float* pu [[buffer(1)]],
+                       device const half* svg [[buffer(2)]], device const half* svu [[buffer(3)]],
+                       device const half* sud [[buffer(4)]], device half* xh [[buffer(5)]],
+                       device const uint4* tiles [[buffer(6)]], device const uint* tcount [[buffer(7)]],
+                       constant X3GluArgs& p [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  if (tg.z >= tcount[0]) return;
+  const uint4 t = tiles[tg.z];
+  if (tg.y >= t.z) return;
+  const int row = int(t.x + tg.y), col = int(tg.x) * 128 + int(lane) * 4;
+  const size_t o = (size_t)row * p.I + col, ec = (size_t)t.y * p.I + col;
+  float vg[4] = {0.f, 0.f, 0.f, 0.f}, vu[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int j = 0; j < 4; j++) { vg[j] += pg[o + j]; vu[j] += pu[o + j]; }
+  x3_fwht128(vg, lane);
+  x3_fwht128(vu, lane);
+  float v[4];
+  for (int j = 0; j < 4; j++) {
+    float g = float(bfloat(vg[j] * X3_HAD_SCALE * float(svg[ec + j]))), u = float(bfloat(vu[j] * X3_HAD_SCALE * float(svu[ec + j])));
+    if (p.limit > 0.f) { g = min(g, p.limit); u = clamp(u, -p.limit, p.limit); }
+    const bfloat a = bfloat(g / (1.f + exp(-g)) * u);
+    v[j] = float(a) * float(sud[ec + j]);
+  }
+  x3_fwht128(v, lane);
+  for (int j = 0; j < 4; j++) xh[o + j] = half(v[j] * X3_HAD_SCALE);
 }
 
 // Decode steps: tile p = (row p, expert rhs[p], 1 row).

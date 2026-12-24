@@ -36,7 +36,8 @@ struct Req {
   float top_p = 1.f, min_p = 0.f, rep = 1.f, pres = 0.f, freq = 0.f;
   int top_k = 0, min_tokens = 0, vlim = 0;
   uint32_t seed0 = 0, seed1 = 0;
-  bool seeded = false;  // the request carried a seed (submit() draws a fresh key otherwise)
+  uint64_t seed = 0;    // the effective seed (sampler.h seed_key -> seed0 / seed1): the request's, or submit()'s draw
+  bool seeded = false;  // the request carried a seed (submit() draws a fresh one otherwise)
   std::vector<std::pair<int, float>> bias;  // logit_bias
   // Thinking budget (thinkstop, 19 Dec; the Mac's src/core/logits_proc.h has the contract): until the reply writes tb_end,
   // output tokens tb_at, tb_at + 1, ... are forced to tb_force (a +1e6 logit bias on that row), the last one tb_end.
@@ -106,13 +107,14 @@ class Scheduler {
   Model& m;
   Drafter* dr;  // null: no speculation
   SchedSink sink;
-  int max_slots, block, prefill_chunk, prefill_busy, max_ctx, prefill_solo = 0;
+  int max_slots, block, prefill_chunk, prefill_busy, max_ctx, prefill_solo = 0, prefill_tail = 0;
   std::list<std::shared_ptr<Req>> waiting, running;
   std::vector<int> free_slots, free_pages, page_ref, free_sslots;
   std::list<Snapshot> snaps;
   int min_snap = 256;
   int end_snap = 1;
   int snap_log = env_int("SNAP_LOG", 0);
+  int step_log = env_int("STEP_LOG", 0);  // pf082s: per-step composition on stderr (diagnostic, default off)
   // SNAP_HOLD_WAIT (opt-in, host-only; inferd f18d131): eviction spares the snapshot each waiting request would resume
   // from (its deepest prefix snapshot) until nothing else is left. 0 = the old rule.
   int hold_wait = env_int("SNAP_HOLD_WAIT", 0);
@@ -181,6 +183,21 @@ class Scheduler {
     // PREFILL_SOLO (0 = off): rows per step when one request is prefilling and nothing else runs (wider chunks amortize
     // weight streaming; any concurrency keeps PREFILL_CHUNK / PREFILL_BUSY). Needs inferd's max_rows >= it (server.cu).
     prefill_solo = env_int("PREFILL_SOLO", 0);
+    // pf082s PREFILL_TAIL (rows; 0 = off): a step may finish a prompt whose remainder is at most this many rows over the
+    // step's prefill budget (never past max_rows or a snapshot point), so a turn is not split into a tiny last chunk that
+    // gets its first token one step late (quick64 16 x 16k stepcheck, pfX2). Default 128 on Glimmer only (lane pf082s,
+    // 22 Dec): D16 8k leg PASS (pfAB: median ratio 1.0, KL changed <= 9.2e-5 only inside the oversized steps, control
+    // SAME) and stepcheck (pfAC, mode 7, 6 pairs: tail 128 took the remainder twice and had no cut <= 128 rows left; tail 0
+    // had one, which failed). Qwen4-35B-A3B FP8 (pfAD / pfAE, 22 Dec): served --ref MATCH at spec 0 and 1, stepcheck pair
+    // all PASS (tail 0 cut 3 turns a run with 65-76 rows left, tail 128 none), D16 PASS on 4 x 2,048 positions (128-row
+    // tail median ratio 0.977, 64-row 0.959, material flips 3). DeepSeek V4.1 Flash 1214 (pfAF): layer-11 streams of
+    // every row byte-identical for 128- and 64-row tails and 2,048-row steps (12 resident layers; the rest run the same
+    // kernels on the same splits). Servers never run with it (Flash-Next, Inkling, Qwen3.6, the NVFP4 Qwen4 build) keep 0.
+#if defined(GL) || defined(DS) || (defined(Q4) && !defined(Q4NV))
+    prefill_tail = env_int("PREFILL_TAIL", 128);
+#else
+    prefill_tail = env_int("PREFILL_TAIL", 0);
+#endif
     max_ctx = env_int("MAX_CTX", 262144);
     for (int i = max_slots - 1; i >= 0; i--) free_slots.push_back(i);
     for (int p = m.n_pages - 1; p >= 0; p--) free_pages.push_back(p);
@@ -202,11 +219,12 @@ class Scheduler {
 
   void submit(std::shared_ptr<Req> r) {
     r->t_arrive = now();
-    r->seeded = r->seed0 || r->seed1;
-    if (!r->seed0 && !r->seed1) {  // no seed: a fresh key per request
-      uint64_t k = seed_rng();
-      r->seed0 = (uint32_t)k, r->seed1 = (uint32_t)(k >> 32);
+    if (!r->seeded) {  // no seed: a fresh one per request from this process's random_device-seeded generator (0.8.2:
+      // below 2^53 and through the explicit seed's own key derivation, so the logged value replays the request as "seed")
+      r->seed = seed_rng() & ((1ull << 53) - 1);
+      seed_key(r->seed, r->seed0, r->seed1);
     }
+    fprintf(stderr, "inferd: req %ld seed %llu (%s)\n", (long)r->id, (unsigned long long)r->seed, r->seeded ? "given" : "generated");
     std::sort(r->bias.begin(), r->bias.end());
     if (r->prompt.empty()) {
       sink.done(r->id, "error: empty prompt", 0, 0, 0);
@@ -398,6 +416,9 @@ class Scheduler {
     for (Req* r : pre) {
       if (budget <= 0) break;
       int P = (int)r->prompt.size(), n = std::min(budget, P - r->prefilled);
+      if (prefill_tail > 0 && n < P - r->prefilled && P - r->prefilled - n <= prefill_tail &&
+          (int)hs.tokens.size() + (P - r->prefilled) <= m.max_rows)
+        n = P - r->prefilled;  // PREFILL_TAIL: take the small remainder now (the snapshot clamp below still applies)
 #ifdef INK
       n = std::min(n, m.max_chunk);  // the model's limit on one sequence's rows in a step
 #endif
@@ -467,6 +488,15 @@ class Scheduler {
     }
     double t4 = now();
     steps++;
+    if (step_log) {  // pf082s STEP_LOG=1: one stderr line a step: its time span, decoders and prefill chunks (diagnostic)
+      std::string d, p;
+      for (Req* r : dec) d += std::to_string(r->id) + " ";
+      for (auto& f : pfs)
+        p += std::to_string(f.r->id) + ":" + std::to_string(f.n) + (f.r->prefilled + f.n == (int)f.r->prompt.size() ? "!" : "") + " ";
+      const double wall = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+      fprintf(stderr, "steplog %d wall_end %.4f t0 %.4f t4 %.4f budget_cap %d rows %d dec [ %s] pf [ %s] waiting %d\n", (int)steps, wall, t0, t4,
+              S ? prefill_busy : prefill_chunk, (int)hs.tokens.size(), d.c_str(), p.c_str(), (int)waiting.size());
+    }
     p_draft += t1 - t0, p_host += t3 - t2, p_wait += t4 - t3;
     p_steps++, p_rows += hs.tokens.size(), p_vrows += vrows, p_cycles += S;
     // ---- decode results
@@ -1083,6 +1113,21 @@ class Scheduler {
         }
       }
       if (snap_log) fprintf(stderr, "admit: P %d restored %d, free pages %zu, %zu snaps\n", P, L, free_pages.size(), snaps.size());
+      if (step_log && !snaps.empty() && L < P / 2) {  // pf082s STEP_LOG: a request that restores little: where does it leave its nearest snapshot?
+        const Snapshot* nb = nullptr;
+        int nl = -1;
+        for (auto& sn : snaps) {
+          const int n = (int)std::min(sn.toks.size(), (size_t)P);
+          int k = 0;
+          while (k < n && sn.toks[k] == r->prompt[k]) k++;
+          if (k > nl) nl = k, nb = &sn;
+        }
+        std::string a_, b_;
+        for (int i = std::max(0, nl - 4); i < std::min((int)nb->toks.size(), nl + 6); i++) a_ += std::to_string(nb->toks[i]) + " ";
+        for (int i = std::max(0, nl - 4); i < std::min(P, nl + 6); i++) b_ += std::to_string(r->prompt[i]) + " ";
+        fprintf(stderr, "steplog-miss id %ld P %d restored %d: nearest of %zu snaps has %zu tokens (end %d), matches %d; snap [%s] prompt [%s] (from %d)\n",
+                r->id, P, L, snaps.size(), nb->toks.size(), (int)nb->is_end, nl, a_.c_str(), b_.c_str(), std::max(0, nl - 4));
+      }
       int fresh = need - shared;
       while ((int)free_pages.size() < fresh && evict_one(best, true)) {
       }

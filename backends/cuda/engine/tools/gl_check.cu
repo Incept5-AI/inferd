@@ -46,20 +46,35 @@ int main(int argc, char** argv) {
     if (pre > 0 && S != 1) DIE("GL_LG_PREFIX needs STRIDE 1");
     const int tk = getenv("GL_LG_TREE") ? atoi(getenv("GL_LG_TREE")) : 0;
     if (tk > 0 && (pre <= 0 || tk > 64 || tk > chunk)) DIE("GL_LG_TREE needs GL_LG_PREFIX and 1..64 (<= CHUNK) rows");
-    const int per = pre > 0 ? Tn - pre : Tn / S, cap = std::max(1, chunk / S + 1);
-    m.load_linear(snap, chunk, cap, 1, Tn + 8, chunk);
+    // GL_LG_FROM=F (lane pf082s): CHUNK-row prefill steps throughout, logit rows only at positions >= F (stride 1): the
+    // prefill path's own logits at long context ([T - F][VOC]); for exact-class attention reorders (FP4 prefill is off on
+    // steps that are all logit rows)
+    const int from = getenv("GL_LG_FROM") ? atoi(getenv("GL_LG_FROM")) : 0;
+    if (from > 0 && (S != 1 || pre > 0)) DIE("GL_LG_FROM needs STRIDE 1 and no GL_LG_PREFIX");
+    const int skip = pre > 0 ? pre : from;
+    // GL_LG_CHUNKS=c1,c2,... (lane pf082s): explicit prefill step sizes, the last repeating (not with GL_LG_PREFIX): for the
+    // PREFILL_TAIL gate, steps of up to CHUNK + 128 rows
+    std::vector<int> csz;
+    if (const char* e = getenv("GL_LG_CHUNKS"))
+      for (const char* q = e; *q;) { csz.push_back(atoi(q)); while (*q && *q != ',') q++; if (*q) q++; }
+    if (!csz.empty() && pre > 0) DIE("GL_LG_CHUNKS is not for GL_LG_PREFIX");
+    int maxc = chunk;
+    for (int c : csz) maxc = std::max(maxc, c);
+    const int per = skip > 0 ? Tn - skip : Tn / S, cap = std::max(1, maxc / S + 1);
+    m.load_linear(snap, maxc, cap, 1, Tn + 8, maxc);
     std::vector<float> row(VOC), out((size_t)per * VOC);
     for (int b = first; b < first + count && b < B; b++) {
       const double t0 = now();
       m.reset_slot(0);
-      for (int c0 = 0, n = 0; c0 < Tn; c0 += n) {  // GL_LG_PREFIX: FP4-prefilled K/V read by exact 1-row decode
+      for (int c0 = 0, n = 0, si = 0; c0 < Tn; c0 += n, si++) {  // GL_LG_PREFIX: FP4-prefilled K/V read by exact 1-row decode
         n = pre > 0 ? (c0 < pre ? std::min(chunk, pre - c0) : std::min(std::max(tk, 1), Tn - c0)) : std::min(chunk, Tn - c0);
+        if (!csz.empty()) n = std::min(csz[std::min(si, (int)csz.size() - 1)], Tn - c0);
         StepHost h;
         const bool tree = tk > 0 && c0 >= pre;
         h.add(0, c0, seqs[b].data() + c0, n, 0, tree ? 1 : 0);
         std::vector<int> want;
         for (int j = 0; j < n; j++)
-          if ((c0 + j + 1) % S == 0 && c0 + j >= pre) { h.logit_rows.push_back(j); want.push_back(c0 + j); }
+          if ((c0 + j + 1) % S == 0 && c0 + j >= skip) { h.logit_rows.push_back(j); want.push_back(c0 + j); }
         if (tree) {  // a chain-shaped verify tree: every row sees its predecessors and itself
           h.seq_tree.assign(1, 1);
           h.row_anc.assign(n, 0ull);
@@ -67,7 +82,7 @@ int main(int argc, char** argv) {
         }
         const int nl = m.forward(h);
         for (int k = 0; k < nl; k++)
-          CK(cudaMemcpy(&out[(size_t)(pre > 0 ? want[k] - pre : (want[k] + 1) / S - 1) * VOC], m.logits + (size_t)k * VPAD, VOC * 4, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(&out[(size_t)(skip > 0 ? want[k] - skip : (want[k] + 1) / S - 1) * VOC], m.logits + (size_t)k * VPAD, VOC * 4, cudaMemcpyDeviceToHost));
         if (tree) {  // every node accepted: its K / V into the cache
           std::vector<int> rows(n);
           for (int j = 0; j < n; j++) rows[j] = j;

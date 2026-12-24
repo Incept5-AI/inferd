@@ -81,7 +81,7 @@ struct Impl {
     if (!srv::parse_line(d, text, l)) return false;
     if (srv::control(d, l, out, running, waiting) == srv::Op::gen) {
       auto r = std::make_unique<Req>();
-      r->seeded = !d.ds || l.v.has("seed");
+      r->seeded = l.v.has("seed");  // 0.8.2: unseeded requests draw lproc::fresh_seed() on every dialect (no fixed rng0)
       if (srv::parse_gen(d, l, *r, kV, kCap, out)) {
         if (r->id >= 100) waiting.push_back(r.get());
         else running.push_back(r.get());

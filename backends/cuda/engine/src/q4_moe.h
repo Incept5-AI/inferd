@@ -18,6 +18,7 @@ struct MoeGemm {
   bf16* Y = nullptr;
   const int *tiles = nullptr, *ntiles = nullptr;
   int swi = 0, dbg = 0;
+  int qsw = 0;  // pf082s: FP8 gate/up GEMM with the exact SwiGLU in the epilogue (k_moe_gemm2 QSW; Y = [R][N / 2])
 };
 // pairs (t, j) sorted by expert: offs[E + 1], perm[pos] = pair, inv[pair] = pos; tiles of <= TM pairs of one expert
 void moe_sort(const int* idx, int R, int TM, int* offs, int* perm, int* inv, int* tiles, int* ntiles, cudaStream_t st);

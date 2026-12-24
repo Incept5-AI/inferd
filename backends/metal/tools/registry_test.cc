@@ -19,7 +19,8 @@
 // Approx knobs that only refine another Approx option and do nothing while it is off (child -> parent).
 // The knobs in which `fast` may differ from `exact` (21 Nov decision: KV8 and ATTN_IQ, the options with no
 // measurable cost; Inkling's 8-bit head, INK_W8=2, D10 pass at ~0 cost). Anything else is a test failure.
-static const std::set<std::string> kFastDiff = {"KV8", "ATTN_IQ", "INK_W8", "DS_REPLAY"};  // DS_REPLAY: results/ds-replay-2026-11-28
+static const std::set<std::string> kFastDiff = {"KV8", "ATTN_IQ", "INK_W8", "DS_REPLAY",
+                                                   "QA8_W8"};  // DS_REPLAY: results/ds-replay-2026-11-28; QA8_W8 (Qwen4-35B-A3B only): pf082m D15 (formal D10 PASS), coordinator 21 Dec
 
 static const std::map<std::string, std::string> kSub = {
     {"KV4_ROT", "KV4"}, {"FUSE_A8", "W4A8"}, {"ANE_A8", "ANE_UNITS"}, {"ANE_A8D", "ANE_UNITS"},

@@ -1350,8 +1350,8 @@ void Model::ple_ids(const StepHost& h, uint8_t* raw) {
 }
 
 // hyper-connection pre-mix for a sublayer: nrm (from hsb), dn, u, up -> mixed (+ mx8 quant into a8), inj
-void Model::hc_pre(const HcW& w, int M, bool inject, bf16* hsb) {
-  k_hc_norm(hsb, w.norm, M, nrm, st);
+void Model::hc_pre(const HcW& w, int M, bool inject, bf16* hsb, bool normed) {
+  if (!normed) k_hc_norm(hsb, w.norm, M, nrm, st);
   hc_gemm(nrm, w, true, dn, M);
   k_hc_mid(dn, M, u, st);
   hc_gemm(u, w, false, upb, M);
@@ -1500,12 +1500,23 @@ void Model::moe(FnLayer& l, int M, int ex0, int ex1, bool reduce) {
       else if (gv) q4k::moe_gemv(a, PM, maxtiles, st);
       else q4k::moe_gemm(a, NB, maxtiles, st);
     };
+    static const int dbg_dq = env_int("Q4_DBG_DQ", 0);  // timing only (pf082s): skip the weight dequant; wrong values
     q4k::MoeGemm a;
+    a.dbg = dbg_dq;
     a.W = l.w13, a.S = l.s13, a.w_stride = (size_t)2 * MOE_I * HID, a.s_stride = (2 * MOE_I / 128) * (HID / 128);
     a.N = 2 * MOE_I, a.K = HID, a.X = mixed, a.ldx = HID, a.rowmap = q_perm, a.rowdiv = TOPK, a.Y = m_g1;
-    run(a);
-    k_silu_mul_bf16(m_g1, m_g1 + MOE_I, 2 * MOE_I, R, MOE_I, q_h, st);
+    // Q4_M2_QSW (pf082s, 22 Dec; default 1, 0 = separate SwiGLU kernel): the 128-tile gate/up GEMM writes the SwiGLU
+    // output directly. Same bits (pfCA: logits SAME at chunks 8192 and 1024 on 32k text); 32k lone prefill +3.2%.
+    static const int m2_qsw = env_int("Q4_M2_QSW", 1);
+    if (m2_qsw && bigt && !a.fp4 && MOE_I % 128 == 0) {
+      a.qsw = 1, a.Y = q_h;
+      run(a);
+    } else {
+      run(a);
+      k_silu_mul_bf16(m_g1, m_g1 + MOE_I, 2 * MOE_I, R, MOE_I, q_h, st);
+    }
     q4k::MoeGemm b;
+    b.dbg = dbg_dq;
     b.W = l.w2, b.S = l.s2, b.w_stride = (size_t)HID * MOE_I, b.s_stride = (HID / 128) * (MOE_I / 128);
     b.N = HID, b.K = MOE_I, b.X = q_h, b.ldx = MOE_I, b.rowmap = nullptr, b.rowdiv = 1, b.Y = m_y;
     run(b);
@@ -1813,12 +1824,22 @@ int Model::forward_local(const StepHost& h) {
     fwrite(h.data(), 2, h.size(), f);
     fflush(f);
   }
+  // A launch that the runtime rejected (grid > limits, too much shared memory) leaves its outputs stale and is reported
+  // only through the last-error slot: refuse the step instead of returning garbage (pf082s, 22 Dec: the 65,536-row
+  // grid.y launch in k_silu_mul_bf16 computed wrong output silently). Host-only; no synchronisation.
+  if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+    DIE("forward: a kernel launch failed in a step of %d rows: %s", M, cudaGetErrorString(e));
   return nl;
 }
 
 // Kernels of layers [a, b) of the target forward (the PLE layer's table rows are already on the device), plus the
 // final mixer + lm_head + argmax when head is set.
 void Model::fwd_layers(int a, int b, bool head, int M, int nl, bool sparse) {
+  // HC_FUSE=1 (pf082s, 22 Dec; opt-in until gated): an injection followed directly by the next sublayer's norm runs as one
+  // kernel (k_hc_inject_norm: same bits, hs read once). Not across a PLE layer (it adds to hs first) or past layer b - 1.
+  // default on since 22 Dec (pf082s): same bits (pfAS; pfBY), 32k lone prefill at 8,192-row steps 4,209 -> 4,236 tok/s (pfBX6)
+  static const int hc_fuse = env_int("HC_FUSE", 1);
+  bool normed = false;  // nrm already holds this layer's attention-side hc_norm
   int ia = 0, ig = 0;
   for (int i = 0; i < a; i++) (L[i].gdn ? ig : ia)++;
   for (int i = a; i < b; i++) {
@@ -1829,7 +1850,8 @@ void Model::fwd_layers(int a, int b, bool head, int M, int nl, bool sparse) {
       k_ple_gate(big, hs, l.ple_nk, l.ple_nq, l.ple_nc, M, pgv, pgvn, st);
       k_ple_conv_add(sd, pgvn, pgv, l.ple_conv, ple_cs, ple_pc, phist, hs, st);
     }
-    hc_pre(l.ahc, M, true, hs);
+    hc_pre(l.ahc, M, true, hs, normed && !l.ple);
+    normed = false;
     if (l.gdn) {
 #ifdef Q4
       if (g_q4_d8 && l.f_qkvz.q && M <= GEMV_MAX) gemv_fp8_x(mixed, l.f_qkvz, big, nullptr, M, st);
@@ -1858,11 +1880,17 @@ void Model::fwd_layers(int a, int b, bool head, int M, int nl, bool sparse) {
       attn_block(l, M, sd, attn, ia, sparse);
       ia++;
     }
-    k_hc_inject(hs, bo, inj, M, st);
+    if (hc_fuse) k_hc_inject_norm(hs, bo, inj, l.mhc.norm, M, nrm, st);
+    else k_hc_inject(hs, bo, inj, M, st);
     fn_dump("mid", hs, (size_t)M * HCW * 2, st);
-    hc_pre(l.mhc, M, true, hs);
+    hc_pre(l.mhc, M, true, hs, hc_fuse != 0);
     moe(l, M, e0, e1, true);
-    k_hc_inject(hs, bo, inj, M, st);
+    if (hc_fuse && i + 1 < b && !L[i + 1].ple) {
+      k_hc_inject_norm(hs, bo, inj, L[i + 1].ahc.norm, M, nrm, st);
+      normed = true;
+    } else {
+      k_hc_inject(hs, bo, inj, M, st);
+    }
     fn_dump("out", hs, (size_t)M * HCW * 2, st);
   }
   if (head && nl && ep_rank == 0) {

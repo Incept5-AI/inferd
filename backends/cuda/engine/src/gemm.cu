@@ -159,9 +159,12 @@ using Bf16GemmSwz = cutlass::gemm::device::Gemm<
     cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>,
     cutlass::gemm::device::DefaultGemmConfiguration<cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
                                                     cutlass::bfloat16_t, cutlass::bfloat16_t, Out, float>::kStages>;
-static bool gemm_swz() {
+// GEMM_SWZ_MIN=<rows> (pf082s, 22 Dec): the swizzled order only for M >= rows (same bits either way; the identity order is
+// ~1% faster at 2,048 rows where A fits in L2, the swizzle +5-45% at 4,096-16,384: IDEAS #166). GEMM_SWZ=1 = every M.
+static bool gemm_swz(int M) {
   static const int v = [] { const char* e = getenv("GEMM_SWZ"); return e ? atoi(e) : 0; }();
-  return v != 0;
+  static const int mn = [] { const char* e = getenv("GEMM_SWZ_MIN"); return e ? atoi(e) : 0; }();
+  return v != 0 || (mn > 0 && M >= mn);
 }
 
 using T128 = Shape<_128, _128, _128>;
@@ -201,7 +204,7 @@ void gemm_fp8(const Fp8Act& a, const Fp8W& w, bf16* D, const bf16* C, int M, cud
 void gemm_bf16(const bf16* A, const bf16* W, bf16* D, int M, int N, int K, cudaStream_t st) {
   launch_check("gemm_bf16");
   using E = cutlass::bfloat16_t;
-  if (gemm_swz()) {
+  if (gemm_swz(M)) {
     using G = Bf16GemmSwz<cutlass::bfloat16_t>;
     G g;
     G::Arguments args({M, N, K}, {(E*)A, K}, {(E*)W, K}, {(E*)D, N}, {(E*)D, N}, {1.f, 0.f});
@@ -218,7 +221,7 @@ void gemm_bf16(const bf16* A, const bf16* W, bf16* D, int M, int N, int K, cudaS
 void gemm_bf16_f32(const bf16* A, const bf16* W, float* D, int M, int N, int K, cudaStream_t st) {
   launch_check("gemm_bf16_f32");
   using E = cutlass::bfloat16_t;
-  if (gemm_swz()) {
+  if (gemm_swz(M)) {
     using G = Bf16GemmSwz<float>;
     G g;
     G::Arguments args({M, N, K}, {(E*)A, K}, {(E*)W, K}, {D, N}, {D, N}, {1.f, 0.f});

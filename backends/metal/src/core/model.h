@@ -117,6 +117,9 @@ struct Model : core::CacheView {
   // tapes) for blocks of `block` rows; rows > 0 caps the verify rows of a step (core::SpecSizing). A second call
   // is a no-op. set_verify(true) turns verify on (argmax for every output row, accept, rollback).
   virtual void enable_spec(const std::vector<int>& layers, int block, int rows = 0) = 0;
+  // Undo enable_spec (DRAFT_KV_CTX, lane pf082m: a start that drops its drafter before the KV pool is sized): the
+  // model forgets the capture layers and the tapes, so its steps are those of a start with no drafter. false: unsupported.
+  virtual bool disable_spec() { return false; }
   virtual void set_verify(bool on) = 0;
   virtual core::SpecCaps spec_caps() const = 0;
   // The pick ring (refactor X1; core::StepHost::pick / seq_feed): allocate it (after enable_spec, which sizes the

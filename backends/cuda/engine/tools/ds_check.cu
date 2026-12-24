@@ -56,7 +56,13 @@ int main(int argc, char** argv) {
     bench_extra = (1 + (int)std::count(vs, vs + strlen(vs), ';')) * env_int("DS_BENCH_REPS", 2) * (steps + 3) + 3;
   const int max_ctx = env_int("MAX_CTX", std::max(T, ctx + steps + bench_extra) + 64);
   const int keep = mode == "prefill" ? env_int("KEEP", T) : mode == "snap" ? ndec + 1 : ndec;
+  // CHECK_CHUNKS=c1,c2,... (lane pf082s, 22 Dec): decode mode's prefill in these step sizes (the last repeats) instead
+  // of CHUNK, for the PREFILL_TAIL byte check (steps of the budget + up to 128 rows)
+  std::vector<int> csz;
+  if (const char* e = getenv("CHECK_CHUNKS"))
+    for (const char* q = e; *q;) { csz.push_back(atoi(q)); while (*q && *q != ',') q++; if (*q) q++; }
   int max_rows = mode == "prefill" ? T : std::max(chunk, B);
+  for (int c : csz) max_rows = std::max(max_rows, c);
   max_rows = env_int("MAX_ROWS", max_rows);
   DsModel m;
   {
@@ -104,8 +110,8 @@ int main(int argc, char** argv) {
   } else if (mode == "decode") {
     const int T0 = T - ndec;
     double t0 = now_s();
-    for (int c0 = 0; c0 < T0; c0 += chunk) {
-      const int n = std::min(chunk, T0 - c0);
+    for (int c0 = 0, n = 0, si = 0; c0 < T0; c0 += n, si++) {
+      n = std::min(csz.empty() ? chunk : csz[std::min(si, (int)csz.size() - 1)], T0 - c0);
       h.clear();
       h.add(0, c0, toks.data() + c0, n, 0, 0, 0, m.cone_mid < 0 || T0 - (c0 + n) < m.cone_rows);  // DS_CONE policy
       m.forward(h);

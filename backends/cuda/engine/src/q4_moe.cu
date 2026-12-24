@@ -151,6 +151,14 @@ __device__ __forceinline__ void dq_fp4_32(uint4 u, float s0, float s1, const flo
     o[m] = bfpair(lut[x & 15] * s, lut[(x >> 4) & 15] * s);
   }
 }
+// pf082s (22 Dec): an e4m3 pair widened by the hardware to f16x2, then to bf16x2 with integer ops instead of f16 -> f32 ->
+// bf16 conversions. Exact for every finite e4m3 value: each is a normal f16 (or +-0) whose 7 low mantissa bits are 0,
+// so bf16 = sign | (exp16 + 112) << 7 | mant16 >> 3, and +-0 stays +-0. Same bits as bfpair(half2 -> float2).
+__device__ __forceinline__ uint32_t f16x2_e4m3_to_bf16x2(uint32_t h) {
+  const uint32_t v = (h >> 3) & 0x0FFF0FFFu;             // per lane: exp16 << 7 | mant16 >> 3
+  const uint32_t nz = (v + 0x0FFF0FFFu) & 0x10001000u;   // bit 12 of a lane set iff the lane is nonzero
+  return (v + ((nz << 1) | nz | (nz >> 1))) | (h & 0x80008000u);  // + 112 << 7 (0x3800) on nonzero lanes, sign
+}
 // MXFP8: e4m3 pairs via the hardware fp8x2 -> half2 conversion, x 2^(e - 127)
 __device__ __forceinline__ void dq_fp8_32(uint4 u0, uint4 u1, float sf, uint32_t (&o)[16]) {
   const uint32_t w[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
@@ -286,13 +294,29 @@ __global__ __launch_bounds__(128) void k_moe_gemm(q4k::MoeGemm a) {
 // fragment feeds 16 MMAs. NVFP4 scales are staged per k-step with the weights (2 stages, ~41 KB: 2 blocks per SM);
 // MXFP8 preloads the tile's scales. SWI: the gate/up GEMM's epilogue applies the softcapped SwiGLU (gate = even
 // feature, up = odd, partner via shfl; g and u rounded to bf16 first, as the unfused path) and writes hh [R][N / 2].
-constexpr int M2_TN = 128, M2_TM = 128, M2_ST = 2;
-template <bool FP4>
+constexpr int M2_TN = 128, M2_TM = 128;
+// ST (pf082s, 22 Dec; Q4_M2_ST, default 2 = the original): cp.async pipeline stages. Only when loads are issued changes.
+template <bool FP4, int ST>
 constexpr size_t m2_smem(int K) {
-  return (size_t)M2_ST * M2_TM * ROWB + (size_t)M2_ST * M2_TN * (FP4 ? 32 : 64) +
-         (FP4 ? (size_t)M2_ST * M2_TN * 4 : (size_t)0);
+  return (size_t)ST * M2_TM * ROWB + (size_t)ST * M2_TN * (FP4 ? 32 : 64) + (FP4 ? (size_t)ST * M2_TN * 4 : (size_t)0);
 }
-template <bool FP4, bool SWI>
+// WN (pf082s, 22 Dec): warps along the tile's 128 features (8 / WN along its 128 tokens). WN = 8 is the original layout
+// (a warp: 16 features x all tokens, so every warp re-reads the whole token tile with ldmatrix: 1 ldsm per 2 mma). WN 4 / 2
+// give a warp 32 / 64 features x 64 / 32 tokens: fewer token-fragment loads, the weight fragments dequantized by 2 / 4
+// warps. Every output element sees the same mma.sync sequence (weights = A, tokens = B, K in order), the same acc reset
+// and scale fma every 128 K, and the same epilogue: identical bits for every WN.
+// SW (pf082s, 22 Dec; FP8 only): the weight stage's 16-byte chunk c of row r is stored at chunk c ^ ((r >> 1) & 3). Rows are
+// 64 bytes apart, so a warp's 2-byte fragment loads (rows g, 8 rows) hit 2 bank groups (8-way conflicts); swizzled they
+// hit 16 distinct words. Only where bytes sit in shared memory changes.
+// QSW (pf082s, 22 Dec; Q4_M2_QSW, FP8 only): Qwen4's gate/up GEMM with the exact SwiGLU in the epilogue. Tile x covers
+// gate features [64x, 64x + 64) and the matching up features MOE_I + [64x, 64x + 64): local weight row l = 16b + q holds
+// gate row 64x + 8b + q (q < 8) or up row MOE_I + 64x + 8b + q - 8 (q >= 8), so an mma thread's accumulator rows g and
+// g + 8 are a gate and its up feature for the same tokens. Each element's mma sequence, 128-k block scale fma and bf16
+// rounding are unchanged (the up rows take the up block's scale); the epilogue computes silu_mul_bf16_kernel's
+// rbf(rbf(silu(g)) * u) and writes hh [R][N / 2]: the separate SwiGLU kernel and the [R][N] round trip go away.
+__device__ __forceinline__ float q4_rbf(float v) { return __bfloat162float(__float2bfloat16(v)); }
+__device__ __forceinline__ float q4_silu(float x) { return x / (1.f + __expf(-x)); }  // = kernels.cu silu()
+template <bool FP4, bool SWI, int WN, int M2_ST, bool IC = false, bool SW = false, bool QSW = false>
 __global__ __launch_bounds__(256) void k_moe_gemm2(q4k::MoeGemm a) {
   constexpr int WB = FP4 ? 32 : 64;
   const int t = blockIdx.y;
@@ -310,6 +334,10 @@ __global__ __launch_bounds__(256) void k_moe_gemm2(q4k::MoeGemm a) {
   const int n0 = blockIdx.x * M2_TN;
   const uint8_t* Wg = a.W + (size_t)e * a.w_stride + (size_t)n0 * (FP4 ? K / 2 : K);
   const float* Sb = a.S + (size_t)e * a.s_stride + (size_t)(n0 / 128) * nsk;
+  const int hN = N / 2, g0 = blockIdx.x * 64;  // QSW: half width (MOE_I), first gate feature of the tile
+  const uint8_t* We = a.W + (size_t)e * a.w_stride;
+  const float* Sbu = a.S + (size_t)e * a.s_stride + (size_t)((hN + g0) / 128) * nsk;
+  if (QSW) Sb = a.S + (size_t)e * a.s_stride + (size_t)(g0 / 128) * nsk;
   const uint8_t* Sg = nullptr;
   __shared__ float lut[16];
   __shared__ int xrow[M2_TM];
@@ -330,7 +358,13 @@ __global__ __launch_bounds__(256) void k_moe_gemm2(q4k::MoeGemm a) {
 #pragma unroll
     for (int c = tid; c < M2_TN * (WB / 16); c += 256) {
       const int row = c / (WB / 16), part = c % (WB / 16);
-      cp16(wr + row * WB + part * 16, Wg + (size_t)row * (FP4 ? K / 2 : K) + (FP4 ? k0 / 2 : k0) + part * 16, true);
+      const int pc = (SW && !FP4) ? (part ^ ((row >> 1) & 3)) : part;
+      if (QSW) {
+        const int q = row & 15, grow = (q < 8 ? g0 : hN + g0) + (row >> 4) * 8 + (q & 7);
+        cp16(wr + row * WB + pc * 16, We + (size_t)grow * K + k0 + part * 16, true);
+      } else {
+        cp16(wr + row * WB + pc * 16, Wg + (size_t)row * (FP4 ? K / 2 : K) + (FP4 ? k0 / 2 : k0) + part * 16, true);
+      }
     }
     if (FP4 && tid < M2_TN) {
       const uint32_t dst = sc0 + s * M2_TN * 4 + tid * 4;
@@ -338,16 +372,17 @@ __global__ __launch_bounds__(256) void k_moe_gemm2(q4k::MoeGemm a) {
       asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(dst), "l"(src));
     }
   };
-  float acc[16][4], tot[16][4];
+  constexpr int MF = 8 / WN, NP = WN;  // m16 feature fragments and pairs of n8 token blocks per warp
+  float acc[MF][2 * NP][4], tot[MF][2 * NP][4];
 #pragma unroll
-  for (int b = 0; b < 16; b++) for (int j = 0; j < 4; j++) acc[b][j] = tot[b][j] = 0.f;
+  for (int m = 0; m < MF; m++) for (int b = 0; b < 2 * NP; b++) for (int j = 0; j < 4; j++) acc[m][b][j] = tot[m][b][j] = 0.f;
 #pragma unroll
   for (int s0 = 0; s0 < M2_ST - 1; s0++) {
     if (s0 < nk) stage(s0, s0 * MG_TK);
     cp_commit();
   }
   const int nbp = (n + 15) / 16;  // live pairs of n8 token blocks
-  const int ra = warp * 16 + g, rb = ra + 8;
+  const int wf = warp % WN, wt = warp / WN, f0 = wf * 16 * MF, p0 = wt * NP;
   for (int it = 0; it < nk; it++) {
     if (it + M2_ST - 1 < nk) stage((it + M2_ST - 1) % M2_ST, (it + M2_ST - 1) * MG_TK);
     cp_commit();
@@ -358,56 +393,77 @@ __global__ __launch_bounds__(256) void k_moe_gemm2(q4k::MoeGemm a) {
     const uint32_t xs = xs0 + s * M2_TM * ROWB;
 #pragma unroll
     for (int kk = 0; kk < MG_TK / 16; kk++) {
-      uint32_t af[4];
-      if (a.dbg) {
-        af[0] = af[1] = af[2] = af[3] = 0x3f803f80u + (uint32_t)kk;
-      } else if (FP4) {
-        const float sa = e4m3f(sc_p[s * M2_TN * 4 + ra * 4 + kk]), sb = e4m3f(sc_p[s * M2_TN * 4 + rb * 4 + kk]);
-        const uint32_t a0 = wr[ra * 32 + kk * 8 + t4], a2 = wr[ra * 32 + kk * 8 + 4 + t4];
-        const uint32_t b0 = wr[rb * 32 + kk * 8 + t4], b2 = wr[rb * 32 + kk * 8 + 4 + t4];
-        af[0] = fp4pair(a0, sa);
-        af[1] = fp4pair(b0, sb);
-        af[2] = fp4pair(a2, sa);
-        af[3] = fp4pair(b2, sb);
-      } else {
-        const uint16_t* wa = (const uint16_t*)(wr + ra * 64 + kk * 16);
-        const uint16_t* wb = (const uint16_t*)(wr + rb * 64 + kk * 16);
-        const uint32_t q0 = wa[t4], q1 = wb[t4], q2 = wa[4 + t4], q3 = wb[4 + t4];
-        const uint32_t q[4] = {q0, q1, q2, q3};
+      uint32_t af[MF][4];
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
-          const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)q[j], __NV_E4M3);
-          const float2 f = __half22float2(*(const __half2*)&h);
-          af[j] = bfpair(f.x, f.y);
+      for (int m = 0; m < MF; m++) {
+        const int ra = f0 + m * 16 + g, rb = ra + 8;
+        if (a.dbg) {
+          af[m][0] = af[m][1] = af[m][2] = af[m][3] = 0x3f803f80u + (uint32_t)kk;
+        } else if (FP4) {
+          const float sa = e4m3f(sc_p[s * M2_TN * 4 + ra * 4 + kk]), sb = e4m3f(sc_p[s * M2_TN * 4 + rb * 4 + kk]);
+          const uint32_t a0 = wr[ra * 32 + kk * 8 + t4], a2 = wr[ra * 32 + kk * 8 + 4 + t4];
+          const uint32_t b0 = wr[rb * 32 + kk * 8 + t4], b2 = wr[rb * 32 + kk * 8 + 4 + t4];
+          af[m][0] = fp4pair(a0, sa);
+          af[m][1] = fp4pair(b0, sb);
+          af[m][2] = fp4pair(a2, sa);
+          af[m][3] = fp4pair(b2, sb);
+        } else {
+          const int ka = SW ? (kk ^ ((ra >> 1) & 3)) : kk, kb = SW ? (kk ^ ((rb >> 1) & 3)) : kk;
+          const uint16_t* wa = (const uint16_t*)(wr + ra * 64 + ka * 16);
+          const uint16_t* wb = (const uint16_t*)(wr + rb * 64 + kb * 16);
+          const uint32_t q[4] = {wa[t4], wb[t4], wa[4 + t4], wb[4 + t4]};
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)q[j], __NV_E4M3);
+            if (IC) {
+              af[m][j] = f16x2_e4m3_to_bf16x2(*(const uint32_t*)&h);
+            } else {
+              const float2 f = __half22float2(*(const __half2*)&h);
+              af[m][j] = bfpair(f.x, f.y);
+            }
+          }
         }
       }
 #pragma unroll
-      for (int p = 0; p < 8; p++) {
+      for (int pp = 0; pp < NP; pp++) {
+        const int p = p0 + pp;
         if (p >= nbp) break;
         uint32_t b0, b1, b2, b3;
         ldsm_x4(xs + swz(p * 16 + (lane & 7) + ((lane >> 4) & 1) * 8, kk * 2 + ((lane >> 3) & 1)), b0, b1, b2, b3);
-        mma16816(acc[2 * p], af[0], af[1], af[2], af[3], b0, b1);
-        mma16816(acc[2 * p + 1], af[0], af[1], af[2], af[3], b2, b3);
+#pragma unroll
+        for (int m = 0; m < MF; m++) {
+          mma16816(acc[m][2 * pp], af[m][0], af[m][1], af[m][2], af[m][3], b0, b1);
+          mma16816(acc[m][2 * pp + 1], af[m][0], af[m][1], af[m][2], af[m][3], b2, b3);
+        }
       }
     }
     __syncthreads();
     if ((it & 1) || it == nk - 1) {
-      const float bs = __ldg(Sb + (it >> 1));
+      const float bs = __ldg(Sb + (it >> 1)), bu = QSW ? __ldg(Sbu + (it >> 1)) : bs;
 #pragma unroll
-      for (int b = 0; b < 16; b++)
+      for (int m = 0; m < MF; m++)
 #pragma unroll
-        for (int j = 0; j < 4; j++) { tot[b][j] = fmaf(acc[b][j], bs, tot[b][j]); acc[b][j] = 0.f; }
+        for (int b = 0; b < 2 * NP; b++)
+#pragma unroll
+          for (int j = 0; j < 4; j++) { tot[m][b][j] = fmaf(acc[m][b][j], (QSW && j >= 2) ? bu : bs, tot[m][b][j]); acc[m][b][j] = 0.f; }
     }
   }
   cp_wait<0>();
   const float gsc = FP4 ? a.gs[e] : 1.f;
 #pragma unroll
-  for (int b = 0; b < 16; b++)
+  for (int m = 0; m < MF; m++)
+#pragma unroll
+  for (int b = 0; b < 2 * NP; b++)
 #pragma unroll
     for (int j = 0; j < 4; j++) {
-      const int f = n0 + warp * 16 + g + (j >= 2 ? 8 : 0), tok = b * 8 + 2 * t4 + (j & 1);
-      const float v = __bfloat162float(__float2bfloat16(tot[b][j] * gsc));
-      if (SWI) {
+      const int f = n0 + f0 + m * 16 + g + (j >= 2 ? 8 : 0), tok = (p0 * 2 + b) * 8 + 2 * t4 + (j & 1);
+      const float v = __bfloat162float(__float2bfloat16(tot[m][b][j] * gsc));
+      if (QSW) {
+        if (j < 2 && tok < n) {
+          const float u = __bfloat162float(__float2bfloat16(tot[m][b][j + 2] * gsc));
+          a.Y[(size_t)(row0 + tok) * hN + g0 + (f0 + m * 16) / 2 + g] = __float2bfloat16(q4_rbf(q4_silu(v)) * u);
+        }
+      } else if (SWI) {
         const float other = __shfl_xor_sync(~0u, v, 4);  // lane with g ^ 1: feature f ^ 1, same tokens
         if ((g & 1) == 0 && tok < n) {
           const float y = (tanhf(v / CAP_G) * CAP_G) * sigm(v) * (tanhf(other / CAP_U) * CAP_U);
@@ -581,11 +637,45 @@ void moe_gemv(const MoeGemm& a, int PM, int maxtiles, cudaStream_t st) {
     }
   }
 }
+template <bool FP4, bool SWI, int WN, int ST>
+static void m2_launch_wn(const MoeGemm& a, int maxtiles, cudaStream_t st) {
+  static bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(k_moe_gemm2<FP4, SWI, WN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)m2_smem<FP4, ST>(2304))); attr = true; }
+  k_moe_gemm2<FP4, SWI, WN, ST><<<dim3(a.N / M2_TN, maxtiles), 256, m2_smem<FP4, ST>(a.K), st>>>(a);
+}
+template <bool FP4, bool SWI, int ST>
+static void m2_launch_st(const MoeGemm& a, int maxtiles, cudaStream_t st) {
+  static const int wn = env_int("Q4_M2_WN", 8);  // pf082s: warps along features (8 = the original layout; 4, 2)
+  if (wn == 4) m2_launch_wn<FP4, SWI, 4, ST>(a, maxtiles, st);
+  else if (wn == 2) m2_launch_wn<FP4, SWI, 2, ST>(a, maxtiles, st);
+  else m2_launch_wn<FP4, SWI, 8, ST>(a, maxtiles, st);
+}
 template <bool FP4, bool SWI>
 static void m2_launch(const MoeGemm& a, int maxtiles, cudaStream_t st) {
-  static bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(k_moe_gemm2<FP4, SWI>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)m2_smem<FP4>(2304))); attr = true; }
-  k_moe_gemm2<FP4, SWI><<<dim3(a.N / M2_TN, maxtiles), 256, m2_smem<FP4>(a.K), st>>>(a);
+  if constexpr (!FP4) if (a.qsw) {  // pf082s QSW: gate/up GEMM + exact SwiGLU epilogue (WN 8, 2 stages)
+    static bool attr = false;
+    if (!attr) { CK(cudaFuncSetAttribute(k_moe_gemm2<FP4, SWI, 8, 2, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)m2_smem<FP4, 2>(2304))); attr = true; }
+    k_moe_gemm2<FP4, SWI, 8, 2, false, false, true><<<dim3(a.N / M2_TN, maxtiles), 256, m2_smem<FP4, 2>(a.K), st>>>(a);
+    return;
+  }
+  static const int sw = env_int("Q4_M2_SW", 0);  // pf082s: swizzled FP8 weight stage (WN 8, 2 stages)
+  if (sw && !FP4) {
+    static bool attr = false;
+    if (!attr) { CK(cudaFuncSetAttribute(k_moe_gemm2<FP4, SWI, 8, 2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)m2_smem<FP4, 2>(2304))); attr = true; }
+    k_moe_gemm2<FP4, SWI, 8, 2, false, true><<<dim3(a.N / M2_TN, maxtiles), 256, m2_smem<FP4, 2>(a.K), st>>>(a);
+    return;
+  }
+  static const int ic = env_int("Q4_M2_IC", 0);  // pf082s: integer e4m3 -> bf16 (FP8 weights; WN 8, 2 stages)
+  if (ic && !FP4) {
+    static bool attr = false;
+    if (!attr) { CK(cudaFuncSetAttribute(k_moe_gemm2<FP4, SWI, 8, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)m2_smem<FP4, 2>(2304))); attr = true; }
+    k_moe_gemm2<FP4, SWI, 8, 2, true><<<dim3(a.N / M2_TN, maxtiles), 256, m2_smem<FP4, 2>(a.K), st>>>(a);
+    return;
+  }
+  static const int ns = env_int("Q4_M2_ST", 2);  // pf082s: pipeline stages (2 = the original; 3, 4)
+  if (ns == 3) m2_launch_st<FP4, SWI, 3>(a, maxtiles, st);
+  else if (ns == 4) m2_launch_st<FP4, SWI, 4>(a, maxtiles, st);
+  else m2_launch_st<FP4, SWI, 2>(a, maxtiles, st);
 }
 void moe_gemm2(const MoeGemm& a, bool swi, int maxtiles, cudaStream_t st) {
   if (a.N % M2_TN || a.K % MG_TK) DIE("moe_gemm2 N=%d K=%d", a.N, a.K);

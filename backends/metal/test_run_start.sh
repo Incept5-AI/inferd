@@ -549,7 +549,7 @@ check "Hy4-flash (removed after v0.7.2): refused, even in a dry run, pointing at
 BRRAM=256 br $R start --port $P1 --model $M/DSV41 --dry-run
 check "DeepSeek V4.1 on 256 GB: refused (needs 512 GB)" eval 'has "DeepSeek V4.1 Flash needs a Mac with at least 512 GB"'
 BRRAM=256 br $R start --port $P1 --model $M/DSV41 --dry-run --over-budget
-check "--over-budget starts it anyway (256 GB: tables read from SSD, 2048-row chunks)" eval '[[ $(line "engine    ") == *ds_server*" 8 2048 135168" && $(line "sizing    ") != *"DS_ENGRAM_RESIDENT=1"* ]]'
+check "--over-budget starts it anyway (256 GB: tables read from SSD, 4096-row chunks)" eval '[[ $(line "engine    ") == *ds_server*" 8 4096 135168" && $(line "sizing    ") != *"DS_ENGRAM_RESIDENT=1"* ]]'
 print -r -- '{"token_map": []}' > $T/dstab.json
 br env DS_TABLES=$T/dstab.json $R start --port $P1 --model $M/DSV41 --spill off; rc=$?
 check "DeepSeek V4.1 real start (fake engine): up, ds_server gets its six arguments" eval '(( rc == 0 )) && has "up on 127.0.0.1:$P1" && [[ $(<$REC/ds_server-inferd-$P1.sock.txt) == "argv $M/DSV41 $SOCK1 $T/dstab.json 8 4096 135168"* ]]'

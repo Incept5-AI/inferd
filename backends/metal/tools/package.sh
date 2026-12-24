@@ -61,7 +61,7 @@ mkdir -p $D/tools/testdata && cp -p tools/testdata/srvproto_golden.txt tools/tes
 # The gate harness (P3): its Python (the reference adapters live in gate/refs/; tools/ref_logits.py and tie_check.py are
 # shims to them) and, when gate/tools/build.sh ran, its three harness binaries. No .mm sources ship.
 mkdir -p $D/gate/refs && cp -p gate/*.py gate/README.md $D/gate/ && cp -p gate/refs/*.py gate/refs/*.md $D/gate/refs/
-for b in qdump inv_dump spec_gtest ds_gen nvfp4_test; do [[ -x build/$b ]] && cp -p build/$b $D/build/; done  # ds_gen: the dump tool of DeepSeek's ds2047 KL set (the T2 leg); nvfp4_test: NVFP4 checks on a checkpoint
+for b in qdump inv_dump spec_gtest ds_gen nvfp4_test nc_test; do [[ -x build/$b ]] && cp -p build/$b $D/build/; done  # nc_test: NemoChonk kernel and prefill checks (pfprof); ds_gen: the dump tool of DeepSeek's ds2047 KL set (the T2 leg); nvfp4_test: NVFP4 checks on a checkpoint
 mkdir -p $D/gate/refs/corpus && cp -p gate/refs/corpus/ARCHITECTURE.md gate/refs/corpus/RESULTS.md gate/refs/corpus/EXPERIMENTS.md gate/refs/corpus/serve.py.txt $D/gate/refs/corpus/  # ref_logits.py's long prompts: the frozen corpus (0.8.1)
 cp -p frontend/serve.py frontend/structured.py frontend/vision.py frontend/vision_feature_cache.py frontend/image_decode.py frontend/gguf_view.py frontend/tokview.py $D/frontend/  # gguf_view: run.sh, a GGUF start (0.5.1)
 cp -p frontend/test_hardening.py frontend/test_structured.py frontend/test_tools.py frontend/test_stream.py frontend/test_thinking_budget.py \

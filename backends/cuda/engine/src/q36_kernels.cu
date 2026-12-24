@@ -756,6 +756,7 @@ void moe_gemm2(const MoeGemm& a, bool swi, int maxtiles, cudaStream_t st) {
   else { if (swi) m2_launch<false, true>(a, maxtiles, st); else m2_launch<false, false>(a, maxtiles, st); }
 }
 void swiglu(const bf16* GU, bf16* H, int R, cudaStream_t st) {
+  if (R > 65535) DIE("q36 swiglu: %d expert rows > the 65,535 grid.y limit (pf082s)", R);
   if (R) k_swiglu<<<dim3(cdiv(MI, 256), R), 256, 0, st>>>(GU, H);
 }
 void combine(const bf16* Y, const float* wt, const int* inv, const bf16* S, const float* sg, bf16* x, int T,

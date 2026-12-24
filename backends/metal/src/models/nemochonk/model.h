@@ -392,6 +392,17 @@ struct Model {
     }
   }
   size_t gdp_slot_bytes() const { return (size_t)3 * cfg.convC() * 4 + (size_t)cfg.gH * cfg.dv * cfg.dk * 4; }
+  // NC_GDP_CHUNK (lane pf082m): TC * 10 + RS, the chunked (WY) GDP scan for prefill steps without a tape: TC tokens a
+  // chunk (4 / 8), the 64 value rows over RS threadgroups in phase 2 (1 / 2 / 4); 0 = off. A reorder: D16-gated.
+  const int gdp_chunk = [] {
+    const int v = knob::i(KN::NC_GDP_CHUNK), tc = v / 10, rs = v % 10;
+    if (v && !((tc == 4 || tc == 8) && (rs == 1 || rs == 2 || rs == 4))) {
+      fprintf(stderr, "nemochonk: NC_GDP_CHUNK=%d: want TC*10+RS with TC 4/8, RS 1/2/4\n", v);
+      exit(1);
+    }
+    return v;
+  }();
+  id<MTLBuffer> gcU, gcW, gcKd, gcP, gcGe;  // NC_GDP_CHUNK scratch
   void alloc_scratch() {
     const size_t T = max_tokens, D = cfg.D, R = T * cfg.K;
     S = bufb(T * 3 * D * 4);
@@ -403,6 +414,11 @@ struct Model {
     Bt = bufb(T * cfg.gH * cfg.NH * 4);
     G = bufb(T * cfg.gH * 4);
     O = bufb(T * cfg.gH * cfg.dv * 4);
+    if (gdp_chunk) {
+      const size_t sub = T * cfg.gH * cfg.NH;
+      gcU = bufb(sub * cfg.dv * 4); gcW = bufb(sub * cfg.dk * 4); gcKd = bufb(sub * cfg.dk * 4);
+      gcP = bufb(T * cfg.gH * ((gdp_chunk / 10) * 3 + 1) * 4); gcGe = bufb(T * cfg.gH * 4);
+    }
     go = bufb(T * cfg.gH * cfg.dv * 2);
     ao = bufb(T * cfg.H * cfg.Dh * 2);
     u0 = bufb(T * D * 2); u1 = bufb(T * D * 2);
@@ -509,6 +525,15 @@ struct Model {
     e.threads(MTLSizeMake(cols, n, 1), MTLSizeMake(256, 1, 1));
   }
 
+  // NC_GDP_BLK (lane pf082m): RS * 100 + TB, the blocked same-bits scan for prefill steps (0 = nc_gdp_scan)
+  const int gdp_blk = [] {
+    const int v = knob::i(KN::NC_GDP_BLK), rs = v / 100, tb = v % 100;
+    if (v && !((rs == 1 || rs == 2 || rs == 4 || rs == 8) && tb == 8)) {
+      fprintf(stderr, "nemochonk: NC_GDP_BLK=%d: want RS*100+8 with RS 1/2/4/8\n", v);
+      exit(1);
+    }
+    return v;
+  }();
   void gdp(Enc& e, const Layer& y, int T, int S) {
     const int C = cfg.convC(), N = y.np, H = cfg.gH;
     lin(e, xn, y.Wp, P, T, N, cfg.D, false, 0, &y.qWp);
@@ -525,8 +550,27 @@ struct Model {
             tape_on ? 1 : 0, cfg.glo};
     e.k("nc_gdp_prep").buf(0, CV).buf(1, P).buf(2, y.alog).buf(3, y.dtb).buf(4, Qn).buf(5, Kn).buf(6, Bt).buf(7, G).args(8, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(128, 1, 1));
-    e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab).buf(9, tape_on ? tapes[y.gidx] : dummy);
-    e.groups(MTLSizeMake(H, S, 1), MTLSizeMake(256, 1, 1));
+    if (gdp_chunk && !tape_on && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_CHUNK: a reorder
+      const int tc = gdp_chunk / 10, rs = gdp_chunk % 10;
+      char nm[48];
+      snprintf(nm, sizeof nm, "nc_gdpc_prep_%d", tc);
+      e.k(nm).buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).args(5, a).buf(6, stab).buf(7, gcU).buf(8, gcW).buf(9, gcKd)
+          .buf(10, gcP).buf(11, gcGe);
+      e.groups(MTLSizeMake(H, (T + tc - 1) / tc, S), MTLSizeMake(256, 1, 1));
+      snprintf(nm, sizeof nm, "nc_gdpc_scan_%d_%d", tc, rs);
+      e.k(nm).buf(0, gcU).buf(1, gcW).buf(2, gcKd).buf(3, gcP).buf(4, gcGe).buf(5, Qn).buf(6, sst[y.gidx]).buf(7, O).args(8, a)
+          .buf(9, stab);
+      e.groups(MTLSizeMake(H, S, rs), MTLSizeMake(64 / rs * 4, 1, 1));
+    } else if (gdp_blk && !tape_on && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_BLK: same bits
+      const int rs = gdp_blk / 100, tb = gdp_blk % 100;
+      char nm[48];
+      snprintf(nm, sizeof nm, "nc_gdp_scan_blk_%d_%d", rs, tb);
+      e.k(nm).buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab);
+      e.groups(MTLSizeMake(H, S, rs), MTLSizeMake(64 / rs * 4, 1, 1));
+    } else {
+      e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab).buf(9, tape_on ? tapes[y.gidx] : dummy);
+      e.groups(MTLSizeMake(H, S, 1), MTLSizeMake(256, 1, 1));
+    }
     e.k("nc_gdp_out").buf(0, O).buf(1, P).buf(2, y.onorm).buf(3, go).args(4, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(cfg.dv, 1, 1));
     lin(e, go, y.Wo, u0, T, cfg.D, H * cfg.dv, false, 0, &y.qWo);
@@ -566,9 +610,15 @@ struct Model {
         e.k(ix_radix ? "nc_ix_topk_radix" : "nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
         const int tk = cfg.topk;
-        e.k(kv8 ? "nc_attn_sel_q8" : "nc_attn_sel").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, ixidx).buf(6, ixcnt)
+        // NC_SEL_HG (pf082m, same bits): HG heads a threadgroup, each selected K / V row loaded once for all of them
+        static const int sel_hg = knob::i(KN::NC_SEL_HG);
+        const int hg = (sel_hg == 2 || sel_hg == 4 || sel_hg == 8) && cfg.H % sel_hg == 0 ? sel_hg : 1;
+        char sn[32];
+        if (hg > 1) snprintf(sn, sizeof sn, "nc_attn_sel_hg%d%s", hg, kv8 ? "_q8" : "");
+        else snprintf(sn, sizeof sn, "%s", kv8 ? "nc_attn_sel_q8" : "nc_attn_sel");
+        e.k(sn).buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, ixidx).buf(6, ixcnt)
             .args(7, tk).buf(8, rtab).buf(9, ks).buf(10, vs);
-        e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
+        e.groups(MTLSizeMake(T, cfg.H / hg, 1), MTLSizeMake(256, 1, 1));
         lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh, false, 0, &y.qWo);
         return;
       }

@@ -73,8 +73,9 @@ bf16 activations with bf16 KV.
   vision tower loaded and 8 GiB left free: 156 seats at `MAX_SEQS=156 KV_GB=36` with it, 196 at `MAX_SEQS=196 KV_GB=45`
   without). `GL_TILED=0` drops it (and about 7% of decode speed)
   when memory is short. The longest single context (the model's 1,048,576 tokens, 14 GB of K/V) fits either way.
-- `GL_FP4_PREFILL=2` (opt-in, `fast` class) runs prefill GEMMs on FP4 activations: about 2x faster prefill at 4k, not
-  the default.
+- `GL_FP4_PREFILL=7` (opt-in, `fast` class) runs prefill GEMMs on FP4 activations, quantised per row, with the attention
+  output projection kept exact: about 2.3x faster prefill at 4k and 1.9x at 128k than exact, not the default. It
+  replaces `GL_FP4_PREFILL=2` (still accepted): the same speed, with a wider margin in the many-position KL gate.
 - **Prefill beside decode:** `PREFILL_BUSY` (2048 for Glimmer, 1024 for the other models) caps the prefill rows a step
   takes while other requests decode. At 2048, sixteen agents' cached follow-up turns start in one step.
 - **quick64 at 16 agents prints "all 16 decoding at once: no" with every answer correct.** This is not a regression.

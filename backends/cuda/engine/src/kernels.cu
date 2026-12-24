@@ -617,13 +617,17 @@ __global__ void __launch_bounds__(1024) argmax_kernel(const bf16* lg, int* out) 
 void k_argmax(const bf16* logits, int n, int* out, cudaStream_t st) { argmax_kernel<<<n, 1024, 0, st>>>(logits, out); }
 
 // exact preset: SwiGLU in bf16, the same value the quantized variants quantize: rbf(rbf(silu(g)) * u)
-__global__ void silu_mul_bf16_kernel(const bf16* g, const bf16* u, int ld, int n, bf16* out) {
-  const int r = blockIdx.y;
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
-    const size_t o = (size_t)r * ld + i;
-    out[(size_t)r * n + i] = __float2bfloat16(rbf(silu(bf(g[o]))) * bf(u[o]));
-  }
+// Rows stride over grid.y (pf082s, 22 Dec): Qwen4's routed experts call this with M = rows x 8 experts, and at 8,192 rows
+// that is 65,536 > the 65,535 grid.y limit: the launch failed unchecked and the expert down-projections read the previous
+// layer's activations (pfBB/pfBO6: top-1 61% at 8,192- and 16,384-row steps). Per-element arithmetic unchanged.
+__global__ void silu_mul_bf16_kernel(const bf16* g, const bf16* u, int ld, int M, int n, bf16* out) {
+  for (int r = blockIdx.y; r < M; r += gridDim.y)
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+      const size_t o = (size_t)r * ld + i;
+      out[(size_t)r * n + i] = __float2bfloat16(rbf(silu(bf(g[o]))) * bf(u[o]));
+    }
 }
 void k_silu_mul_bf16(const bf16* g, const bf16* u, int ld, int M, int n, bf16* out, cudaStream_t st) {
-  silu_mul_bf16_kernel<<<dim3(16, M), 256, 0, st>>>(g, u, ld, n, out);
+  if (M <= 0) return;
+  silu_mul_bf16_kernel<<<dim3(16, M < 65535 ? M : 65535), 256, 0, st>>>(g, u, ld, M, n, out);
 }
