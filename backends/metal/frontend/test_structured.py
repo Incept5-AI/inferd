@@ -237,7 +237,7 @@ class FakeStream:
         self.gen = gen
 
 
-def harness(replies, status=200):
+def harness(replies, status=200, profile=None):
     """-> (structured_chat bound to a fake complete that answers with `replies` in turn, list of bodies sent)."""
     sent, it = [], iter(replies)
 
@@ -250,7 +250,7 @@ def harness(replies, status=200):
                          "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
                                    "prompt_tokens_details": {"cached_tokens": 4}}}, status)
     ns = {"structured": S, "json": json, "time": time, "asyncio": asyncio, "JSONResponse": FakeJSON,
-          "StreamingResponse": FakeStream, "complete": complete}
+          "StreamingResponse": FakeStream, "complete": complete, "PROFILE": profile}
     exec(compile(ast.Module(body=[_node], type_ignores=[]), _SRC, "exec"), ns)
     return ns["structured_chat"], sent
 
@@ -265,6 +265,16 @@ RF = {"type": "json_schema", "json_schema": {"name": "person", "schema": PERSON,
 
 
 class StructuredChat(unittest.TestCase):
+    def test_engine_without_a_grammar(self):
+        """strict on an engine that cannot constrain (NemoChonk): validated and asked again; "constrained" still overrides."""
+        class NoGrammar:
+            no_grammar = True
+        for extra, want in (({}, False), ({"constrained": True}, True)):
+            fn, sent = harness(['{"name": "Ann"}', '{"name": "Ann", "age": 31}'], profile=NoGrammar)
+            r = asyncio.run(fn({"messages": [{"role": "user", "content": "Who?"}], "response_format": RF, **extra}))
+            self.assertEqual((r.status_code, r.content["inferd"]["json_attempts"], r.content["inferd"]["json_constrained"]), (200, 2, want))
+            self.assertEqual(["_grammar" in b for b in sent], [want] * 2)
+
     def test_first_try(self):
         r, sent = run(['```json\n{"name": "Ann", "age": 31}\n```'], response_format=RF)
         self.assertEqual(r.status_code, 200)

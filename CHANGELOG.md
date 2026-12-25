@@ -13,6 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+- **NemoChonk refused strict JSON schemas** (HTTP 400, "not supported by nc_server yet"): `response_format` `json_schema` with
+  `strict: true` now takes the instruct, validate and retry path of schemas that are not strict. `json_constrained` in the reply says
+  that decoding was not constrained, and `"constrained": true` still gets the error.
+
 ## [0.8.2] - 2026-12-24
 
 Faster prefill (the prompt pass, before the first token) for the tier-1 models on the DGX Spark and the Mac, and

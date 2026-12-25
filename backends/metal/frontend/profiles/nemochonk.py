@@ -40,6 +40,7 @@ def _hold(b):
 
 class NemoChonk:
     name = "nemochonk"
+    no_grammar = True  # nc_server cannot constrain a reply: serve.py validates a strict schema's answer and asks again instead
 
     def template_kwargs(self, kw):
         kw = dict(kw)
