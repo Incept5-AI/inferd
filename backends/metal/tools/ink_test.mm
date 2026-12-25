@@ -68,7 +68,16 @@ int main(int argc, char** argv) {
   knob::init(argc, argv, "ink_test");
   if (argc < 3) { fprintf(stderr, "usage: ink_test logits|gen|bench|repeat MODEL ...\n"); return 1; }
   const std::string cmd = argv[1];
-  Checkpoint ck(argv[2]);
+  const std::string fv51_path = fv51::find_weights(argv[2]);
+  std::unique_ptr<Checkpoint> ck_ptr;
+  std::unique_ptr<fv51::Pack> pk_ptr;
+  if (!fv51_path.empty()) pk_ptr = std::make_unique<fv51::Pack>(fv51_path);
+  else ck_ptr = std::make_unique<Checkpoint>(argv[2]);
+  auto make_ink = [&](Gpu& g, int mt, int ms, int ns, int mc, int mo = 0, int rr = 0) {
+    return pk_ptr ? std::make_unique<Inkling>(g, *pk_ptr, mt, ms, ns, mc, mo, rr)
+                  : std::make_unique<Inkling>(g, *ck_ptr, mt, ms, ns, mc, mo, rr);
+  };
+  Checkpoint& ck = *ck_ptr;
   NSString* exe = [[NSBundle mainBundle] executablePath];
   std::string dir = [[exe stringByDeletingLastPathComponent] UTF8String];
   Gpu g(dir + "/inkling.metallib");
@@ -704,7 +713,8 @@ int main(int argc, char** argv) {
     const int N = argc > 5 ? atoi(argv[5]) : 32;
     int Bmax = 1;
     for (int b : Bs) Bmax = std::max(Bmax, b);
-    Inkling m(g, ck, std::max(max_tokens, Bmax), Bmax, Bmax, ctx + (N + 2) * (int)Bs.size() * 12 + max_tokens);
+    auto m_ptr = make_ink(g, std::max(max_tokens, Bmax), Bmax, Bmax, ctx + (N + 2) * (int)Bs.size() * 12 + max_tokens);
+    Inkling& m = *m_ptr;
     std::unique_ptr<InkDraft> dr;
     if (knob::raw(KN::INK_BENCH_DSPARK)) { dr.reset(new InkDraft(m, Bmax)); dr->load(ck); dr->attach(); }  // the context update's prefill cost
     // Slots are prefilled once and kept across the B list (23 Nov: the scaling sweep 1..64 at 16k re-prefilled 127

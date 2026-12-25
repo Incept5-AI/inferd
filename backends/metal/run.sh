@@ -210,7 +210,7 @@ sizing() {  # RAM GB -> RUNNING STEP KV SNAPS MAXCTX, SPILL_DEF (SSD tier GiB, 0
 # 32 (128 GB), 64 (256 GB+), max context 21,504 (a 16k agent context with room for its turns).
 ink_est() {  # N ctx rows -> estimated GiB in REPLY
   local -F e=$(( 17.66 + 0.3206 * $1 + 3.0766e-5 * $1 * $2 + 1.8196e-7 * $3 * $2 + 4.32e-4 * $3 ))
-  (( ${FV51:-0} )) && e=$(( e - 10.5 ))  # FV51MAC1 keeps MoE experts packed (~3.5 GiB vs ~14.5 GiB NVFP4/MXFP8 -> ~7.2 GiB weights)
+  (( ${FV51:-0} )) && e=$(( e - 12.5 ))  # FV51MAC1 keeps MoE + attn + head packed (~5.2 GiB weights vs ~17.7 GiB Inkling)
   [[ ${INFERD_PRESET:-} == fast ]] && e=$(( e + 0.453 ))
   [[ ${INK_DSPARK:-0} == 1 && -z ${INK_DFLASH:-} ]] && e=$(( e + 1.0 ))
   [[ -n ${INK_DFLASH:-} ]] && e=$(( e + 1.6 + 0.0218 * $1 ))  # the DFlash2 draft (0.99 GB bf16 + 0.4 GB 8-bit copies, INK_DFLASH_BITS=8) + its 8-bit rings, ~22 MB a slot (not fitted)

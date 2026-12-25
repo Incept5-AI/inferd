@@ -146,7 +146,10 @@ struct InkDFlash : InkDrafter {
       dhead = m.c.alloc((size_t)Vd * H * 2);
       dmap = m.c.alloc((size_t)Vd * 4);
       for (int i = 0; i < Vd; i++) {
-        memcpy(dhead.ptr<char>() + (size_t)i * H * 2, m.unembed.ptr<char>() + (size_t)ids[i] * H * 2, (size_t)H * 2);
+        if (m.unembed.buf)
+          memcpy(dhead.ptr<char>() + (size_t)i * H * 2, m.unembed.ptr<char>() + (size_t)ids[i] * H * 2, (size_t)H * 2);
+        else
+          m.fv_decode_unembed_row(ids[i], dhead.ptr<uint16_t>() + (size_t)i * H);
         dmap.ptr<int>()[i] = ids[i];
       }
     }
