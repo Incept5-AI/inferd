@@ -1842,7 +1842,9 @@ def snap_points(tokens, images, final_turn=True):
 # again costs ~84 ms at 128k tokens, on the event loop (16 agents' turns queue behind each other). The rendered text
 # is split before each <|im_start|> (a special token, which the tokenizer splits out before BPE, so the pieces encode
 # independently) and each piece's ids are cached: a turn encodes only its new messages.
-_SEG = "<|im_start|>"
+# A profile names its own separator (NemoChonk: [INST]): without one its whole prompt was a single piece, encoded again for every
+# request (39,000 tokens: 27 ms), and no earlier reply was found in it (gen_ids below). Same ids: 400 of 400 mixed prompts.
+_SEG = getattr(PROFILE, "seg", None) or "<|im_start|>"
 _seg_cache = {}  # piece -> (ids as array('i'), retained bytes), least recently used first
 _seg_bytes = 0
 _SEG_MAX_BYTES = LIM.tokcache  # INFERD_TOKCACHE_MB
@@ -1903,7 +1905,7 @@ def gen_ids_begin(tokens):
     if not _REPLY_END or not tokens:
         return None
     start = _REPLY_END[2]
-    for i in range(len(tokens) - 1, max(-1, len(tokens) - 64), -1):
+    for i in range(len(tokens) - 1, max(-1, len(tokens) - getattr(PROFILE, "head_max", 64)), -1):
         if tokens[i] == start:
             return list(tokens[i:])
     return None

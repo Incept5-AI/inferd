@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- **NemoChonk, second turns** (Mac front end, also used on the DGX Spark): prompts are cut into turns at `[INST]`, so only new
+  messages are encoded (same ids; a 39,000-token prompt took 27 ms a request) and an earlier reply enters the next prompt as the ids
+  that were generated (`INFERD_GEN_IDS`, as for Qwen). `INFERD_NC_THINK_HISTORY=1` (off by default: it changes the prompt) shows the
+  empty think block of thinking-off replies in the history as well, so a next turn reads the new messages only.
+
 ## [0.8.2] - 2026-12-24
 
 Faster prefill (the prompt pass, before the first token) for the tier-1 models on the DGX Spark and the Mac, and

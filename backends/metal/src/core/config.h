@@ -731,6 +731,7 @@ constexpr double kBig = 1e18;
   X(NC_VISION_STATS, Frontend, None, Flag, 0, "", 0, 1, "NemoChonk vision (test): print per-layer activation maxima") \
   X(NC_VISION_PATCH_BUDGET, Frontend, None, Atoi, 12100, "", 1, 1 << 30, "NemoChonk vision (Spark front end, vision_torch.py): patches per tower pass; images are batched under it, attention per image") \
   X(INFERD_NC_THINK_OFF, Frontend, None, Str, 0, "", -kBig, kBig, "NemoChonk profile: low = thinking-off is plain effort low (default: effort low + an empty [THINK][/THINK])") \
+  X(INFERD_NC_THINK_HISTORY, Frontend, None, Int, 0, "", 0, 1, "NemoChonk profile, thinking off: 1 = the empty [THINK][/THINK] is shown before earlier replies too, so a next turn continues the cached tokens") \
   X(INFERD_GLIMMER_EFFORT, Frontend, None, Str, 0, "", -kBig, kBig, "Muse Glimmer profile: reasoning_effort when a request names none (low / medium / high / xhigh; default medium, not the template's xhigh)") \
   \
   /* ---- read by frontend/serve.py and run.sh (registered for the unknown-knob check) ---- */ \
