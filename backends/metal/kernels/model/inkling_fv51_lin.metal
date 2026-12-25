@@ -100,17 +100,17 @@ struct Fv51LinArgs {
   int out_off;    // output column offset (elements)
 };
 
-// ---- Dedicated M=1 NF4 g128 decode GEMV with direct kNF4_h constant LUT + half4 FMA ----
-// Grid (N/32, 1, 1), threads (32, 4, 1). Accumulates full 128-element group before 1 scale multiply.
+// ---- Dedicated M=1 NF4 g128 decode GEMV with 8 simdgroups (2x MLP) + kNF4_h constant LUT + half4 FMA ----
+// Grid (N/32, 1, 1), threads (32, 8, 1). K=2304 -> 9 ksteps/sg, K=3072 -> 12 ksteps/sg.
 kernel void fv51_nf4_g128_m1(const device uint4* pay [[buffer(0)]], const device half* sc [[buffer(1)]],
                              const device half* x_rot [[buffer(2)]], device bfloat* y [[buffer(3)]],
                              constant Fv51LinArgs& a [[buffer(4)]],
                              uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float red[4 * 32];
+  threadgroup float red[8 * 32];
   const uint ksteps = (uint)(a.K / 32);
   const uint ng = (uint)(a.K / 128);
-  const uint ks_per_sg = ksteps / 4u;
+  const uint ks_per_sg = ksteps / 8u;
   const uint ks0 = sg * ks_per_sg;
   const uint ks1 = ks0 + ks_per_sg;
 
@@ -118,7 +118,6 @@ kernel void fv51_nf4_g128_m1(const device uint4* pay [[buffer(0)]], const device
   const device half* sb = sc + (size_t)tg.x * ng * 32u;
 
   float acc = 0.f;
-  // Note: for K=2304 (18 groups = 72 ksteps, 18 ksteps/sg = 4.5 groups/sg), ks>>2 handles half-groups cleanly.
   uint cur_g = ks0 >> 2u;
   half4 s4 = half4(0.h);
   for (uint ks = ks0; ks < ks1; ks++) {
@@ -148,7 +147,8 @@ kernel void fv51_nf4_g128_m1(const device uint4* pay [[buffer(0)]], const device
   red[sg * 32u + lane] = acc;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0u) {
-    float sum = red[lane] + red[32u + lane] + red[64u + lane] + red[96u + lane];
+    float sum = (red[lane] + red[32u + lane]) + (red[64u + lane] + red[96u + lane]) +
+                (red[128u + lane] + red[160u + lane]) + (red[192u + lane] + red[224u + lane]);
     y[(size_t)(a.out_off + (int)(tg.x * 32u + lane))] = bfloat(sum);
   }
 }
@@ -794,6 +794,7 @@ kernel void fv51_head_t2_nf3(const device uint8_t* pay [[buffer(0)]], const devi
 }
 
 // t3: 101,696 r=8 4-stream trellis rows (rotated x_rot [M, 2304] half). Grid (nt/32, (M+7)/8, 1), threads (32, 4, 1).
+// Dedicated M==1 half4 FMA fast path + unrolled M<=8 half4 FMA path (zero stack spills!).
 kernel void fv51_head_t3_hyb(const device uint4* pay [[buffer(0)]], const device half* al [[buffer(1)]],
                              const device half4* cb64 [[buffer(2)]], const device half* x_rot [[buffer(3)]],
                              const device uint* perm [[buffer(4)]], device float* logits [[buffer(5)]],
@@ -808,33 +809,79 @@ kernel void fv51_head_t3_hyb(const device uint4* pay [[buffer(0)]], const device
   const device uint4* s8 = pay + ((size_t)tg.x * 4u + sg) * 9u * 32u;
   uint prev = s8[8u * 32u + lane].w;
 
-  float acc[8];
-  for (int c = 0; c < 8; c++) acc[c] = 0.f;
+  if (cnt == 1) {
+    half4 acc = half4(0.h);
+    const device half4* xbase = (const device half4*)(x_rot + (size_t)m0 * 2304u) + sg * 144u;
+    for (uint step = 0u; step < 9u; step++) {
+      uint4 v = s8[step * 32u + lane];
+      const device half4* xr = xbase + step * 16u;
+      acc = fma(cb64[fv51l_fshl(prev, v.x, 8u) & 0xFFFFu], xr[0], acc);
+      acc = fma(cb64[(v.x >> 16u) & 0xFFFFu], xr[1], acc);
+      acc = fma(cb64[(v.x >> 8u) & 0xFFFFu], xr[2], acc);
+      acc = fma(cb64[v.x & 0xFFFFu], xr[3], acc);
+      acc = fma(cb64[fv51l_fshl(v.x, v.y, 8u) & 0xFFFFu], xr[4], acc);
+      acc = fma(cb64[(v.y >> 16u) & 0xFFFFu], xr[5], acc);
+      acc = fma(cb64[(v.y >> 8u) & 0xFFFFu], xr[6], acc);
+      acc = fma(cb64[v.y & 0xFFFFu], xr[7], acc);
+      acc = fma(cb64[fv51l_fshl(v.y, v.z, 8u) & 0xFFFFu], xr[8], acc);
+      acc = fma(cb64[(v.z >> 16u) & 0xFFFFu], xr[9], acc);
+      acc = fma(cb64[(v.z >> 8u) & 0xFFFFu], xr[10], acc);
+      acc = fma(cb64[v.z & 0xFFFFu], xr[11], acc);
+      acc = fma(cb64[fv51l_fshl(v.z, v.w, 8u) & 0xFFFFu], xr[12], acc);
+      acc = fma(cb64[(v.w >> 16u) & 0xFFFFu], xr[13], acc);
+      acc = fma(cb64[(v.w >> 8u) & 0xFFFFu], xr[14], acc);
+      acc = fma(cb64[v.w & 0xFFFFu], xr[15], acc);
+      prev = v.w;
+    }
+    float4 fv = float4(acc);
+    red[sg * 32u + lane] = (fv.x + fv.y) + (fv.z + fv.w);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const uint row = tg.x * 32u + lane;
+      const float scale = float(al[row]);
+      const uint tok = perm[(uint)a.perm_off + row];
+      float sum = red[lane] + red[32u + lane] + red[64u + lane] + red[96u + lane];
+      logits[(size_t)m0 * (size_t)a.Vu + tok] = sum * scale;
+    }
+    return;
+  }
+
+  const device half4* xr_base[8];
+#pragma unroll
+  for (int c = 0; c < 8; c++) xr_base[c] = (const device half4*)(x_rot + (size_t)min(m0 + c, a.M - 1) * 2304u) + sg * 144u;
+
+  half4 acc[8];
+#pragma unroll
+  for (int c = 0; c < 8; c++) acc[c] = half4(0.h);
 
   for (uint step = 0u; step < 9u; step++) {
     uint4 v = s8[step * 32u + lane];
-    const uint col0 = sg * 144u + step * 16u;
+    const uint col0 = step * 16u;
     const uint w0 = v.x, w1 = v.y, w2 = v.z, w3 = v.w;
-    // 16 4-vectors in 4 groups of 4
-    const uint idx0[4] = {fv51l_fshl(prev, w0, 8u), w0 >> 16u, w0 >> 8u, w0};
-    const uint idx1[4] = {fv51l_fshl(w0, w1, 8u), w1 >> 16u, w1 >> 8u, w1};
-    const uint idx2[4] = {fv51l_fshl(w1, w2, 8u), w2 >> 16u, w2 >> 8u, w2};
-    const uint idx3[4] = {fv51l_fshl(w2, w3, 8u), w3 >> 16u, w3 >> 8u, w3};
+    const uint idx[16] = {
+        fv51l_fshl(prev, w0, 8u), w0 >> 16u, w0 >> 8u, w0,
+        fv51l_fshl(w0, w1, 8u),   w1 >> 16u, w1 >> 8u, w1,
+        fv51l_fshl(w1, w2, 8u),   w2 >> 16u, w2 >> 8u, w2,
+        fv51l_fshl(w2, w3, 8u),   w3 >> 16u, w3 >> 8u, w3};
     prev = w3;
+#pragma unroll
     for (int g = 0; g < 4; g++) {
-      uint i0 = (g == 0) ? idx0[0] : (g == 1) ? idx1[0] : (g == 2) ? idx2[0] : idx3[0];
-      uint i1 = (g == 0) ? idx0[1] : (g == 1) ? idx1[1] : (g == 2) ? idx2[1] : idx3[1];
-      uint i2 = (g == 0) ? idx0[2] : (g == 1) ? idx1[2] : (g == 2) ? idx2[2] : idx3[2];
-      uint i3 = (g == 0) ? idx0[3] : (g == 1) ? idx1[3] : (g == 2) ? idx2[3] : idx3[3];
-      float4 c0 = float4(cb64[i0 & 0xFFFFu]), c1 = float4(cb64[i1 & 0xFFFFu]);
-      float4 c2 = float4(cb64[i2 & 0xFFFFu]), c3 = float4(cb64[i3 & 0xFFFFu]);
-      for (int c = 0; c < cnt; c++) {
-        const device half4* xr = (const device half4*)(x_rot + (size_t)(m0 + c) * 2304u) + col0 + (uint)(g * 4);
-        acc[c] += dot(c0, float4(xr[0])) + dot(c1, float4(xr[1])) + dot(c2, float4(xr[2])) + dot(c3, float4(xr[3]));
+      half4 c0 = cb64[idx[g * 4 + 0] & 0xFFFFu], c1 = cb64[idx[g * 4 + 1] & 0xFFFFu];
+      half4 c2 = cb64[idx[g * 4 + 2] & 0xFFFFu], c3 = cb64[idx[g * 4 + 3] & 0xFFFFu];
+#pragma unroll
+      for (int c = 0; c < 8; c++) {
+        const device half4* xr = xr_base[c] + col0 + (uint)(g * 4);
+        acc[c] = fma(c0, xr[0], acc[c]);
+        acc[c] = fma(c1, xr[1], acc[c]);
+        acc[c] = fma(c2, xr[2], acc[c]);
+        acc[c] = fma(c3, xr[3], acc[c]);
       }
     }
   }
-  for (int c = 0; c < cnt; c++) red[(sg * 8u + (uint)c) * 32u + lane] = acc[c];
+  for (int c = 0; c < cnt; c++) {
+    float4 fv = float4(acc[c]);
+    red[(sg * 8u + (uint)c) * 32u + lane] = (fv.x + fv.y) + (fv.z + fv.w);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0u) {
     const uint row = tg.x * 32u + lane;

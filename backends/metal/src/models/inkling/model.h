@@ -1191,14 +1191,14 @@ struct Inkling {
     InkAct aa{R, I, cfg.cap_g, cfg.cap_u};
     if (y.fv_gu.on) {
       if (T > 16) {
-        // Mid-size concurrency (17..128: BM=16, BN=32, 6KB TG) or prefill (>128: BM=128, BN=64, 16KB TG)
+        // Mid-size concurrency (17..128: BM=16, BN=64, 10KB TG) or prefill (>128: BM=128, BN=64, 16KB TG)
         const bool big = (T > 128);
         struct { int R, E; } sa{R, cfg.E};
         e.k("moe_sort").buf(0, idx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa);
         e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
         e.k(big ? "fv51_mm_tiles" : "fv51_mm16_tiles").buf(0, offs).buf(1, fv_tiles).buf(2, fv_ntiles).args(3, cfg.E);
         e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
-        const int bm = big ? 128 : 16, bn = big ? 64 : 32;
+        const int bm = big ? 128 : 16, bn = 64;
         const int max_tiles = (R + bm - 1) / bm + std::min(cfg.E, R);
         struct { int N, I, xdiv, direct, is_dn; } ga{2 * I, I, cfg.K, 0, 0}, da{D, I, 1, 0, 1};
         e.k("fv51_rot2304").buf(0, xm).buf(1, y.fv_gu.Q).buf(2, y.fv_gu.sg).buf(3, fv_xrot);
@@ -1357,7 +1357,7 @@ struct Inkling {
         la = {T, N, K, stride, off};
         if (T == 1) {
           e.k("fv51_nf4_g128_m1").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
-          e.groups(MTLSizeMake(N / 32, 1, 1), MTLSizeMake(32, 4, 1));
+          e.groups(MTLSizeMake(N / 32, 1, 1), MTLSizeMake(32, 8, 1));
         } else if (T > 32) {
           e.k("fv51_nf4_g128_mm").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
           e.groups(MTLSizeMake(N / 64, (T + 63) / 64, 1), MTLSizeMake(32, 4, 1));
@@ -1527,7 +1527,7 @@ struct Inkling {
       });
       if (T == 1) {
         e.k("fv51_nf4_g128_m1").buf(0, y.fv_attn.o_pay).buf(1, y.fv_attn.o_sc).buf(2, fv_orot).buf(3, op).args(4, la);
-        e.groups(MTLSizeMake(D / 32, 1, 1), MTLSizeMake(32, 4, 1));
+        e.groups(MTLSizeMake(D / 32, 1, 1), MTLSizeMake(32, 8, 1));
       } else if (T > 32) {
         e.k("fv51_nf4_g128_mm").buf(0, y.fv_attn.o_pay).buf(1, y.fv_attn.o_sc).buf(2, fv_orot).buf(3, op).args(4, la);
         e.groups(MTLSizeMake(D / 64, (T + 63) / 64, 1), MTLSizeMake(32, 4, 1));

@@ -29,14 +29,14 @@ static inline half4 fv51_cb128(uint s, const device half4* cb128k) {
 }
 
 // Forward input rotation: x_rot = (Q (x) H_M) (sg * x), K = 9 * M (M = 256 or 128).
+// Batches all 9 blocks across each inter-warp step -> ONLY 3 barriers total for M=256 (vs 27), 2 barriers for M=128 (vs 18)!
 template <int M>
 static inline void fv51_rot_impl(const device bfloat* x, const device float* Q, const device float* sg,
-                                 device half* out, uint row, uint tid, threadgroup float (*smem)[M]) {
+                                 device half* out, uint row, uint tid, threadgroup float* smem) {
   float vals[9];
   const float inv_sqrt_m = (M == 256) ? 0.0625f : 0.0883883476f;
   const device bfloat* xr = x + (size_t)row * (9 * M);
   const uint lane = tid & 31u;
-  int cur = 0;
   for (int b = 0; b < 9; b++) {
     uint idx = (uint)(b * M) + tid;
     float v = float(xr[idx]) * sg[idx];
@@ -44,21 +44,27 @@ static inline void fv51_rot_impl(const device bfloat* x, const device float* Q, 
       float p = simd_shuffle_xor(v, (ushort)step);
       v = ((lane & step) == 0u) ? (v + p) : (p - v);
     }
-    cur ^= 1;
-    smem[cur][tid] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 32u; step < (uint)M; step <<= 1) {
-      uint partner = tid ^ step;
-      float p = smem[cur][partner];
-      v = (tid < partner) ? (v + p) : (p - v);
-      if ((step << 1) < (uint)M) {
-        cur ^= 1;
-        smem[cur][tid] = v;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-    }
-    vals[b] = v * inv_sqrt_m;
+    vals[b] = v;
+    smem[b * M + tid] = v;
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint cur_off = 0u;
+  for (uint step = 32u; step < (uint)M; step <<= 1) {
+    uint partner = tid ^ step;
+    uint nxt_off = cur_off ^ (uint)(9 * M);
+    bool more = ((step << 1) < (uint)M);
+    for (int b = 0; b < 9; b++) {
+      float p = smem[cur_off + (uint)(b * M) + partner];
+      float v = (tid < partner) ? (vals[b] + p) : (p - vals[b]);
+      vals[b] = v;
+      if (more) smem[nxt_off + (uint)(b * M) + tid] = v;
+    }
+    if (more) {
+      cur_off = nxt_off;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  for (int b = 0; b < 9; b++) vals[b] *= inv_sqrt_m;
   device half* orow = out + (size_t)row * (9 * M);
   for (int b = 0; b < 9; b++) {
     float acc = 0.f;
@@ -70,14 +76,14 @@ static inline void fv51_rot_impl(const device bfloat* x, const device float* Q, 
 kernel void fv51_rot2304(const device bfloat* x [[buffer(0)]], const device float* Q [[buffer(1)]],
                          const device float* sg [[buffer(2)]], device half* out [[buffer(3)]],
                          uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float smem[2][256];
+  threadgroup float smem[2 * 9 * 256];
   fv51_rot_impl<256>(x, Q, sg, out, tg, tid, smem);
 }
 
 kernel void fv51_rot1152(const device bfloat* x [[buffer(0)]], const device float* Q [[buffer(1)]],
                          const device float* sg [[buffer(2)]], device half* out [[buffer(3)]],
                          uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float smem[2][128];
+  threadgroup float smem[2 * 9 * 128];
   fv51_rot_impl<128>(x, Q, sg, out, tg, tid, smem);
 }
 
@@ -582,8 +588,8 @@ kernel void fv51_moe_mm_dn(const device uint8_t* pay [[buffer(0)]], const device
   fv51_moe_mm_impl<2>(pay, al, meta, cb128k, x_rot, perm, tiles, ntiles, y, a, tg, sg, lane, sh_W, sh_X, sh_xrow);
 }
 
-// ---- Lightweight BM=16, BN=32, BK=64 NAX MoE GEMM for mid-size concurrency (B = 16..128) ----
-// 6 KB TG memory -> max GPU occupancy; every expert with <=16 tokens decodes weights ONCE!
+// ---- Lightweight BM=16, BN=64, BK=64 NAX MoE GEMM for mid-size concurrency (B = 16..128) ----
+// 10 KB TG memory -> high GPU occupancy; every expert with <=16 tokens decodes weights ONCE!
 kernel void fv51_mm16_tiles(const device int* offs [[buffer(0)]], device Fv51Tile* tiles [[buffer(1)]],
                             device int* ntiles [[buffer(2)]], constant int& E [[buffer(3)]],
                             uint tid [[thread_position_in_grid]]) {
@@ -616,25 +622,29 @@ static inline void fv51_moe_mm16_impl(const device uint8_t* pay, const device ha
   const uint r = a.is_dn ? em.y : em.x;
   const uint eoff = a.is_dn ? em.w : em.z;
   const uint stream_bytes = 9u * 64u * r;
-  const device uint8_t* blk_pay = pay + (size_t)eoff + (size_t)tg.x * (uint)NSTREAMS * (size_t)stream_bytes;
+  const device uint8_t* blk_pay0 = pay + (size_t)eoff + (size_t)(tg.x * 2u) * (uint)NSTREAMS * (size_t)stream_bytes;
+  const device uint8_t* blk_pay1 = blk_pay0 + (uint)NSTREAMS * (size_t)stream_bytes;
 
   const uint lid = sg * 32u + lane;
   if (lid < 16u) sh_xrow[lid] = ((int)lid < cnt) ? (a.is_dn ? (s0 + (int)lid) : (perm[s0 + (int)lid] / a.xdiv)) : 0;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   auto tA = tensor<threadgroup half, DT2, tensor_inline>(sh_X, DT2(64, 16));
-  auto tW = tensor<threadgroup half, DT2, tensor_inline>(sh_W, DT2(64, 32));
-  constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  auto tW = tensor<threadgroup half, DT2, tensor_inline>(sh_W, DT2(64, 64));
+  constexpr auto desc = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
   auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>();
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
 
   const uint K = (uint)(NSTREAMS * 576);
   for (uint st = 0u; st < (uint)NSTREAMS; st++) {
-    const device uint8_t* sbuf = blk_pay + (size_t)st * (size_t)stream_bytes;
-    uint prev = (sg == 0u) ? fv51_prev_init(sbuf, r, lane) : 0u;
+    const device uint8_t* sbuf0 = blk_pay0 + (size_t)st * (size_t)stream_bytes;
+    const device uint8_t* sbuf1 = blk_pay1 + (size_t)st * (size_t)stream_bytes;
+    uint prev0 = (sg == 0u) ? fv51_prev_init(sbuf0, r, lane) : 0u;
+    uint prev1 = (sg == 0u) ? fv51_prev_init(sbuf1, r, lane) : 0u;
     for (uint step = 0u; step < 9u; step++) {
-      fv51_decode_row64_q(sbuf, r, step, sg, lane, prev, cb128k, (threadgroup half4*)(sh_W + lane * 64u));
+      fv51_decode_row64_q(sbuf0, r, step, sg, lane, prev0, cb128k, (threadgroup half4*)(sh_W + lane * 64u));
+      fv51_decode_row64_q(sbuf1, r, step, sg, lane, prev1, cb128k, (threadgroup half4*)(sh_W + (32u + lane) * 64u));
       const uint k0 = st * 576u + step * 64u;
       for (uint m = lid; m < 256u; m += 128u) {
         uint tok = m >> 4u, col4 = m & 15u;
@@ -649,7 +659,7 @@ static inline void fv51_moe_mm16_impl(const device uint8_t* pay, const device ha
     }
   }
 
-  const uint base_row = tg.x * 32u;
+  const uint base_row = tg.x * 64u;
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
     auto ix = acc.get_multidimensional_index(i);
     int nloc = (int)ix[0], tok = (int)ix[1];
@@ -669,7 +679,7 @@ kernel void fv51_moe_mm16_gu(const device uint8_t* pay [[buffer(0)]], const devi
                              device bfloat* y [[buffer(8)]], constant Fv51MoeArgs& a [[buffer(9)]],
                              uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup half sh_W[32 * 64];
+  threadgroup half sh_W[64 * 64];
   threadgroup half sh_X[16 * 64];
   threadgroup int sh_xrow[16];
   fv51_moe_mm16_impl<4>(pay, al, meta, cb128k, x_rot, perm, tiles, ntiles, y, a, tg, sg, lane, sh_W, sh_X, sh_xrow);
@@ -682,7 +692,7 @@ kernel void fv51_moe_mm16_dn(const device uint8_t* pay [[buffer(0)]], const devi
                              device bfloat* y [[buffer(8)]], constant Fv51MoeArgs& a [[buffer(9)]],
                              uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup half sh_W[32 * 64];
+  threadgroup half sh_W[64 * 64];
   threadgroup half sh_X[16 * 64];
   threadgroup int sh_xrow[16];
   fv51_moe_mm16_impl<2>(pay, al, meta, cb128k, x_rot, perm, tiles, ntiles, y, a, tg, sg, lane, sh_W, sh_X, sh_xrow);
