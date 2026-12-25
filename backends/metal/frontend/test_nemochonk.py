@@ -191,6 +191,11 @@ class Split(unittest.TestCase):
             self.assertEqual(P.final('[TOOL_CALLS]f[ARGS]{"t": "' + s + '"}')[1], tool("f", [("t", want)]))
         self.check("Mistral ends a turn with </s>.", None, "Mistral ends a turn with </s>.")
 
+    def test_forced_call(self):
+        """tool_choice: the reply opens inside the call, streamed and whole."""
+        for fn, rest in (("get_weather", '{"city": "Paris"}'), (None, 'get_weather[ARGS]{"city": "Paris"}')):
+            self.check(P.force(fn) + rest, None, tool("get_weather", [("city", "Paris")]))
+
     def test_call_without_arguments(self):
         self.check("[TOOL_CALLS]ping[ARGS]{}", None, tool("ping", []))
 

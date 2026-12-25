@@ -64,6 +64,11 @@ def _whole(args):
 class NemoChonk:
     name = "nemochonk"
 
+    @staticmethod
+    def force(fn=None):
+        """How a reply that must be a call opens (tool_choice required, or a function's name), in the model's own markup."""
+        return TC + (fn + ARGS if fn else "")
+
     def template_kwargs(self, kw):
         kw = dict(kw)
         on = kw.pop("enable_thinking", True)
