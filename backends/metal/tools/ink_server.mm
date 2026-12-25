@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<Checkpoint> ck_ptr;
     std::unique_ptr<fv51::Pack> pk_ptr;
     if (!fv51_path.empty()) {
-      fprintf(stderr, "ink_server: loading FV51MAC1 container %s (MXFP8 experts)\n", fv51_path.c_str());
+      fprintf(stderr, "ink_server: loading FV51MAC1 container %s (native packed MoE experts)\n", fv51_path.c_str());
       pk_ptr = std::make_unique<fv51::Pack>(fv51_path);
     } else {
       ck_ptr = std::make_unique<Checkpoint>(argv[1]);

@@ -79,6 +79,7 @@ struct Inkling {
   int max_tokens, max_seqs, n_slots, max_ctx, ring_cap, max_out;
 
   struct Experts { BufRef w, s, gs; int N = 0, K = 0; bool fp4 = true; };
+  struct Fv51Experts { BufRef pay, al, meta, Q, sg; bool on = false; };
   struct Gate { BufRef down, forget, gain; };
   struct Layer {
     bool global = false, loop = false;
@@ -89,11 +90,13 @@ struct Inkling {
     BufRef qscale, rscale, relproj, projT, kconv, vconv, aconv, mconv;  // convs f32; projT f32 [rel_extent][Dr]
     BufRef router, rbias;
     Experts w13, w2;
+    Fv51Experts fv_gu, fv_dn;
     Gate gq, gk, gv, gm;
     struct Q8 { BufRef q, s; } Wq8, Wk8, Wv8, Wo8;  // INK_W8 & 1: 8-bit copies (INK_W8=2 is in the `fast` preset; 3 is an opt-in)
   };
   std::vector<Layer> L;
   BufRef embed, embed_norm, final_norm, final_q, unembed, msgq;  // msgq f32 [nloop][4][D]
+  BufRef fv_cb_exp, fv_xrot, fv_hrot;  // native FV51MAC1 MoE codebook (65536 x half4) and rotated input scratch
   // INK_W8 (an approximation, off in `exact`; the `fast` preset's Inkling option): 1 = 8-bit copies of the attention
   // projections for steps of <= 8 rows (decode and verify; prefill keeps the bf16 GEMM), 2 = an 8-bit head (`fast`),
   // 3 = both (a named opt-in: D10 fails on the median).
@@ -499,7 +502,12 @@ struct Inkling {
 
     // 4. Layers
     const float* all_rbias = pk.ptr<float>("router_bias");
-    const float* cb_exp = pk.cb_exp.data();
+    // Shared 65536 x half4 codebook for native FV51MAC1 MoE kernels (512 KB total across all layers)
+    fv_cb_exp = c.alloc(65536 * 4 * 2);
+    {
+      __fp16* dst = fv_cb_exp.ptr<__fp16>();
+      for (size_t i = 0; i < 65536 * 4; i++) dst[i] = (__fp16)pk.cb_exp[i];
+    }
     L.resize(cfg.L);
     for (int l = 0; l < cfg.L; l++) {
       Layer& y = L[l];
@@ -596,85 +604,21 @@ struct Inkling {
       y.rbias = c.alloc((size_t)E * 4);
       memcpy(y.rbias.ptr<void>(), all_rbias + (size_t)l * E, (size_t)E * 4);
 
-      // MoE Experts -> MXFP8 (fp4 = false)
-      const uint32_t* meta = pk.ptr<uint32_t>(Lx + ".moe.meta");
-      const uint8_t* gu_pay = pk.ptr<uint8_t>(Lx + ".moe.gu_pay");
-      const uint16_t* gu_al = pk.ptr<uint16_t>(Lx + ".moe.gu_al");
-      const float* Q_gu = pk.ptr<float>(Lx + ".Q.gu");
-      const float* sg_gu = pk.ptr<float>(Lx + ".sg.gu");
-      y.w13.fp4 = false;
-      y.w13.N = 2 * I;
-      y.w13.K = D;
-      y.w13.w = c.alloc((size_t)E * (2 * I) * D);
-      y.w13.s = c.alloc((size_t)E * (2 * I) * (D / 32));
-      y.w13.gs = c.alloc(16);
-      uint8_t* w13_w = y.w13.w.ptr<uint8_t>();
-      uint8_t* w13_s = y.w13.s.ptr<uint8_t>();
+      // Native FV51MAC1 sub-2-bit MoE experts (~3.49 GB total across all 24 layers; zero dequantization blowup)
+      BufRef meta_buf = fv_f32(pk, Lx + ".moe.meta");
+      y.fv_gu.on = true;
+      y.fv_gu.pay = fv_f32(pk, Lx + ".moe.gu_pay");
+      y.fv_gu.al = fv_f32(pk, Lx + ".moe.gu_al");
+      y.fv_gu.meta = meta_buf;
+      y.fv_gu.Q = fv_f32(pk, Lx + ".Q.gu");
+      y.fv_gu.sg = fv_f32(pk, Lx + ".sg.gu");
 
-      const uint8_t* dn_pay = pk.ptr<uint8_t>(Lx + ".moe.dn_pay");
-      const uint16_t* dn_al = pk.ptr<uint16_t>(Lx + ".moe.dn_al");
-      const float* Q_dn = pk.ptr<float>(Lx + ".Q.dn");
-      const float* sg_dn = pk.ptr<float>(Lx + ".sg.dn");
-      y.w2.fp4 = false;
-      y.w2.N = D;
-      y.w2.K = I;
-      y.w2.w = c.alloc((size_t)E * D * I);
-      y.w2.s = c.alloc((size_t)E * D * (I / 32));
-      y.w2.gs = c.alloc(16);
-      uint8_t* w2_w = y.w2.w.ptr<uint8_t>();
-      uint8_t* w2_s = y.w2.s.ptr<uint8_t>();
-
-      dispatch_apply((size_t)E, q, ^(size_t e) {
-        const int r_gu = (int)meta[e * 4 + 0];
-        const int r_dn = (int)meta[e * 4 + 1];
-        const size_t off_gu = meta[e * 4 + 2];
-        const size_t off_dn = meta[e * 4 + 3];
-
-        // Decode gu: [2*I=2304, D=2304], 4 streams, concatenated [gate(0..I-1), up(I..2I-1)] -> interleaved [g0, u0, ...]
-        {
-          const uint8_t* ep = gu_pay + off_gu;
-          const uint16_t* eal = gu_al + e * (2 * I);
-          const int stream_bytes = 9 * 64 * r_gu;
-          float tmp[2304], unrot[2304];
-          uint8_t* ew = w13_w + e * (size_t)(2 * I) * D;
-          uint8_t* es = w13_s + e * (size_t)(2 * I) * (D / 32);
-          for (int blk = 0; blk < (2 * I) / 32; blk++) {
-            const uint8_t* pb = ep + (size_t)blk * 4 * stream_bytes;
-            for (int lane = 0; lane < 32; lane++) {
-              int src_row = blk * 32 + lane;
-              float al = fv51::f16_to_f32(eal[src_row]);
-              for (int st = 0; st < 4; st++) {
-                fv51::decode_hyb_stream_lane(pb + st * stream_bytes, r_gu, lane, cb_exp, al, tmp + st * 576);
-              }
-              fv51::unrot_row(tmp, unrot, 9, 256, Q_gu, sg_gu);
-              int dst_row = src_row < I ? (2 * src_row) : (2 * (src_row - I) + 1);
-              fv51::quant_row_mxfp8(unrot, D, ew + (size_t)dst_row * D, es + (size_t)dst_row * (D / 32));
-            }
-          }
-        }
-
-        // Decode dn: [D=2304, I=1152], 2 streams
-        {
-          const uint8_t* ep = dn_pay + off_dn;
-          const uint16_t* eal = dn_al + e * D;
-          const int stream_bytes = 9 * 64 * r_dn;
-          float tmp[1152], unrot[1152];
-          uint8_t* ew = w2_w + e * (size_t)D * I;
-          uint8_t* es = w2_s + e * (size_t)D * (I / 32);
-          for (int blk = 0; blk < D / 32; blk++) {
-            const uint8_t* pb = ep + (size_t)blk * 2 * stream_bytes;
-            for (int lane = 0; lane < 32; lane++) {
-              int row = blk * 32 + lane;
-              float al = fv51::f16_to_f32(eal[row]);
-              for (int st = 0; st < 2; st++) {
-                fv51::decode_hyb_stream_lane(pb + st * stream_bytes, r_dn, lane, cb_exp, al, tmp + st * 576);
-              }
-              fv51::unrot_row(tmp, unrot, 9, 128, Q_dn, sg_dn);
-              fv51::quant_row_mxfp8(unrot, I, ew + (size_t)row * I, es + (size_t)row * (I / 32));
-            }
-          }
-        }
-      });
+      y.fv_dn.on = true;
+      y.fv_dn.pay = fv_f32(pk, Lx + ".moe.dn_pay");
+      y.fv_dn.al = fv_f32(pk, Lx + ".moe.dn_al");
+      y.fv_dn.meta = meta_buf;
+      y.fv_dn.Q = fv_f32(pk, Lx + ".Q.dn");
+      y.fv_dn.sg = fv_f32(pk, Lx + ".sg.dn");
 
       if (y.loop) {
         y.gq = fv_gate(pk, sp + "q_message_gate");
@@ -787,6 +731,7 @@ struct Inkling {
     qf = f((T + 16) * cfg.H * cfg.Dh);  // + 16 rows: ink_attn_tile reads whole 8-row tiles
     rs = f(T * cfg.H * cfg.Dr); ob = b(T * cfg.H * cfg.Dh); op = b(T * D);
     grp = i(1 + 10 * (T + cfg.E)); idx = i(R); wt = f(R); xs = b(R * D); gu = b(R * 2 * cfg.I); hh = b(R * cfg.I); ye = b(R * D);
+    if (fv_cb_exp.buf) { fv_xrot = b(T * D); fv_hrot = b(R * cfg.I); }
     offs = i(cfg.E + 1); offs2 = i(cfg.E + 1); perm = i(R); inv = i(R);
     if (ogq_level() > 0)  // MOE_OGQ: per part, the tile lists (w13, w2), their counts and the sorted row -> token row map
       for (int p = 0; p < 2; p++) og_t[p][0] = c.scratch(ogq_list_bytes((int)R, cfg.E)), og_t[p][1] = c.scratch(ogq_list_bytes((int)R, cfg.E)),
@@ -1249,6 +1194,35 @@ struct Inkling {
                  xs = this->xs.at(p0 * D * 2), perm = this->perm.at(p0 * 4), inv = this->inv.at(p0 * 4),
                  ymoe = this->ymoe.at((size_t)r0 * D * 4), offs = part ? offs2 : this->offs;
     InkAct aa{R, I, cfg.cap_g, cfg.cap_u};
+    if (y.fv_gu.on) {
+      const int direct = (T == 1) ? 1 : 0;
+      if (!direct) {
+        e.k("ink_group").buf(0, idx).buf(1, grp).args(2, R);
+        e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+      }
+      const int pm = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+      const int ng = direct ? R : std::min(R, R / 8 + cfg.E);
+      struct { int N, I, xdiv, direct, is_dn; } ga{2 * I, I, cfg.K, direct, 0}, da{D, I, 1, direct, 1};
+      char kn[32];
+      e.k("fv51_rot2304").buf(0, xm).buf(1, y.fv_gu.Q).buf(2, y.fv_gu.sg).buf(3, fv_xrot);
+      e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+      snprintf(kn, sizeof kn, "fv51_moe_gu_p%d", pm);
+      e.k(kn).buf(0, y.fv_gu.pay).buf(1, y.fv_gu.al).buf(2, y.fv_gu.meta).buf(3, fv_cb_exp)
+          .buf(4, fv_xrot).buf(5, direct ? idx : grp).buf(6, gu).args(7, ga);
+      e.groups(MTLSizeMake((2 * I) / 32, ng, 1), MTLSizeMake(32, 4, 1));
+      e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
+      e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
+      e.k("fv51_rot1152").buf(0, hh).buf(1, y.fv_dn.Q).buf(2, y.fv_dn.sg).buf(3, fv_hrot);
+      e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(128, 1, 1));
+      snprintf(kn, sizeof kn, "fv51_moe_dn_p%d", pm);
+      e.k(kn).buf(0, y.fv_dn.pay).buf(1, y.fv_dn.al).buf(2, y.fv_dn.meta).buf(3, fv_cb_exp)
+          .buf(4, fv_hrot).buf(5, direct ? idx : grp).buf(6, ye).args(7, da);
+      e.groups(MTLSizeMake(D / 32, ng, 1), MTLSizeMake(32, 2, 1));
+      InkComb ca{T, D, cfg.K, 0};
+      e.k("ink_combine").buf(0, ye).buf(1, wt).buf(2, inv).buf(3, ymoe).args(4, ca);
+      e.threads(MTLSizeMake(D, T, 1), MTLSizeMake(256, 1, 1));
+      return;
+    }
     // INK_GGV = NSG * 10 + IT of the grouped expert GEMV (default 42; every NSG / IT gives the same bits,
     // INK_GGV_CV=8 other ones); 0 = MLX's per-pair fp_gather_qmv (the pre-22 Nov bits).
     // M6 2k (b28, per-row-count PM instantiations): B=1 42.5 vs 42.3-42.8 ms, B=2 48.4 vs 56.1, B=4 61.1 vs 83.5,
