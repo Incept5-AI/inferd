@@ -31,6 +31,7 @@
 #include "../../ops/base.h"
 #include "../../ops/linear.h"  // MlxGemmParams
 #include "../../core/config.h"
+#include "../../formats/fv51.h"
 #include "../../ops/ogq.h"
 #include "args.h"
 
@@ -150,6 +151,16 @@ struct Inkling {
     alloc_caches();
     alloc_scratch();
   }
+  Inkling(Gpu& g, const fv51::Pack& pk, int max_tokens, int max_seqs, int n_slots, int max_ctx, int max_out = 0, int ring_rows = 0)
+      : g(g), c(g, max_tokens), cfg(pk.config), max_tokens(max_tokens), max_seqs(max_seqs), n_slots(n_slots),
+        max_ctx((max_ctx + 31) / 32 * 32), max_out(std::max(max_out, max_seqs)) {
+    ring_cap = (cfg.window - 1 + std::max(max_tokens, ring_rows) + 31) / 32 * 32;
+    cfg_root = pk.config;
+    load_fv51(pk);
+    load_w8();
+    alloc_caches();
+    alloc_scratch();
+  }
 
   // ---- loading (native formats; nothing converted but bf16 -> f32 for the small f32 parameters)
   static void put_rows(const Checkpoint& ck, const std::string& name, BufRef dst, size_t byte_off) {
@@ -265,6 +276,411 @@ struct Inkling {
         y.gk = gate(ck, p + "controllers.k");
         y.gv = gate(ck, p + "controllers.v");
         y.gm = gate(ck, p + "controllers.mlp");
+      }
+    }
+  }
+  BufRef fv_f32(const fv51::Pack& pk, const std::string& n) {
+    auto& e = pk.info(n);
+    BufRef b = c.alloc(e.nbytes);
+    memcpy(b.ptr<void>(), pk.ptr<void>(n), e.nbytes);
+    return b;
+  }
+  BufRef fv_b16(const fv51::Pack& pk, const std::string& n) {
+    auto& e = pk.info(n);
+    size_t count = e.dtype == "<f4" ? e.nbytes / 4 : e.nbytes / 2;
+    BufRef b = c.alloc(count * 2);
+    uint16_t* dst = b.ptr<uint16_t>();
+    if (e.dtype == "<f4") {
+      const float* src = pk.ptr<float>(n);
+      for (size_t i = 0; i < count; i++) dst[i] = fv51::f32_to_bf16(src[i]);
+    } else {
+      const uint16_t* src = pk.ptr<uint16_t>(n);
+      for (size_t i = 0; i < count; i++) dst[i] = fv51::f32_to_bf16(fv51::f16_to_f32(src[i]));
+    }
+    return b;
+  }
+  Gate fv_gate(const fv51::Pack& pk, const std::string& p) {
+    return {fv_b16(pk, p + ".down_proj.weight"), fv_b16(pk, p + ".forget_gate_proj.weight"),
+            fv_b16(pk, p + ".message_gate_proj.weight")};
+  }
+  void load_fv51(const fv51::Pack& pk) {
+    const int D = cfg.D, V = cfg.V, Vu = cfg.Vu, E = cfg.E, I = cfg.I;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
+    // 1. Embeddings [V, D] bf16 (zero-padded for rows >= Vu)
+    embed = c.alloc((size_t)V * D * 2);
+    memset(embed.ptr<void>(), 0, (size_t)V * D * 2);
+    {
+      const uint8_t* tier = pk.ptr<uint8_t>("embed.tier_of_tok");
+      const uint32_t* row_of = pk.ptr<uint32_t>("embed.row_of_tok");
+      const float* t0_w = pk.ptr<float>("embed.t0_w");
+      const uint8_t* q4_q = pk.ptr<uint8_t>("embed.q4_q");
+      const uint16_t* q4_sc = pk.ptr<uint16_t>("embed.q4_sc");
+      const uint8_t* q3_q = pk.ptr<uint8_t>("embed.q3_q");
+      const uint16_t* q3_sc = pk.ptr<uint16_t>("embed.q3_sc");
+      const uint8_t* tail_p = pk.ptr<uint8_t>("embed.tail_p");
+      const uint16_t* tail_al = pk.ptr<uint16_t>("embed.tail_al");
+      const float* Q = pk.ptr<float>("embed.Q");
+      const float* sg = pk.ptr<float>("embed.sg");
+      const float* cb = pk.cb_vocab.data();
+      const int tail_r = pk.embed_tail_r;
+      const int stream_bytes = 18 * tail_r;
+      const int pad = (tail_r + 15) / tail_r;
+      const uint32_t mask = (1u << tail_r) - 1u;
+      uint16_t* edst = embed.ptr<uint16_t>();
+      dispatch_apply((size_t)Vu, q, ^(size_t tok) {
+        uint8_t t = tier[tok];
+        uint32_t row = row_of[tok];
+        uint16_t* out = edst + tok * D;
+        if (t == 3) {
+          const float* s = t0_w + (size_t)row * D;
+          for (int i = 0; i < D; i++) out[i] = fv51::f32_to_bf16(s[i]);
+          return;
+        }
+        float tmp[2304], unrot[2304];
+        if (t == 0) {
+          const uint8_t* pq = q4_q + (size_t)row * (D / 2);
+          const uint16_t* ps = q4_sc + (size_t)row * (D / 128);
+          for (int g = 0; g < D / 128; g++) {
+            float sc = fv51::f16_to_f32(ps[g]);
+            for (int i = 0; i < 64; i++) {
+              uint8_t b = pq[g * 64 + i];
+              tmp[g * 128 + 2 * i + 0] = fv51::kNF4[b & 0xFu] * sc;
+              tmp[g * 128 + 2 * i + 1] = fv51::kNF4[(b >> 4) & 0xFu] * sc;
+            }
+          }
+        } else if (t == 1) {
+          const uint8_t* pq = q3_q + (size_t)row * (D * 3 / 8);
+          const uint16_t* ps = q3_sc + (size_t)row * (D / 128);
+          for (int g = 0; g < D / 128; g++) {
+            float sc = fv51::f16_to_f32(ps[g]);
+            const uint8_t* pg = pq + g * 48;
+            for (int c3 = 0; c3 < 16; c3++) {
+              uint32_t v24 = (uint32_t)pg[c3 * 3] | ((uint32_t)pg[c3 * 3 + 1] << 8) | ((uint32_t)pg[c3 * 3 + 2] << 16);
+              for (int k = 0; k < 8; k++) tmp[g * 128 + c3 * 8 + k] = fv51::kNF3[(v24 >> (3 * k)) & 7u] * sc;
+            }
+          }
+        } else {
+          const float al = fv51::f16_to_f32(tail_al[row]);
+          const uint8_t* pr = tail_p + (size_t)row * 4 * stream_bytes;
+          uint8_t sym[144 + 4];
+          for (int s = 0; s < 4; s++) {
+            const uint8_t* sb = pr + s * stream_bytes;
+            for (int g = 0; g < 18; g++) {
+              uint64_t val = 0;
+              for (int b = 0; b < tail_r; b++) val = (val << 8) | sb[g * tail_r + b];
+              for (int k = 0; k < 8; k++) sym[pad + g * 8 + k] = (uint8_t)((val >> ((7 - k) * tail_r)) & mask);
+            }
+            for (int j = 0; j < pad; j++) sym[j] = sym[144 + j];
+            float* dst_s = tmp + s * 576;
+            for (int step = 0; step < 144; step++) {
+              uint32_t st = 0;
+              for (int j = 1; j <= pad; j++) st = (st << tail_r) | sym[step + j];
+              const float* cv = cb + (st & 0xFFFFu) * 4;
+              dst_s[step * 4 + 0] = cv[0] * al;
+              dst_s[step * 4 + 1] = cv[1] * al;
+              dst_s[step * 4 + 2] = cv[2] * al;
+              dst_s[step * 4 + 3] = cv[3] * al;
+            }
+          }
+        }
+        fv51::unrot_row(tmp, unrot, 9, 256, Q, sg);
+        for (int i = 0; i < D; i++) out[i] = fv51::f32_to_bf16(unrot[i]);
+      });
+    }
+
+    // 2. LM Head (unembed) [V, D] bf16
+    unembed = c.alloc((size_t)V * D * 2);
+    memset(unembed.ptr<void>(), 0, (size_t)V * D * 2);
+    {
+      const uint32_t* inv_perm = pk.ptr<uint32_t>("head.inv_perm");
+      std::vector<uint32_t> perm_v(Vu);
+      for (int tok = 0; tok < Vu; tok++) perm_v[inv_perm[tok]] = (uint32_t)tok;
+      const uint32_t* perm = perm_v.data();
+      const float* Q = pk.ptr<float>("head.Q");
+      const float* sg = pk.ptr<float>("head.sg");
+      const float* cb = pk.cb_vocab.data();
+      uint16_t* udst = unembed.ptr<uint16_t>();
+      const int n4 = pk.head_n4, n3 = pk.head_n3, nt = pk.head_nt, n0 = pk.head_n0;
+
+      // t1: 4-bit g128 (0 .. n4-1)
+      const uint8_t* t1_pay = pk.ptr<uint8_t>("head.t1_pay");
+      const uint16_t* t1_sc = pk.ptr<uint16_t>("head.t1_sc");
+      dispatch_apply((size_t)(n4 / 32), q, ^(size_t blk) {
+        const uint8_t* pb = t1_pay + blk * 72 * 32 * 16;
+        const uint16_t* sb = t1_sc + blk * 18 * 32;
+        float tmp[2304], unrot[2304];
+        for (int lane = 0; lane < 32; lane++) {
+          for (int ks = 0; ks < 72; ks++) {
+            float sc = fv51::f16_to_f32(sb[(ks / 4) * 32 + lane]);
+            const uint8_t* p = pb + ((size_t)ks * 32 + lane) * 16;
+            float* t = tmp + ks * 32;
+            for (int i = 0; i < 16; i++) {
+              uint8_t b = p[i];
+              t[2 * i + 0] = fv51::kNF4[b & 0xFu] * sc;
+              t[2 * i + 1] = fv51::kNF4[(b >> 4) & 0xFu] * sc;
+            }
+          }
+          fv51::unrot_row(tmp, unrot, 9, 256, Q, sg);
+          uint16_t* out = udst + (size_t)perm[blk * 32 + lane] * D;
+          for (int i = 0; i < D; i++) out[i] = fv51::f32_to_bf16(unrot[i]);
+        }
+      });
+
+      // t2: 3-bit bit-plane g128 (n4 .. n4+n3-1)
+      const uint8_t* t2_pay = pk.ptr<uint8_t>("head.t2_pay");
+      const uint16_t* t2_sc = pk.ptr<uint16_t>("head.t2_sc");
+      dispatch_apply((size_t)(n3 / 32), q, ^(size_t blk) {
+        const uint8_t* pb = t2_pay + blk * 18 * 1536;
+        const uint16_t* sb = t2_sc + blk * 18 * 32;
+        float tmp[2304], unrot[2304];
+        for (int lane = 0; lane < 32; lane++) {
+          for (int g = 0; g < 18; g++) {
+            float sc = fv51::f16_to_f32(sb[g * 32 + lane]);
+            const uint8_t* pg = pb + g * 1536;
+            const uint8_t* lo_a = pg + lane * 16;
+            const uint8_t* lo_b = pg + 512 + lane * 16;
+            const uint8_t* hi = pg + 1024 + lane * 16;
+            float* t = tmp + g * 128;
+            for (int i = 0; i < 16; i++) {
+              uint8_t b = lo_a[i];
+              for (int k = 0; k < 4; k++) {
+                int idx = i * 4 + k;
+                int h = (hi[idx >> 3] >> (idx & 7)) & 1;
+                t[idx] = fv51::kNF3[((b >> (2 * k)) & 3u) | (h << 2)] * sc;
+              }
+            }
+            for (int i = 0; i < 16; i++) {
+              uint8_t b = lo_b[i];
+              for (int k = 0; k < 4; k++) {
+                int idx = 64 + i * 4 + k;
+                int h = (hi[idx >> 3] >> (idx & 7)) & 1;
+                t[idx] = fv51::kNF3[((b >> (2 * k)) & 3u) | (h << 2)] * sc;
+              }
+            }
+          }
+          fv51::unrot_row(tmp, unrot, 9, 256, Q, sg);
+          uint16_t* out = udst + (size_t)perm[n4 + blk * 32 + lane] * D;
+          for (int i = 0; i < D; i++) out[i] = fv51::f32_to_bf16(unrot[i]);
+        }
+      });
+
+      // t3: r=8 4-stream GPU-tiled trellis (n4+n3 .. n4+n3+nt-1)
+      const uint8_t* t3_pay = pk.ptr<uint8_t>("head.t3_pay");
+      const uint16_t* t3_al = pk.ptr<uint16_t>("head.t3_al");
+      dispatch_apply((size_t)(nt / 32), q, ^(size_t blk) {
+        const uint8_t* pb = t3_pay + blk * 4 * 9 * 512;
+        float tmp[2304], unrot[2304];
+        for (int lane = 0; lane < 32; lane++) {
+          float al = fv51::f16_to_f32(t3_al[blk * 32 + lane]);
+          for (int st = 0; st < 4; st++) {
+            fv51::decode_hyb_stream_lane(pb + st * 9 * 512, 8, lane, cb, al, tmp + st * 576);
+          }
+          fv51::unrot_row(tmp, unrot, 9, 256, Q, sg);
+          uint16_t* out = udst + (size_t)perm[n4 + n3 + blk * 32 + lane] * D;
+          for (int i = 0; i < D; i++) out[i] = fv51::f32_to_bf16(unrot[i]);
+        }
+      });
+
+      // t0: uncompressed f16 (n4+n3+nt .. Vu-1)
+      const uint16_t* t0_w = pk.ptr<uint16_t>("head.t0_w");
+      for (int i = 0; i < n0; i++) {
+        const uint16_t* src = t0_w + (size_t)i * D;
+        uint16_t* out = udst + (size_t)perm[n4 + n3 + nt + i] * D;
+        for (int j = 0; j < D; j++) out[j] = fv51::f32_to_bf16(fv51::f16_to_f32(src[j]));
+      }
+    }
+
+    // 3. Global side tensors
+    embed_norm = fv_b16(pk, "side.embed_tokens.embed_norm.weight");
+    final_norm = fv_b16(pk, "side.norm.weight");
+    final_q = fv_f32(pk, "side.final_input.query");
+    msgq = fv_f32(pk, "side.message_input.query");  // already [12, 4, D] f32
+
+    // 4. Layers
+    const float* all_rbias = pk.ptr<float>("router_bias");
+    const float* cb_exp = pk.cb_exp.data();
+    L.resize(cfg.L);
+    for (int l = 0; l < cfg.L; l++) {
+      Layer& y = L[l];
+      char lbuf[8];
+      snprintf(lbuf, sizeof lbuf, "L%02d", l);
+      const std::string Lx(lbuf);
+      const std::string sp = "side.layers." + std::to_string(l) + ".";
+      y.global = cfg.global[l];
+      y.loop = l >= cfg.core_start && l < cfg.core_end;
+
+      if (l > 0) y.attn_q = fv_f32(pk, sp + "attention_input.query");
+      y.mlp_q = fv_f32(pk, sp + "mlp_input.query");
+      if (y.global) {
+        y.q_norm = fv_b16(pk, sp + "q_input_layernorm.weight");
+        y.k_norm = fv_b16(pk, sp + "k_input_layernorm.weight");
+        y.v_norm = fv_b16(pk, sp + "v_input_layernorm.weight");
+      } else {
+        y.in_norm = fv_b16(pk, sp + "input_layernorm.weight");
+      }
+      y.post_norm = fv_b16(pk, sp + "post_attention_layernorm.weight");
+
+      // Attention projections: Wq = [q(3072) | og(3072) | rel(384) | sink(24)]
+      const float* Q_a = pk.ptr<float>(Lx + ".Q.attn_in");
+      const float* sg_a = pk.ptr<float>(Lx + ".sg.attn_in");
+      const int nq_q = cfg.H * cfg.Dh, nq_rel = cfg.H * cfg.Dr, nq_sink = cfg.H;
+      y.nq = nq_q + nq_q + nq_rel + nq_sink;
+      {
+        std::vector<float> buf((size_t)y.nq * D);
+        pk.decode_nf4_g128(Lx + ".attn.q.pay", Lx + ".attn.q.sc", nq_q, D, 9, 256, Q_a, sg_a, buf.data());
+        pk.add_eora(Lx + ".attn.q.eora_A", Lx + ".attn.q.eora_B", nq_q, D, buf.data());
+        pk.decode_nf4_g128(Lx + ".attn.og.pay", Lx + ".attn.og.sc", nq_q, D, 9, 256, Q_a, sg_a, buf.data() + (size_t)nq_q * D);
+        pk.decode_nf4_g128(Lx + ".attn.rel.pay", Lx + ".attn.rel.sc", nq_rel, D, 9, 256, Q_a, sg_a, buf.data() + (size_t)(2 * nq_q) * D);
+        memcpy(buf.data() + (size_t)(2 * nq_q + nq_rel) * D, pk.ptr<float>(sp + "self_attn.sink_proj.weight"), (size_t)nq_sink * D * 4);
+        y.Wq = c.alloc((size_t)y.nq * D * 2);
+        uint16_t* dst = y.Wq.ptr<uint16_t>();
+        for (size_t i = 0; i < buf.size(); i++) dst[i] = fv51::f32_to_bf16(buf[i]);
+      }
+
+      // Wk, Wv (4-bit g128 or 5-bit g64 on loop layers; + dynamic conv weight_proj on global layers)
+      const int nkv = cfg.Hkv * cfg.Dh;
+      const int ndyn = y.global ? (int)pk.info(sp + "self_attn.k_proj.sconv.weight_proj.weight").shape[0] : 0;
+      y.nk = nkv + ndyn;
+      auto load_kv = [&](const char* which, const std::string& wp_name) -> BufRef {
+        std::vector<float> buf((size_t)y.nk * D);
+        int bits = 4;
+        auto it = pk.attn_bits.find(Lx + "." + which);
+        if (it != pk.attn_bits.end()) bits = it->second;
+        if (bits == 5)
+          pk.decode_nf5_g64(Lx + ".attn." + which + ".pay", Lx + ".attn." + which + ".sc", nkv, D, 9, 256, Q_a, sg_a, buf.data());
+        else
+          pk.decode_nf4_g128(Lx + ".attn." + which + ".pay", Lx + ".attn." + which + ".sc", nkv, D, 9, 256, Q_a, sg_a, buf.data());
+        if (y.global) memcpy(buf.data() + (size_t)nkv * D, pk.ptr<float>(wp_name), (size_t)ndyn * D * 4);
+        BufRef out = c.alloc((size_t)y.nk * D * 2);
+        uint16_t* dst = out.ptr<uint16_t>();
+        for (size_t i = 0; i < buf.size(); i++) dst[i] = fv51::f32_to_bf16(buf[i]);
+        return out;
+      };
+      y.Wk = load_kv("k", sp + "self_attn.k_proj.sconv.weight_proj.weight");
+      y.Wv = load_kv("v", sp + "self_attn.v_proj.sconv.weight_proj.weight");
+      if (y.global) {
+        y.kconv = fv_f32(pk, sp + "self_attn.k_proj.sconv.static_weight");
+        y.vconv = fv_f32(pk, sp + "self_attn.v_proj.sconv.static_weight");
+      } else {
+        y.kconv = fv_f32(pk, sp + "self_attn.k_proj.sconv.conv1d.weight");
+        y.vconv = fv_f32(pk, sp + "self_attn.v_proj.sconv.conv1d.weight");
+      }
+
+      // Wo [D, H*Dh=3072]: H1024 + Q.o_in[3,3] + sg.o_in + optional EoRA
+      {
+        const int Ko = cfg.H * cfg.Dh;
+        const float* Q_o = pk.ptr<float>(Lx + ".Q.o_in");
+        const float* sg_o = pk.ptr<float>(Lx + ".sg.o_in");
+        std::vector<float> buf((size_t)D * Ko);
+        pk.decode_nf4_g128(Lx + ".attn.o.pay", Lx + ".attn.o.sc", D, Ko, 3, 1024, Q_o, sg_o, buf.data());
+        pk.add_eora(Lx + ".attn.o.eora_A", Lx + ".attn.o.eora_B", D, Ko, buf.data());
+        y.Wo = c.alloc((size_t)D * Ko * 2);
+        uint16_t* dst = y.Wo.ptr<uint16_t>();
+        for (size_t i = 0; i < buf.size(); i++) dst[i] = fv51::f32_to_bf16(buf[i]);
+      }
+
+      y.qscale = fv_b16(pk, sp + "self_attn.q_proj.norm.scale");
+      y.rscale = fv_b16(pk, sp + "self_attn.relative_position_bias.norm.scale");
+      y.relproj = fv_b16(pk, sp + "self_attn.relative_position_bias.proj");
+      {
+        const float* pj = pk.ptr<float>(sp + "self_attn.relative_position_bias.proj");
+        y.projT = c.alloc((size_t)cfg.Dr * cfg.rel_extent * 4);
+        float* t = y.projT.ptr<float>();
+        for (int j = 0; j < cfg.Dr; j++)
+          for (int d = 0; d < cfg.rel_extent; d++) t[(size_t)d * cfg.Dr + j] = pj[(size_t)j * cfg.rel_extent + d];
+      }
+      y.aconv = fv_f32(pk, sp + "post_attention_convolution.conv1d.weight");
+      y.mconv = fv_f32(pk, sp + "post_mlp_convolution.conv1d.weight");
+      y.router = fv_b16(pk, sp + "mlp.gate.weight");
+      y.rbias = c.alloc((size_t)E * 4);
+      memcpy(y.rbias.ptr<void>(), all_rbias + (size_t)l * E, (size_t)E * 4);
+
+      // MoE Experts -> MXFP8 (fp4 = false)
+      const uint32_t* meta = pk.ptr<uint32_t>(Lx + ".moe.meta");
+      const uint8_t* gu_pay = pk.ptr<uint8_t>(Lx + ".moe.gu_pay");
+      const uint16_t* gu_al = pk.ptr<uint16_t>(Lx + ".moe.gu_al");
+      const float* Q_gu = pk.ptr<float>(Lx + ".Q.gu");
+      const float* sg_gu = pk.ptr<float>(Lx + ".sg.gu");
+      y.w13.fp4 = false;
+      y.w13.N = 2 * I;
+      y.w13.K = D;
+      y.w13.w = c.alloc((size_t)E * (2 * I) * D);
+      y.w13.s = c.alloc((size_t)E * (2 * I) * (D / 32));
+      y.w13.gs = c.alloc(16);
+      uint8_t* w13_w = y.w13.w.ptr<uint8_t>();
+      uint8_t* w13_s = y.w13.s.ptr<uint8_t>();
+
+      const uint8_t* dn_pay = pk.ptr<uint8_t>(Lx + ".moe.dn_pay");
+      const uint16_t* dn_al = pk.ptr<uint16_t>(Lx + ".moe.dn_al");
+      const float* Q_dn = pk.ptr<float>(Lx + ".Q.dn");
+      const float* sg_dn = pk.ptr<float>(Lx + ".sg.dn");
+      y.w2.fp4 = false;
+      y.w2.N = D;
+      y.w2.K = I;
+      y.w2.w = c.alloc((size_t)E * D * I);
+      y.w2.s = c.alloc((size_t)E * D * (I / 32));
+      y.w2.gs = c.alloc(16);
+      uint8_t* w2_w = y.w2.w.ptr<uint8_t>();
+      uint8_t* w2_s = y.w2.s.ptr<uint8_t>();
+
+      dispatch_apply((size_t)E, q, ^(size_t e) {
+        const int r_gu = (int)meta[e * 4 + 0];
+        const int r_dn = (int)meta[e * 4 + 1];
+        const size_t off_gu = meta[e * 4 + 2];
+        const size_t off_dn = meta[e * 4 + 3];
+
+        // Decode gu: [2*I=2304, D=2304], 4 streams, concatenated [gate(0..I-1), up(I..2I-1)] -> interleaved [g0, u0, ...]
+        {
+          const uint8_t* ep = gu_pay + off_gu;
+          const uint16_t* eal = gu_al + e * (2 * I);
+          const int stream_bytes = 9 * 64 * r_gu;
+          float tmp[2304], unrot[2304];
+          uint8_t* ew = w13_w + e * (size_t)(2 * I) * D;
+          uint8_t* es = w13_s + e * (size_t)(2 * I) * (D / 32);
+          for (int blk = 0; blk < (2 * I) / 32; blk++) {
+            const uint8_t* pb = ep + (size_t)blk * 4 * stream_bytes;
+            for (int lane = 0; lane < 32; lane++) {
+              int src_row = blk * 32 + lane;
+              float al = fv51::f16_to_f32(eal[src_row]);
+              for (int st = 0; st < 4; st++) {
+                fv51::decode_hyb_stream_lane(pb + st * stream_bytes, r_gu, lane, cb_exp, al, tmp + st * 576);
+              }
+              fv51::unrot_row(tmp, unrot, 9, 256, Q_gu, sg_gu);
+              int dst_row = src_row < I ? (2 * src_row) : (2 * (src_row - I) + 1);
+              fv51::quant_row_mxfp8(unrot, D, ew + (size_t)dst_row * D, es + (size_t)dst_row * (D / 32));
+            }
+          }
+        }
+
+        // Decode dn: [D=2304, I=1152], 2 streams
+        {
+          const uint8_t* ep = dn_pay + off_dn;
+          const uint16_t* eal = dn_al + e * D;
+          const int stream_bytes = 9 * 64 * r_dn;
+          float tmp[1152], unrot[1152];
+          uint8_t* ew = w2_w + e * (size_t)D * I;
+          uint8_t* es = w2_s + e * (size_t)D * (I / 32);
+          for (int blk = 0; blk < D / 32; blk++) {
+            const uint8_t* pb = ep + (size_t)blk * 2 * stream_bytes;
+            for (int lane = 0; lane < 32; lane++) {
+              int row = blk * 32 + lane;
+              float al = fv51::f16_to_f32(eal[row]);
+              for (int st = 0; st < 2; st++) {
+                fv51::decode_hyb_stream_lane(pb + st * stream_bytes, r_dn, lane, cb_exp, al, tmp + st * 576);
+              }
+              fv51::unrot_row(tmp, unrot, 9, 128, Q_dn, sg_dn);
+              fv51::quant_row_mxfp8(unrot, I, ew + (size_t)row * I, es + (size_t)row * (I / 32));
+            }
+          }
+        }
+      });
+
+      if (y.loop) {
+        y.gq = fv_gate(pk, sp + "q_message_gate");
+        y.gk = fv_gate(pk, sp + "k_message_gate");
+        y.gv = fv_gate(pk, sp + "v_message_gate");
+        y.gm = fv_gate(pk, sp + "mlp_message_gate");
       }
     }
   }
