@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+- **NemoChonk tool calls never completed** (Mac and DGX Spark): the reply parser closed a call at the text of `</s>`, which the
+  server never passes on, so every call came back as `inferd.incomplete_tool_call` with no `tool_calls`, and a streamed call's
+  arguments lacked their closing brace. The last call of a reply is now complete when its arguments are whole JSON. The text
+  `</s>` or `[TOOL_CALLS]` inside an argument no longer ends the call.
+
 ## [0.8.2] - 2026-12-24
 
 Faster prefill (the prompt pass, before the first token) for the tier-1 models on the DGX Spark and the Mac, and

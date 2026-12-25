@@ -19,10 +19,10 @@ All markers are single special tokens, so they decode whole; a trailing partial 
 import os
 import re
 
-from profiles.inkling import _Call
+from profiles.inkling import _Call, _DEC
 
 THINK, ETHINK, TC, ARGS, EOS = "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>"
-_MARKS = (THINK, ETHINK, TC, ARGS, EOS)
+_MARKS = (THINK, ETHINK, TC, ARGS)  # not EOS: a reply ends at that token, its text never comes, so "</s>" is what the model wrote
 _PRE = '{"args":'  # _Call parses {"name": N, "args": {...}}: the arguments object follows this prefix
 _MAXM = max(map(len, _MARKS))
 _ANY = re.compile("|".join(re.escape(m) for m in _MARKS))
@@ -36,6 +36,29 @@ def _hold(b):
         if any(m.startswith(b[-k:]) for m in _MARKS):
             return k
     return 0
+
+
+def _in_string(args):
+    """Does this JSON text end inside a string?"""
+    q = esc = False
+    for ch in args:
+        if esc:
+            esc = False
+        elif ch == "\\":
+            esc = q
+        elif ch == '"':
+            q = not q
+    return q
+
+
+def _whole(args):
+    """Is this a complete JSON object: nothing missing, nothing after it?"""
+    args = args.strip()
+    try:
+        v, end = _DEC.raw_decode(args)
+    except ValueError:
+        return False
+    return isinstance(v, dict) and end == len(args)
 
 
 class NemoChonk:
@@ -70,7 +93,7 @@ class NemoChonk:
         return {"mode": "content", "buf": "", "name": "", "call": None}
 
     def _end_call(self, st, c):
-        """The call's arguments ended ([TOOL_CALLS], </s> or the end of the stream)."""
+        """The call's arguments ended ([TOOL_CALLS] or the end of the reply)."""
         call, name = st["call"], st["name"]
         out = []
         if call is None:  # [TOOL_CALLS]name with no [ARGS]
@@ -88,6 +111,8 @@ class NemoChonk:
     def _run(self, st, piece, final):
         r, c = [], []
         b = st["buf"] + piece
+        if final and b.endswith(EOS):
+            b = b[:-len(EOS)]
         while b:
             m = _ANY.search(b)
             k = 0 if (m or final) else _hold(b)
@@ -109,7 +134,12 @@ class NemoChonk:
                 b = b[len(b) - k:] if k else ""
                 break
             tok, b = m.group(0), b[m.end():]
-            if mode in ("name", "args") and tok in (TC, EOS, THINK, ETHINK):
+            if mode == "args" and _in_string(st["call"].raw):  # a marker's text inside an argument's string is part of it
+                out = []
+                st["call"].feed(tok, out)
+                c.extend(out)
+                continue
+            if mode in ("name", "args") and tok in (TC, THINK, ETHINK):
                 self._end_call(st, c)
                 mode = "content"
             if tok == THINK:
@@ -127,10 +157,13 @@ class NemoChonk:
                     pass
                 else:
                     (r if mode == "think" else c).append(tok)
-            elif tok == EOS:
-                st["mode"] = "content" if st["mode"] != "think" else "think"
         st["buf"] = b
         if final:
+            # A reply ends AT </s> and its text never comes (serve.py: "no token event carried it"), so nothing follows the
+            # last call of a reply: it is complete when its arguments are whole JSON. Until 25 Dec 2026 it waited for "</s>",
+            # and every served call came back as incomplete_tool_call. What is no JSON at all still goes out as text.
+            if st["mode"] == "args" and (_whole(st["call"].raw[len(_PRE):]) or st["call"].state == "bad"):
+                self._end_call(st, c)
             if st["mode"] == "args":  # cut off inside a call (max_tokens): an open call, never its JSON as text
                 call = st["call"]
                 if not call.sent:
