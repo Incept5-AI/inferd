@@ -18,6 +18,7 @@
 // The front end computes A from the request (an absolute budget, or an offset from this request's end) and the bridge
 // text. Like every other field here it makes the request active (host sampler, one token per step).
 #pragma once
+#include "fast_pick.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -202,14 +203,12 @@ inline void apply(float* x, int V, const Params& p, const State& s, int generate
 
 // Draw from processed float logits x[V] (the contract of sampling::sample, plus min_p before top_k / top_p).
 inline int pick(const float* x, int V, float temp, float top_p, int top_k, float min_p, std::mt19937_64& rng) {
-  int best = 0;
-  for (int i = 1; i < V; i++) if (x[i] > x[best]) best = i;
+  const int best = fpick::argmax_first(x, V);
   if (temp <= 0 || !std::isfinite(x[best])) return best;
   float lo = x[best] - sampling::kSpan * temp;
   if (min_p > 0) lo = std::max(lo, x[best] + temp * std::log(min_p));
   static thread_local std::vector<std::pair<float, int>> c;
-  c.clear();
-  for (int i = 0; i < V; i++) if (x[i] >= lo) c.push_back({x[i], i});
+  fpick::at_least(x, V, lo, c);
   const int t = sampling::draw(c, temp, top_p, top_k, rng);
   return t < 0 ? best : t;
 }
