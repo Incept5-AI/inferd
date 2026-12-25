@@ -725,7 +725,7 @@ struct Inkling {
       fv_xrot = b(T * D); fv_xrot_k = b(T * D); fv_xrot_v = b(T * D);
       fv_orot = b(T * cfg.H * cfg.Dh); fv_hrot = b(R * cfg.I);
       fv_eora_tmp = f(T * 32);
-      fv_tiles = c.scratch((R / 64 + cfg.E + 2) * 16); fv_ntiles = c.scratch(16);
+      fv_tiles = c.scratch((R / 16 + cfg.E + 2) * 16); fv_ntiles = c.scratch(16);
     }
     offs = i(cfg.E + 1); offs2 = i(cfg.E + 1); perm = i(R); inv = i(R);
     if (ogq_level() > 0)  // MOE_OGQ: per part, the tile lists (w13, w2), their counts and the sorted row -> token row map
@@ -1190,27 +1190,29 @@ struct Inkling {
                  ymoe = this->ymoe.at((size_t)r0 * D * 4), offs = part ? offs2 : this->offs;
     InkAct aa{R, I, cfg.cap_g, cfg.cap_u};
     if (y.fv_gu.on) {
-      if (T > 64) {
-        // Prefill & large batches (>64 tokens, avg >8 tokens/expert): sort by expert and run NAX matmul2d GEMM
+      if (T > 16) {
+        // Mid-size concurrency (17..128: BM=16, BN=32, 6KB TG) or prefill (>128: BM=128, BN=64, 16KB TG)
+        const bool big = (T > 128);
         struct { int R, E; } sa{R, cfg.E};
         e.k("moe_sort").buf(0, idx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa);
         e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
-        e.k("fv51_mm_tiles").buf(0, offs).buf(1, fv_tiles).buf(2, fv_ntiles).args(3, cfg.E);
+        e.k(big ? "fv51_mm_tiles" : "fv51_mm16_tiles").buf(0, offs).buf(1, fv_tiles).buf(2, fv_ntiles).args(3, cfg.E);
         e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
-        const int max_tiles = (R + 127) / 128 + std::min(cfg.E, R);
+        const int bm = big ? 128 : 16, bn = big ? 64 : 32;
+        const int max_tiles = (R + bm - 1) / bm + std::min(cfg.E, R);
         struct { int N, I, xdiv, direct, is_dn; } ga{2 * I, I, cfg.K, 0, 0}, da{D, I, 1, 0, 1};
         e.k("fv51_rot2304").buf(0, xm).buf(1, y.fv_gu.Q).buf(2, y.fv_gu.sg).buf(3, fv_xrot);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
-        e.k("fv51_moe_mm_gu").buf(0, y.fv_gu.pay).buf(1, y.fv_gu.al).buf(2, y.fv_gu.meta).buf(3, fv_cb_exp)
+        e.k(big ? "fv51_moe_mm_gu" : "fv51_moe_mm16_gu").buf(0, y.fv_gu.pay).buf(1, y.fv_gu.al).buf(2, y.fv_gu.meta).buf(3, fv_cb_exp)
             .buf(4, fv_xrot).buf(5, perm).buf(6, fv_tiles).buf(7, fv_ntiles).buf(8, gu).args(9, ga);
-        e.groups(MTLSizeMake((2 * I) / 64, max_tiles, 1), MTLSizeMake(32, 4, 1));
+        e.groups(MTLSizeMake((2 * I) / bn, max_tiles, 1), MTLSizeMake(32, 4, 1));
         e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
         e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
         e.k("fv51_rot1152").buf(0, hh).buf(1, y.fv_dn.Q).buf(2, y.fv_dn.sg).buf(3, fv_hrot);
         e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(128, 1, 1));
-        e.k("fv51_moe_mm_dn").buf(0, y.fv_dn.pay).buf(1, y.fv_dn.al).buf(2, y.fv_dn.meta).buf(3, fv_cb_exp)
+        e.k(big ? "fv51_moe_mm_dn" : "fv51_moe_mm16_dn").buf(0, y.fv_dn.pay).buf(1, y.fv_dn.al).buf(2, y.fv_dn.meta).buf(3, fv_cb_exp)
             .buf(4, fv_hrot).buf(5, perm).buf(6, fv_tiles).buf(7, fv_ntiles).buf(8, ye).args(9, da);
-        e.groups(MTLSizeMake(D / 64, max_tiles, 1), MTLSizeMake(32, 4, 1));
+        e.groups(MTLSizeMake(D / bn, max_tiles, 1), MTLSizeMake(32, 4, 1));
         InkComb ca{T, D, cfg.K, 1};
         e.k("ink_combine").buf(0, ye).buf(1, wt).buf(2, inv).buf(3, ymoe).args(4, ca);
         e.threads(MTLSizeMake(D, T, 1), MTLSizeMake(256, 1, 1));
@@ -1356,9 +1358,12 @@ struct Inkling {
         if (T == 1) {
           e.k("fv51_nf4_g128_m1").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
           e.groups(MTLSizeMake(N / 32, 1, 1), MTLSizeMake(32, 4, 1));
-        } else if (T > 8) {
+        } else if (T > 32) {
           e.k("fv51_nf4_g128_mm").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
           e.groups(MTLSizeMake(N / 64, (T + 63) / 64, 1), MTLSizeMake(32, 4, 1));
+        } else if (T > 8) {
+          e.k("fv51_nf4_g128_mm32").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
+          e.groups(MTLSizeMake(N / 32, (T + 31) / 32, 1), MTLSizeMake(32, 2, 1));
         } else {
           e.k("fv51_nf4_g128_bf16").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
           e.groups(MTLSizeMake(N / 32, (T + 7) / 8, 1), MTLSizeMake(32, 4, 1));
@@ -1369,9 +1374,12 @@ struct Inkling {
         if (T == 1) {
           e.k("fv51_nf5_g64_m1").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
           e.groups(MTLSizeMake(N / 32, 1, 1), MTLSizeMake(32, 4, 1));
-        } else if (T > 8) {
+        } else if (T > 32) {
           e.k("fv51_nf5_g64_mm").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
           e.groups(MTLSizeMake(N / 64, (T + 63) / 64, 1), MTLSizeMake(32, 4, 1));
+        } else if (T > 8) {
+          e.k("fv51_nf5_g64_mm32").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
+          e.groups(MTLSizeMake(N / 32, (T + 31) / 32, 1), MTLSizeMake(32, 2, 1));
         } else {
           e.k("fv51_nf5_g64_bf16").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
           e.groups(MTLSizeMake(N / 32, (T + 7) / 8, 1), MTLSizeMake(32, 4, 1));
@@ -1520,9 +1528,12 @@ struct Inkling {
       if (T == 1) {
         e.k("fv51_nf4_g128_m1").buf(0, y.fv_attn.o_pay).buf(1, y.fv_attn.o_sc).buf(2, fv_orot).buf(3, op).args(4, la);
         e.groups(MTLSizeMake(D / 32, 1, 1), MTLSizeMake(32, 4, 1));
-      } else if (T > 8) {
+      } else if (T > 32) {
         e.k("fv51_nf4_g128_mm").buf(0, y.fv_attn.o_pay).buf(1, y.fv_attn.o_sc).buf(2, fv_orot).buf(3, op).args(4, la);
         e.groups(MTLSizeMake(D / 64, (T + 63) / 64, 1), MTLSizeMake(32, 4, 1));
+      } else if (T > 8) {
+        e.k("fv51_nf4_g128_mm32").buf(0, y.fv_attn.o_pay).buf(1, y.fv_attn.o_sc).buf(2, fv_orot).buf(3, op).args(4, la);
+        e.groups(MTLSizeMake(D / 32, (T + 31) / 32, 1), MTLSizeMake(32, 2, 1));
       } else {
         e.k("fv51_nf4_g128_bf16").buf(0, y.fv_attn.o_pay).buf(1, y.fv_attn.o_sc).buf(2, fv_orot).buf(3, op).args(4, la);
         e.groups(MTLSizeMake(D / 32, (T + 7) / 8, 1), MTLSizeMake(32, 4, 1));

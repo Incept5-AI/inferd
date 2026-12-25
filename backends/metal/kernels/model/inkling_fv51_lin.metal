@@ -335,6 +335,130 @@ kernel void fv51_nf5_g64_mm(const device uint8_t* pay [[buffer(0)]], const devic
   }
 }
 
+// ---- Small-M NAX matmul2d(32,32,64) NF4 g128 GEMM for mid-size concurrency (9 <= M <= 32) ----
+// Grid (N/32, (M + 31) / 32, 1), threads (32, 2, 1). 8 KB TG memory, 2x more TGs across GPU cores!
+kernel void fv51_nf4_g128_mm32(const device uint4* pay [[buffer(0)]], const device half* sc [[buffer(1)]],
+                               const device half* x_rot [[buffer(2)]], device bfloat* y [[buffer(3)]],
+                               constant Fv51LinArgs& a [[buffer(4)]],
+                               uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half sh_W[32 * 64];
+  threadgroup half sh_X[32 * 64];
+  const uint lid = sg * 32u + lane;
+  const int m0 = (int)tg.y * 32;
+  const int cnt = min(32, a.M - m0);
+  if (cnt <= 0) return;
+
+  const uint ksteps = (uint)(a.K / 32);
+  const uint ng = (uint)(a.K / 128);
+  const device uint4* pb = pay + (size_t)tg.x * ksteps * 32u;
+  const device half* sb = sc + (size_t)tg.x * ng * 32u;
+
+  auto tA = tensor<threadgroup half, DT2, tensor_inline>(sh_X, DT2(64, 32));
+  auto tW = tensor<threadgroup half, DT2, tensor_inline>(sh_W, DT2(64, 32));
+  constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<2>> op;
+  auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>();
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
+
+  for (uint kb = 0u; kb < ksteps; kb += 2u) {
+    uint ks = kb + sg;
+    half scale = sb[(ks >> 2u) * 32u + lane];
+    uint4 v = pb[ks * 32u + lane];
+    threadgroup half4* dst = (threadgroup half4*)(sh_W + lane * 64u + sg * 32u);
+    const uint words[4] = {v.x, v.y, v.z, v.w};
+    for (int wi = 0; wi < 4; wi++) {
+      uint w = words[wi];
+      dst[wi * 2 + 0] = half4(kNF4_h[w & 15u], kNF4_h[(w >> 4u) & 15u], kNF4_h[(w >> 8u) & 15u], kNF4_h[(w >> 12u) & 15u]) * scale;
+      dst[wi * 2 + 1] = half4(kNF4_h[(w >> 16u) & 15u], kNF4_h[(w >> 20u) & 15u], kNF4_h[(w >> 24u) & 15u], kNF4_h[(w >> 28u) & 15u]) * scale;
+    }
+    const uint k0 = kb * 32u;
+    for (uint m = lid; m < 512u; m += 64u) {
+      uint tok = m >> 4u, col4 = m & 15u;
+      half4 xv = ((int)tok < cnt) ? ((const device half4*)(x_rot + (size_t)(m0 + (int)tok) * (uint)a.K + k0))[col4] : half4(0.h);
+      ((threadgroup half4*)sh_X)[m] = xv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op.run(tA, tW, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int base_row = (int)(tg.x * 32u);
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    auto ix = acc.get_multidimensional_index(i);
+    int nloc = (int)ix[0], tok = (int)ix[1];
+    if (tok < cnt) {
+      y[(size_t)(m0 + tok) * (size_t)a.out_stride + (size_t)(a.out_off + base_row + nloc)] = bfloat(acc[i]);
+    }
+  }
+}
+
+// ---- Small-M NAX matmul2d(32,32,64) NF5 g64 GEMM for mid-size concurrency (9 <= M <= 32) ----
+kernel void fv51_nf5_g64_mm32(const device uint8_t* pay [[buffer(0)]], const device half* sc [[buffer(1)]],
+                              const device half* x_rot [[buffer(2)]], device bfloat* y [[buffer(3)]],
+                              constant Fv51LinArgs& a [[buffer(4)]],
+                              uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half sh_W[32 * 64];
+  threadgroup half sh_X[32 * 64];
+  const uint lid = sg * 32u + lane;
+  const int m0 = (int)tg.y * 32;
+  const int cnt = min(32, a.M - m0);
+  if (cnt <= 0) return;
+
+  const uint ng = (uint)(a.K / 64);
+  const device uint8_t* pb = pay + (size_t)tg.x * ng * 1280u;
+  const device half* sb = sc + (size_t)tg.x * ng * 32u;
+
+  auto tA = tensor<threadgroup half, DT2, tensor_inline>(sh_X, DT2(64, 32));
+  auto tW = tensor<threadgroup half, DT2, tensor_inline>(sh_W, DT2(64, 32));
+  constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<2>> op;
+  auto acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>();
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
+
+  for (uint g = 0u; g < ng; g++) {
+    half scale = sb[g * 32u + lane];
+    const device uint8_t* pg = pb + (size_t)g * 1280u;
+    uint4 lo = ((const device uint4*)(pg + sg * 512u))[lane];
+    uint hi = ((const device uint*)(pg + 1024u + sg * 4u))[lane * 2u];
+    threadgroup half4* dst = (threadgroup half4*)(sh_W + lane * 64u + sg * 32u);
+    const uint words[4] = {lo.x, lo.y, lo.z, lo.w};
+    for (int wi = 0; wi < 4; wi++) {
+      uint w = words[wi];
+      uint hb = (hi >> (uint)(wi * 8)) & 0xFFu;
+      dst[wi * 2 + 0] = half4(
+          kNF5[(w & 15u) | ((hb & 1u) << 4u)],
+          kNF5[((w >> 4u) & 15u) | (((hb >> 1u) & 1u) << 4u)],
+          kNF5[((w >> 8u) & 15u) | (((hb >> 2u) & 1u) << 4u)],
+          kNF5[((w >> 12u) & 15u) | (((hb >> 3u) & 1u) << 4u)]) * scale;
+      dst[wi * 2 + 1] = half4(
+          kNF5[((w >> 16u) & 15u) | (((hb >> 4u) & 1u) << 4u)],
+          kNF5[((w >> 20u) & 15u) | (((hb >> 5u) & 1u) << 4u)],
+          kNF5[((w >> 24u) & 15u) | (((hb >> 6u) & 1u) << 4u)],
+          kNF5[((w >> 28u) & 15u) | (((hb >> 7u) & 1u) << 4u)]) * scale;
+    }
+    const uint k0 = g * 64u;
+    for (uint m = lid; m < 512u; m += 64u) {
+      uint tok = m >> 4u, col4 = m & 15u;
+      half4 xv = ((int)tok < cnt) ? ((const device half4*)(x_rot + (size_t)(m0 + (int)tok) * (uint)a.K + k0))[col4] : half4(0.h);
+      ((threadgroup half4*)sh_X)[m] = xv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op.run(tA, tW, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int base_row = (int)(tg.x * 32u);
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    auto ix = acc.get_multidimensional_index(i);
+    int nloc = (int)ix[0], tok = (int)ix[1];
+    if (tok < cnt) {
+      y[(size_t)(m0 + tok) * (size_t)a.out_stride + (size_t)(a.out_off + base_row + nloc)] = bfloat(acc[i]);
+    }
+  }
+}
+
 // Grid (N/32, (M + 7) / 8, 1), threads (32, 4, 1).
 // Decodes NF4 weights ONCE into half4, then FMAs across all 8 rows in registers (zero redundant LUT lookups, zero spills!).
 kernel void fv51_nf4_g128_bf16(const device uint4* pay [[buffer(0)]], const device half* sc [[buffer(1)]],
