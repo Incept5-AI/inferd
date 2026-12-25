@@ -184,9 +184,11 @@ int main(int argc, char** argv) {
       srv::Bounds bounds;
       bounds.name = "nc_server";
       {
-        const long long mib = srv::default_line_mib(cap);
+        // an image token comes as a row of D bf16 numbers in base64 (8 KB for Nano), and a conversation sends all its images every
+        // turn: the text's share alone (64 MiB up to 786k tokens) is full after a few full-HD screenshots
+        const long long mib = std::max(srv::default_line_mib(cap), srv::default_line_mib(std::min(cap, 131072), m.cfg.D * 8 / 3.0));
         bounds.max_line = (size_t)knob::strict(KN::INFERD_MAX_LINE_MIB, mib) << 20;
-        bounds.max_inbox = (size_t)knob::strict(KN::INFERD_INBOX_MIB, std::max<long long>(512, mib)) << 20;
+        bounds.max_inbox = (size_t)knob::strict(KN::INFERD_INBOX_MIB, std::max<long long>(512, 4 * mib)) << 20;
       }
       srv::Engine e;
       e.d = &kNc, e.name = "nc_server", e.V = V, e.cap = cap, e.reserve = 0, e.max_running = max_running;
