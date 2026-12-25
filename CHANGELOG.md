@@ -13,6 +13,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+- `run.sh` for NemoChonk sizes that do not fit the GPU budget stopped with `bad pattern:  (*` instead of saying how much is needed and
+  what to lower.
+
 ## [0.8.2] - 2026-12-24
 
 Faster prefill (the prompt pass, before the first token) for the tier-1 models on the DGX Spark and the Mac, and
