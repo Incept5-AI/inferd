@@ -178,12 +178,15 @@ int main(int argc, char** argv) {
     if (heat > 0) {
       id<MTLCommandQueue> q2 = [g.dev newCommandQueue];
       id<MTLBuffer> hb = g.alloc(64 * 4);
-      std::thread([&g, q2, hb, heat, &heat_last] {
+      // looked up here: Gpu's pipeline maps have no lock, and the first request's steps fill them while this thread runs (seen once on
+      // a Mac Studio M5 Ultra, 24 Dec 2026: the server ended on its first request)
+      id<MTLComputePipelineState> spin = g.pso("nc_spin");
+      std::thread([&g, q2, hb, heat, spin, &heat_last] {
         for (;;) @autoreleasepool {
           if (now() - heat_last.load() > 0.05) { usleep(2000); continue; }
           id<MTLCommandBuffer> cb = [q2 commandBuffer];
           Enc e(g, cb);
-          e.k("nc_spin").buf(0, hb).args(1, heat);
+          e.k(spin).buf(0, hb).args(1, heat);
           e.threads(MTLSizeMake(64, 1, 1), MTLSizeMake(64, 1, 1));
           e.end();
           [cb commit];
