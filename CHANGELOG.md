@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+- **Optional string arguments of tool calls became numbers** (Mac front end, every model with Qwen or GLM tool markup): only
+  `"type": "string"` was taken as a string, so an `Optional[str]` (`anyOf` string or null), a type list, an `enum` of strings or a
+  `$ref` got its text parsed as JSON: "123" arrived as 123, "1.10" as 1.1, a JSON text as an object. The value is now one of the
+  types the schema allows, and stays text when that may be a string. Parameters with one plain type are unchanged.
+
 ## [0.8.2] - 2026-12-24
 
 Faster prefill (the prompt pass, before the first token) for the tier-1 models on the DGX Spark and the Mac, and

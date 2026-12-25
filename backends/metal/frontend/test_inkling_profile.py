@@ -71,7 +71,7 @@ class T(unittest.TestCase):
 import ast, json, math, re, uuid  # noqa: E402
 from profiles.inkling import _tool_markup  # noqa: E402
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serve.py")
-_WANT = {"TOOL_OPEN", "_param_types", "_coerce_param", "_held", "ToolDialect", "_DSML", "TOOL_DIALECTS", "ToolStream"}
+_WANT = {"TOOL_OPEN", "_param_types", "_param_type", "_schema_types", "_json_type", "_coerce_param", "_held", "ToolDialect", "_DSML", "TOOL_DIALECTS", "ToolStream"}
 _nodes = [n for n in ast.parse(open(_SRC).read()).body if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in _WANT)
           or (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in _WANT for t in n.targets))]
 _ns = {"re": re, "json": json, "uuid": uuid, "ast": ast, "math": math}
