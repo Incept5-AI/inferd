@@ -2,13 +2,15 @@
 
 **Private AI for teams of agents.**
 
-## 512 agents. One Mac. 2,392 tok/s.
+## 128 agents. One Mac. 2,809 tok/s.
 
-That is 2,392 tokens a second written by 512 agents at once, each on its own 8k-token conversation, on one 512 GB Mac
-Studio M5 Ultra: Qwen4-35B-A3B from Unsloth's UD-IQ4_XS GGUF, the exact preset (the model's own numerics), 3,070 of
-3,072 answers right (`bench/quick64.py`, mean of 2 runs; measured on release 0.6.3; with
-that many agents 0.8.1 decodes without drafts by default, as before). The fast preset takes the same Mac to 2,888 tok/s at 253 W at the wall, 11.4 tokens per joule, and fits
-1,024 agents. From a $1,299 Mac mini (M6,
+That is 2,809 tokens a second written by 128 agents at once, each on its own 8k-token conversation, on one 256 GB Mac
+Studio M5 Ultra: Qwen4-35B-A3B from Unsloth's UD-IQ4_XS GGUF, the exact preset (the model's own numerics), with the
+release's default drafter (Inco AI's DFlash2 at 2-128 agents on the M5 Ultra), 767 of 768 answers right
+(`bench/quick64.py`, mean of 2 runs, release 0.8.2), 9.6 tokens per joule at the wall (293.7 W). The fast preset takes
+the same Mac to 3,065 tok/s with the same 128 agents on 16k contexts (11.5 tokens per joule, 2 runs). We ran up to 1,024
+agents on the 512 GB Mac Studio: throughput peaks at 128 agents (2,777 tok/s exact, 3,142 fast, 8k each) and falls by up
+to 15% beyond it (2,349 exact at 512 agents, 2,663 fast at 1,024), so you don't need to test past that. From a $1,299 Mac mini (M6,
 32 GB, 256 GB SSD) to a $22,299 Mac Studio (M5 Ultra, 512 GB, 1 TB SSD), Apple US list prices of the configurations we
 measured, or an NVIDIA DGX Spark, inferd runs all your agents at once, on your own machine. Your data stays put, and
 there is no bill per word.
@@ -90,10 +92,11 @@ panel. Some of what we found:
   Lite 70 against 69 of 173 (paired McNemar p = 1.0); Qwen3.8-27B on the Mac Studio: 42.0 against 41.5 on the 48-test.
   Gaps under about 4 points on HLE Lite are noise.
 
-What exact costs, and you choose per server: on a 512 GB Mac Studio, 256 Qwen4-35B-A3B agents on 8k wrote 2,318 tok/s
-under exact and 2,813 under fast (18% less; `quick64.py`). On a DGX Spark, 64 agents on 16k wrote 640 against 711 (10%
-less; agent-test sweep), and exact's full-precision cache holds fewer agents: the Spark was sized for 128 under exact
-against 256 under fast. The quality data: [docs/BENCHMARKS.md §4](docs/BENCHMARKS.md#4-quality); what
+What exact costs, and you choose per server (Qwen4-35B-A3B, `bench/quick64.py`, mean of 2 runs, release 0.8.2): on a
+512 GB Mac Studio (Unsloth's UD-IQ4_XS GGUF, the default drafter), 128 agents on 8k wrote 2,777 tok/s under exact and
+3,142 under fast (12% less), and 256 agents wrote 2,318 against 2,798 (17% less). On a DGX Spark (RadixArk's NVFP4
+checkpoint with its MTP drafts, snapshots sized to the agents), 128 agents on 4k wrote 1,109 against 1,387 (20% less),
+and exact's full-precision cache holds fewer agents: the Spark was sized for 128 under exact against 256 under fast. The quality data: [docs/BENCHMARKS.md §4](docs/BENCHMARKS.md#4-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
 
 ## What's new in 0.8.2
@@ -193,28 +196,40 @@ four agents are with it.
 
 The figures below are exact preset, thinking off in our own empty-`[THINK]` mode (the reply opens with an empty
 `[THINK][/THINK]`; it is not a Mistral setting, whose lowest is effort `low`). Each row names its build: **release
-0.8.0** (the published tarball) or **a build of the 0.8.0 line** (development builds 3c8651a on the Mac and 55603d0 on
-the DGX Spark, the same model code as the release).
+0.8.2** (the published tarball, re-measured 24 December 2026), **release 0.8.0** (the published tarball) or **a build of
+the 0.8.0 line** (development builds 3c8651a on the Mac and 55603d0 on the DGX Spark, the same model code as the
+release).
 
 **One user** (`backends/metal/gate/ctxbench.py`, unique prompts, 512 tokens greedy, 2 runs per cell, with the MTP drafter
 (the default); ranges span the runs):
 
 | machine | build | context | prefill tok/s | decode tok/s, prose / code |
 |---|---|---|--:|--:|
+| Mac Studio M5 Ultra 512 GB | release 0.8.2 | 8k | | 61 / 72 |
 | Mac Studio M5 Ultra 512 GB | release 0.8.0 | 8k | 2,639-2,642 | 64 / 76 |
 | Mac Studio M5 Ultra 512 GB | 0.8.0 line | 32k | 2,525 | 62-65 / 73-74 |
 | Mac Studio M5 Ultra 512 GB | 0.8.0 line | 128k | 1,938 | 54-55 / 62-64 |
+| DGX Spark | release 0.8.2 | 8k | | 22 / 26 |
 | DGX Spark | release 0.8.0 | 8k | 1,063-1,066 | 22 / 26 |
 | DGX Spark | 0.8.0 line | 32k | 965-967 | 22 / 25 |
 | DGX Spark | 0.8.0 line | 128k | 503-504 | 20 / 24 |
+
+**Release 0.8.2 decodes one stream on the Mac 5-6% slower than 0.8.0.** On the 512 GB Mac Studio, prose 60.6 against
+63.8 tok/s and code 71.7 against 76.4 (2 runs each); a same-machine A/B of the two release tarballs on a 256 GB Mac
+Studio gives prose 66.1 against 70.1 (-5.7%) and code 76.5 against 81.2 (-5.8%), 2 + 2 runs. The cause is not yet
+found, and 0.8.1 was not measured. The DGX Spark's single stream is unchanged, and many agents are faster on both
+platforms (below). The 0.8.2 rows leave prefill blank: these runs timed decode, and the release's prefill changes are
+in [What's new in 0.8.2](#whats-new-in-082).
 
 **Many agents** (`bench/quick64.py`, 4k context per agent, 3 rounds, every answer checked and right, mean of 2 runs,
 total tok/s; 1,024-token replies on the Mac, 512 on the Spark; the drafter runs for up to 4 requests by default):
 
 | machine, build | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
+| Mac Studio M5 Ultra 512 GB, release 0.8.2 | 79 | | | | | 377 | | 642 (3.0 tok/J) |
 | Mac Studio M5 Ultra 512 GB, release 0.8.0 | 83 | | | | | 351 | | 582 (2.6 tok/J) |
 | Mac Studio M5 Ultra 512 GB, 0.8.0 line | 81 | 141 | 195 | 223 | 260 | 357 | 482 | 587 (2.7 tok/J) |
+| DGX Spark, release 0.8.2 | 28 | | | | | 161 | | 267 (2.4 tok/J) |
 | DGX Spark, release 0.8.0 | 28 | | | | | 142 | | 228 (2.0 tok/J) |
 | DGX Spark, 0.8.0 line | | | | 76 | 97 | 139 | 188 | 231 (2.0 tok/J) |
 
@@ -777,42 +792,69 @@ listen queue, a longer event timeout): [docs/MACHINES.md](docs/MACHINES.md#runni
 ## Benchmarks
 
 What one machine sustains with Qwen4-35B-A3B: every agent holds its own conversation and they all send their next turn
-at once, 512-token replies, every answer checked. Macs: Unsloth's UD-IQ4_XS GGUF, no drafter, `bench/quick64.py`, a
-fresh server per run, mean of 2 runs unless a row says otherwise, on release 0.6.3, before the Mac
-drafter (0.7.7 picks the Qwen4 drafter per Mac and agent count: [docs/RUN.md](docs/RUN.md)). DGX Spark: RadixArk's NVFP4 checkpoint with MTP drafts, release 0.6.4, the
-[agent-test](https://github.com/Incept5-AI/agent-test) sweep (each agent is brought to its context, then 3 rounds),
-mean of two Sparks. Total tokens a second; wall power where a plug was logging.
+at once, 512-token replies, 3 rounds, every answer checked (`bench/quick64.py`, unmodified), a fresh server per run, mean
+of 2 runs unless a row says otherwise, on release 0.8.2 at its defaults (re-measured 24 December 2026). Macs: Unsloth's
+UD-IQ4_XS GGUF (converted at load on 64 GB and larger Macs, served natively on the 32 GB M6) with each Mac's default
+drafter ([docs/RUN.md](docs/RUN.md)): on the M5 Ultra the checkpoint's MTP head at
+1 agent, Inco AI's DFlash2 at 2-128 and none above 128; on the M5 Pro MTP at 1-4 and RadixArk's DFlash2 at 5-128; on the
+M6 MTP at 1-2 and Inco AI's DFlash2 at 3-128. DGX Spark: RadixArk's NVFP4 checkpoint with its MTP drafts, one run on
+each of two Sparks. Total tokens a second; wall power where a plug was logging.
 
 **Mac Studio M5 Ultra** (512 GB from $22,299; 256 GB from $9,499):
 
 | Mac Studio | Setting | Agents | Total tok/s |
 |---|---|---|---:|
-| 512 GB | 8k contexts, exact | 1 / 64 / 256 / 512 | 138 / 1,498 / 2,318 / 2,392 |
-| 512 GB | 8k contexts, fast | 256 / 512 / 1,024 | 2,813 / 2,888 / 2,582 |
-| 512 GB | 16k contexts, exact / fast | 256 | 2,173 / 2,612 |
-| 256 GB | 8k contexts, exact | 1 / 64 / 128 | 147 / 1,544 / 2,030 |
-| 256 GB | 16k contexts, fast | 64 / 128 | 1,710 / 2,294 |
-| 256 GB | 32k contexts, exact / fast | 64 | 1,411 / 1,569 |
+| 512 GB | 8k contexts, exact | 1 / 8 / 32 / 64 / 128 / 256 / 512 | 366 / 1,121 / 1,905 / 2,484 / 2,777 / 2,318 / 2,349 |
+| 512 GB | 8k contexts, fast | 128 / 256 / 512 / 768 / 1,024 | 3,142 / 2,798 / 2,957 / 2,823 / 2,663 |
+| 512 GB | 16k contexts, exact | 64 / 128 / 256 | 2,409 / 2,721 / 2,218 |
+| 512 GB | 16k contexts, fast | 64 / 128 / 256 | 2,552 / 3,070 / 2,604 |
+| 256 GB | 8k contexts, exact | 1 / 8 / 32 / 64 / 128 | 355 / 1,089 / 1,940 / 2,516 / 2,809 |
+| 256 GB | 16k contexts, fast | 1 / 8 / 32 / 64 / 128 | 357 / 1,040 / 2,064 / 2,648 / 3,065 |
+| 256 GB | 32k contexts, exact | 8 / 16 / 32 / 64 | 1,081 / 1,478 / 1,874 / 2,309 |
+| 256 GB | 32k contexts, fast | 32 / 64 | 1,933 / 2,447 |
 
-512 agents on 8k under fast drew 253 W at the wall (11.4 tokens per joule); 128 on 16k on the 256 GB Studio, 269 W
-(8.5). One run at 1,024 agents (fast, 8k) and at 256 on 16k (exact). Answers: 3,070 of 3,072 right at 512 agents
-(exact), every one at 1,024 (fast); the misses are the model's wrong answers, never errors.
+On the 512 GB Studio throughput peaks at 128 agents and falls by up to 15% beyond it, so you don't need to test past
+that (the 256 GB Studio was measured up to 128).
+Wall power: 128 agents on the 256 GB Studio drew 293.7 W under exact (9.6 tokens per joule) and 267.6 W under fast on 16k
+(11.5); 512 agents on 8k on the 512 GB Studio drew 238.3 W under exact (9.9) and 219.0 W under fast (13.5). One run at
+768 and 1,024 agents (fast, 8k). Answers: 767 of 768 right at 128 agents on the 256 GB Studio (exact), 3,068 of 3,072 at
+512 agents on the 512 GB Studio (exact) and 3,068 of 3,072 at 1,024 (fast); the misses are the model's own (a refusal of
+the answer format or a slip in a sum), never errors or crossed replies.
 
 **Mac mini** (M6 32 GB from $1,299; M5 Pro 64 GB from $2,899):
 
 | Mac mini | Setting | Agents | Total tok/s |
 |---|---|---|---:|
-| M5 Pro, 64 GB | 8k contexts, exact | 1 / 8 / 32 | 68 / 211 / 384 |
-| M5 Pro, 64 GB | 8k / 16k contexts, fast | 32 | 442 / 448 |
-| M6, 32 GB | 8k contexts, fast, the GGUF served at 4 bits (`GGUF_MID_BITS=4`) | 1 / 8 | 46 / 131 |
-| M6, 32 GB | 64k contexts, the same (`--agents 2 --snapshots 2 --context 68096`, mean of 3 runs) | 1 / 2 | 44 / 70 |
+| M5 Pro, 64 GB | 8k contexts, exact | 1 / 4 / 8 / 16 / 32 | 157 / 269 / 371 / 511 / 633 |
+| M5 Pro, 64 GB | 8k contexts, fast | 1 / 4 / 8 / 16 / 32 / 64 | 164 / 275 / 391 / 532 / 690 / 950 |
+| M5 Pro, 64 GB | 16k contexts, fast (no wall reading) | 8 / 16 / 32 | 394 / 534 / 658 |
+| M6, 32 GB | 4k contexts, exact | 1 / 2 / 4 | 96.8 / 135 / 154 |
+| M6, 32 GB | 8k contexts, fast | 1 / 2 / 4 / 8 / 16 | 100 / 129 / 153 / 211 / 80.7 |
+| M6, 32 GB | 64k contexts, fast | 1 / 2 | 90.9 / 13.2 |
+
+The M6 serves the GGUF's experts natively (the default since 0.7.8: closer to bf16, KL 0.029 against 0.044, but slower
+than 0.7.6's requantised `GGUF_MID_BITS=4` load, an approximation, which reads 177.8 at 4 x 4k on 0.8.2). With the vision tower
+loaded (the default) a 32 GB Mac has room for 1.6-1.7 GiB of KV, so at 16 x 8k and 2 x 64k the agents take turns; a
+text-only start (`VISION=0`) writes 163.6 and 128.0 there. Wall power: M5 Pro 78.6 W at 32 agents exact (8.1 tokens per
+joule), M6 35.2 W at 4 agents exact (4.4).
 
 **NVIDIA DGX Spark** (GB10, 128 GB):
 
 | Setting | Agents | Total tok/s | Wall power |
 |---|---|---:|---:|
-| 4k contexts, exact | 1 / 32 / 128 | 65 / 604 / 1,102 | 129 W at 128 |
-| 4k contexts, fast | 1 / 64 / 256 | 88 / 966 / 1,571 | 135 W at 256 |
+| 4k contexts, exact | 1 / 2 / 4 / 8 / 16 / 32 / 64 / 128 | 68.1 / 114 / 186 / 285 / 446 / 655 / 790 / 1,109 | 126 W at 128 (8.8 tok/J) |
+| 4k contexts, fast | 1 / 2 / 4 / 8 / 16 / 32 / 64 / 128 / 256 | 99.3 / 150 / 232 / 345 / 548 / 777 / 1,074 / 1,387 / 1,703 | 134 W at 256 (12.7 tok/J) |
+
+Exact is `MODEL=q4n` at run.sh's defaults; fast is `Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1` (the Spark's run.sh has no
+preset switch for this model). From 64 agents up, snapshots were sized to the agents (`SNAPSHOTS` = agents + 8, as for
+`--agents` on the Mac): the Spark default keeps 48, and with more agents than that the rest re-read their context every
+turn (exact reads 568 at 64 agents and 417 at 128 that way). Set `SNAPSHOTS` when you serve more than 48 agents.
+
+Release 0.6.4, the [agent-test](https://github.com/Incept5-AI/agent-test) sweep (each agent is brought to its context,
+then 3 rounds), mean of two Sparks, not re-measured on 0.8.2:
+
+| Setting | Agents | Total tok/s | Wall power |
+|---|---|---:|---:|
 | 16k contexts, exact / fast | 64 | 640 / 711 | 128 W |
 | 64k contexts, exact / fast | 16 | 283 / 299 | 124–125 W |
 
