@@ -10,8 +10,8 @@ release's default drafter (Inco AI's DFlash2 at 2-128 agents on the M5 Ultra), 7
 (`bench/quick64.py`, mean of 2 runs, release 0.8.2), 9.6 tokens per joule at the wall (293.7 W). The fast preset takes
 the same Mac to 3,065 tok/s with the same 128 agents on 16k contexts (11.5 tokens per joule, 2 runs). We ran up to 1,024
 agents on the 512 GB Mac Studio: throughput peaks at 128 agents (2,777 tok/s exact, 3,142 fast, 8k each) and falls by up
-to 15% beyond it (2,349 exact at 512 agents, 2,663 fast at 1,024), so you don't need to test past that. From a $1,299 Mac mini (M6,
-32 GB, 256 GB SSD) to a $22,299 Mac Studio (M5 Ultra, 512 GB, 1 TB SSD), Apple US list prices of the configurations we
+to 15% beyond it (2,349 exact at 512 agents, 2,663 fast at 1,024), so you don't need to test past that. From a $1,499 Mac mini (M6,
+32 GB, 512 GB SSD) to a $22,299 Mac Studio (M5 Ultra, 512 GB, 1 TB SSD), Apple US list prices of the configurations we
 measured, or an NVIDIA DGX Spark, inferd runs all your agents at once, on your own machine. Your data stays put, and
 there is no bill per word.
 
