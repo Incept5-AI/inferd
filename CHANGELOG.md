@@ -24,6 +24,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   `</s>` or `[TOOL_CALLS]` inside an argument no longer ends the call.
 - **NemoChonk with `tool_choice` `required` or a named function**: the reply was opened in Qwen's tool markup, which the model does
   not know, so it often answered without a call. It now opens in Mistral's (`[TOOL_CALLS]name[ARGS]`).
+- **Optional string arguments of tool calls became numbers** (Mac front end, every model with Qwen or GLM tool markup): only
+  `"type": "string"` was taken as a string, so an `Optional[str]` (`anyOf` string or null), a type list, an `enum` of strings or a
+  `$ref` got its text parsed as JSON: "123" arrived as 123, "1.10" as 1.1, a JSON text as an object. The value is now one of the
+  types the schema allows, and stays text when that may be a string. Parameters with one plain type are unchanged.
 
 ## [0.8.2] - 2026-12-24
 

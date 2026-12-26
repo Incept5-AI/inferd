@@ -4,7 +4,7 @@
 import ast, json, math, os, re, unittest, uuid
 
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serve.py")
-_WANT = {"TOOL_OPEN", "_TOOL_RE", "_PARAM_RE", "_param_types", "_coerce_param", "parse_tool_calls", "_template_messages",
+_WANT = {"TOOL_OPEN", "_TOOL_RE", "_PARAM_RE", "_param_types", "_param_type", "_schema_types", "_json_type", "_coerce_param", "parse_tool_calls", "_template_messages",
          "parse_stop", "_first_stop", "cut_at_stop", "StopMatcher", "_held", "ToolDialect", "_DSML", "TOOL_DIALECTS", "tool_dialect", "ToolStream"}
 _tree = ast.parse(open(_SRC).read())
 _nodes = [n for n in _tree.body if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in _WANT)
@@ -38,6 +38,22 @@ class ToolCalls(unittest.TestCase):
         for w in ((1,), (5,), (len(text),)):  # the streamed arguments (what the server returns) agree, at every width
             _, calls, _, _ = run_stream(text, tools, w)
             self.assertEqual(json.loads(calls[0][2]), args, w)
+
+    def test_optional_and_union_types(self):  # Optional[str] is anyOf string, null: "123" and "1.10" came out as numbers
+        opt = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        optint = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+        union = {"anyOf": [{"type": "string"}, {"type": "array"}]}
+        cases = [(opt, "123", "123"), (opt, "1.10", "1.10"), (opt, '{"x": 1}', '{"x": 1}'), (opt, "null", None), (opt, "None", None),
+                 ({"type": ["string", "null"]}, "true", "true"), ({"enum": ["1", "2"]}, "1", "1"), ({"$ref": "#/$defs/s"}, "12", "12"),
+                 (optint, "12", 12), (optint, "None", None), (union, '["a"]', ["a"]), (union, "12", "12"),
+                 ({"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "True", True), ({"type": ["number", "string"]}, "12", 12), ({}, "12", 12)]
+        for schema, text, want in cases:
+            tools = [{"type": "function", "function": {"name": "f", "parameters": {
+                "type": "object", "properties": {"a": schema}, "$defs": {"s": {"type": "string"}}}}}]
+            call = f"<tool_call>\n<function=f>\n<parameter=a>\n{text}\n</parameter>\n</function>\n</tool_call>"
+            got = [json.loads(parse(call, tools)[1][0]["function"]["arguments"])] + \
+                [json.loads(run_stream(call, tools, (w,))[1][0][2]) for w in (1, 7, len(call))]
+            self.assertEqual(got, [{"a": want}] * 4, (schema, text))
 
     def test_plain_text_untouched(self):
         self.assertEqual(parse("Paris is the capital of France.", TOOLS), ("Paris is the capital of France.", []))

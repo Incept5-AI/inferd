@@ -1175,19 +1175,67 @@ _PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.S)
 
 
 def _param_types(tools):
-    """tool name -> {parameter: JSON-schema type} from the request's tools."""
+    """tool name -> {parameter: _param_type} from the request's tools."""
     out = {}
     for t in tools or []:
         f = t.get("function", t) if isinstance(t, dict) else {}
-        props = ((f.get("parameters") or {}).get("properties") or {})
-        out[f.get("name")] = {k: (v or {}).get("type") for k, v in props.items()}
+        root = f.get("parameters") or {}
+        out[f.get("name")] = {k: _param_type(v, root) for k, v in (root.get("properties") or {}).items()}
     return out
+
+
+def _json_type(v):
+    return "null" if v is None else "boolean" if isinstance(v, bool) else "integer" if isinstance(v, int) else \
+        "number" if isinstance(v, float) else "string" if isinstance(v, str) else "array" if isinstance(v, list) else "object"
+
+
+def _schema_types(s, root, depth=0):
+    """The JSON types a schema allows (a set), or None when it does not say."""
+    if not isinstance(s, dict) or depth > 8:
+        return None
+    if isinstance(s.get("$ref"), str) and s["$ref"].startswith("#/"):
+        t = root
+        for k in s["$ref"][2:].split("/"):
+            t = t.get(k.replace("~1", "/").replace("~0", "~")) if isinstance(t, dict) else None
+        return _schema_types(t, root, depth + 1)
+    t = s.get("type")
+    if isinstance(t, str):
+        return {t}
+    if isinstance(t, list) and t:
+        return {x for x in t if isinstance(x, str)}
+    for k in ("anyOf", "oneOf"):
+        if isinstance(s.get(k), list) and s[k]:
+            u = [_schema_types(x, root, depth + 1) for x in s[k]]
+            return None if None in u else set().union(*u)
+    if isinstance(s.get("allOf"), list) and len(s["allOf"]) == 1:
+        return _schema_types(s["allOf"][0], root, depth + 1)
+    vals = s["enum"] if isinstance(s.get("enum"), list) else [s["const"]] if "const" in s else None
+    return {_json_type(v) for v in vals} if vals else None
+
+
+def _param_type(s, root):
+    """One type's name, a frozenset when the schema allows several (Optional[str] is anyOf string, null), None when it does not say."""
+    t = _schema_types(s, root)
+    return None if not t else next(iter(t)) if len(t) == 1 else frozenset(t)
 
 
 def _coerce_param(v, typ):
     """A non-string parameter's text -> its value. JSON first; then what the model writes instead (Python's True / False /
     None, single-quoted lists and dicts, "3.0" for an integer) when the schema says which type it wants, as the
     reference Qwen parsers do. Anything else stays the text it was."""
+    if isinstance(typ, frozenset):
+        # Several types: the JSON value when it is one of them, else the text when that may be a string ("123" and "1.10" for an
+        # optional string came out as numbers). A string is written as it is, so one in quotes keeps them.
+        try:
+            r = json.loads(v)
+            if not isinstance(r, str) and (_json_type(r) in typ or _json_type(r) == "integer" and "number" in typ):
+                return r
+        except ValueError:
+            if "null" in typ and v.strip() == "None":
+                return None
+        if "string" in typ:
+            return v
+        return next((r for r in (_coerce_param(v, t) for t in sorted(typ)) if not isinstance(r, str)), v)
     try:
         r = json.loads(v)
         return int(r) if typ == "integer" and isinstance(r, float) and math.isfinite(r) and r == int(r) else r  # "3.0" for an integer
