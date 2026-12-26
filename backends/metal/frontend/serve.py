@@ -4245,7 +4245,8 @@ async def structured_chat(body):
     plain = {k: v for k, v in body.items() if k not in ("response_format", "stream", "stream_options", "_grammar")}
     # strict: true -> constrained decoding in the engine (src/core/grammar.h), validated afterwards all the same (the grammar
     # loosens anyOf/oneOf, numeric bounds, uniqueItems...); "constrained" in the request overrides either way.
-    constrained = spec is not None and bool(policy.get("constrained", spec["strict"]))
+    # An engine without a grammar (PROFILE.no_grammar) is asked, checked and asked again, as for a schema that is not strict.
+    constrained = spec is not None and bool(policy.get("constrained", spec["strict"] and not getattr(globals().get("PROFILE"), "no_grammar", False)))
     if constrained:
         plain["_grammar"] = spec["schema"]
     if spec is None:  # {"type": "text"}

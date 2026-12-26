@@ -34,6 +34,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   `"type": "string"` was taken as a string, so an `Optional[str]` (`anyOf` string or null), a type list, an `enum` of strings or a
   `$ref` got its text parsed as JSON: "123" arrived as 123, "1.10" as 1.1, a JSON text as an object. The value is now one of the
   types the schema allows, and stays text when that may be a string. Parameters with one plain type are unchanged.
+- **NemoChonk refused strict JSON schemas** (HTTP 400, "not supported by nc_server yet"): `response_format` `json_schema` with
+  `strict: true` now takes the instruct, validate and retry path of schemas that are not strict. `json_constrained` in the reply says
+  that decoding was not constrained, and `"constrained": true` still gets the error.
 
 ## [0.8.2] - 2026-12-24
 

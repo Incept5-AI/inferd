@@ -68,6 +68,7 @@ class NemoChonk:
     name = "nemochonk"
     seg = "[INST]"   # serve.py cuts a prompt into turns before each of these, for its token cache and the ids of earlier replies
     head_max = 4096  # a turn opens before the user's text here ([INST] text [/INST] reply), so a reply's head is as long as that text
+    no_grammar = True  # nc_server cannot constrain a reply: serve.py validates a strict schema's answer and asks again instead
 
     @staticmethod
     def force(fn=None):
