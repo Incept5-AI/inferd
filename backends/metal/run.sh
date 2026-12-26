@@ -1000,7 +1000,7 @@ elif [[ ${1:-} == start ]]; then
              BRNAME="NemoChonk Nano 95B-A7B" BRMIN=96
              (( NC_FLASH )) && BRNAME="NemoChonk-Flash 422B-A24B (a 512 GB Mac Studio)" BRMIN=512
              (( NC_FIT )) || [[ ${INFERD_OVER_BUDGET:-0} == 1 ]] ||
-               need "${BRNAME%% (*} $RUNNING x $MAXCTX needs about $NC_EST GiB (weights, KV, state, the vision tower) of this Mac's $NC_BUDGET GiB Metal budget: lower --agents or --context (--over-budget starts it anyway)"
+               need "${BRNAME%% \(*} $RUNNING x $MAXCTX needs about $NC_EST GiB (weights, KV, state, the vision tower) of this Mac's $NC_BUDGET GiB Metal budget: lower --agents or --context (--over-budget starts it anyway)"
              SIZING="$SIZING, ${NC_EST} of $NC_BUDGET GiB estimated$( (( NC_MTP )) && print -r -- ', MTP head drafting (depth 1)')" ;;
     esac
     # EXL3 packs (Mia 1214: ~192 GiB resident, Engram from DS_ENGRAM_FP8 on disk) and DS_X3_EXPERTS (a pack's experts

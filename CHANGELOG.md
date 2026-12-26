@@ -16,6 +16,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 ### Fixed
 - **`nc_server` could crash on its first request** (Mac): the `NC_HEAT` thread looked its kernel up in the pipeline maps, which have no
   lock, while the first steps were filling them. It now gets the pipeline before the thread starts.
+- `run.sh` for NemoChonk sizes that do not fit the GPU budget stopped with `bad pattern:  (*` instead of saying how much is needed and
+  what to lower.
 
 ## [0.8.2] - 2026-12-24
 
