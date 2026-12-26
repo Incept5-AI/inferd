@@ -96,11 +96,19 @@ int main(int argc, char** argv) {
     NSString* exe = [[NSBundle mainBundle] executablePath];
     Gpu g(std::string([[exe stringByDeletingLastPathComponent] UTF8String]) + "/inkling.metallib");
     double t0 = now();
-    Checkpoint ck(argv[1]);
+    const std::string fv51_path = fv51::find_weights(argv[1]);
+    std::unique_ptr<Checkpoint> ck_ptr;
+    std::unique_ptr<fv51::Pack> pk_ptr;
+    if (!fv51_path.empty()) {
+      fprintf(stderr, "ink_server: loading FV51MAC1 container %s (native packed MoE experts)\n", fv51_path.c_str());
+      pk_ptr = std::make_unique<fv51::Pack>(fv51_path);
+    } else {
+      ck_ptr = std::make_unique<Checkpoint>(argv[1]);
+    }
     const int cap = (max_ctx + 255) / 256 * 256;
     const char* dflash_dir = knob::raw(KN::INK_DFLASH);
     const bool dflash = dflash_dir && *dflash_dir;
-    const bool dspark = dflash || knob::on(KN::INK_DSPARK, false);  // dspark: drafted rounds on (either drafter)
+    const bool dspark = dflash || (ck_ptr && knob::on(KN::INK_DSPARK, false));  // dspark: drafted rounds on (either drafter)
     const bool spec_sampled = knob::on(KN::INK_SPEC_SAMPLED, false);
     const int KM = std::min(7, knob::i(KN::INK_DSPARK_K, 7));
     // Rows kept free at the context end (srv::at_context_end): a drafted round writes up to KM rows past the next token;
@@ -141,7 +149,10 @@ int main(int argc, char** argv) {
     // 256-row step the rings held 288 rows, so every follow-up after a 512-token reply re-prefilled its whole context
     // (M6 quick64 8 x 8k: first token 17-35 s from round 2).
     const int ring_reply = knob::i(KN::INK_RING_REPLY, 1024);
-    Inkling m(g, ck, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows, ring_reply + 16);
+    std::unique_ptr<Inkling> m_ptr = pk_ptr
+        ? std::make_unique<Inkling>(g, *pk_ptr, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows, ring_reply + 16)
+        : std::make_unique<Inkling>(g, *ck_ptr, pf_rows + max_running + spec_rows, max_running, nslot, cap, max_running + spec_rows, ring_reply + 16);
+    Inkling& m = *m_ptr;
     if (trace_exp) m.idx_dump = m.c.scratch((size_t)m.cfg.napps() * (pf_rows + max_running + spec_rows) * m.cfg.K * 4);
     std::unique_ptr<InkDrafter> dr;
     if (dflash) {
@@ -150,9 +161,9 @@ int main(int argc, char** argv) {
       d->load(dck);
       d->attach();
       dr.reset(d);
-    } else if (dspark) {
+    } else if (dspark && ck_ptr) {
       auto* d = new InkDraft(m, max_running);
-      d->load(ck);
+      d->load(*ck_ptr);
       d->attach();
       dr.reset(d);
     }

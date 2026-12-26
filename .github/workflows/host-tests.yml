@@ -32,7 +32,8 @@ jobs:
           clang++ -std=c++20 -O1 $SAN -Isrc tools/json_test.cc -o build/json_test
           clang++ -std=c++20 -O1 $SAN -Isrc tools/spill_test.cc -o build/spill_test
           clang++ -std=c++20 -O1 $SAN -ffp-contract=off -Isrc tools/gguf_fuzz_test.cc -o build/gguf_fuzz_test
-          ./build/grammar_test && ./build/json_test && ./build/spill_test && ./build/gguf_fuzz_test 1000
+          clang++ -std=c++20 -O1 $SAN -ffp-contract=off -Isrc tools/fv51_test.cc -o build/fv51_test
+          ./build/grammar_test && ./build/json_test && ./build/spill_test && ./build/gguf_fuzz_test 1000 && ./build/fv51_test 400
       - name: Front-end tests
         working-directory: backends/metal/frontend
         run: |

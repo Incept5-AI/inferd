@@ -122,6 +122,7 @@ clang++ -std=c++20 -O2 -Isrc tools/convert_check.cc -o build/convert_check  # ho
 clang++ -std=c++20 -O2 -Isrc tools/basalt_check.cc -o build/basalt_check  # host-only: a Basalt pack through the reader vs Qwen bf16 (lane basalt)
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_test.cc -o build/gguf_test  # host-only: src/formats/gguf.h (tools/gguf_test.py: dequantisation == gguf-py on a real file)
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_fuzz_test.cc -o build/gguf_fuzz_test  # host-only: the GGUF reader on malformed files (GGUF-THREATS.md; CI runs it under ASan + UBSan)
+clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/fv51_test.cc -o build/fv51_test  # host-only: the FV51MAC1 reader (src/formats/fv51.h) on valid, truncated and corrupted synthetic files
 clang++ -std=c++20 -O2 -ffp-contract=off -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface -Isrc tools/gguf_gg_test.mm -o build/gguf_gg_test  # GPU, no model: GGUF_NATIVE kernels vs the host dequantiser
 clang++ -std=c++20 -O2 -ffp-contract=off -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface -Isrc tools/nvfp4_test.mm -o build/nvfp4_test  # GPU, no model (or a checkpoint): NVFP4 native experts vs fp64
 clang++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/gguf_map_check.cc -o build/gguf_map_check  # host-only: the qwen35 GGUF map vs an MLX bf16 checkpoint
@@ -155,7 +156,9 @@ xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/model/inkling_head.m
 xcrun metal -std=metal4.0 -O3 -I third_party/mlx -c kernels/model/inkling_tu.metal -o build/inkling_tu.air
 # INK_DFLASH (Inkling's DFlash2 draft model): the DFlash2 draft's few bf16 helpers, and spec.metal (built above, unchanged) for its layers
 xcrun metal -std=metal4.0 -O3 "${EXACT[@]}" -c kernels/model/inkling_dflash.metal -o build/inkling_dflash.air
-xcrun metallib build/inkling.air build/inkling_head.air build/inkling_gqmv.air build/inkling_dspark.air build/mlx_gemm.air build/mlx_fpq.air build/mlx_fpq_nax.air build/moe.air build/inkling_tu.air build/inkling_dflash.air build/spec.air -o build/inkling.metallib
+xcrun metal -std=metal4.0 -O3 -c kernels/model/inkling_fv51.metal -o build/inkling_fv51.air
+xcrun metal -std=metal4.0 -O3 -c kernels/model/inkling_fv51_lin.metal -o build/inkling_fv51_lin.air
+xcrun metallib build/inkling.air build/inkling_head.air build/inkling_gqmv.air build/inkling_dspark.air build/mlx_gemm.air build/mlx_fpq.air build/mlx_fpq_nax.air build/moe.air build/inkling_tu.air build/inkling_dflash.air build/inkling_fv51.air build/inkling_fv51_lin.air build/spec.air -o build/inkling.metallib
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/ink_test.mm -o build/ink_test
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/ink_server.mm -o build/ink_server
 # NemoChonk Nano 95B-A7B (0.8.0, lane nemochonk): its own metallib (nemochonk kernels without fast math + MLX's NAX bf16

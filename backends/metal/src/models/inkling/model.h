@@ -31,6 +31,7 @@
 #include "../../ops/base.h"
 #include "../../ops/linear.h"  // MlxGemmParams
 #include "../../core/config.h"
+#include "../../formats/fv51.h"
 #include "../../ops/ogq.h"
 #include "args.h"
 
@@ -78,6 +79,19 @@ struct Inkling {
   int max_tokens, max_seqs, n_slots, max_ctx, ring_cap, max_out;
 
   struct Experts { BufRef w, s, gs; int N = 0, K = 0; bool fp4 = true; };
+  struct Fv51Experts { BufRef pay, al, meta, Q, sg; bool on = false; };
+  struct Fv51Attn {
+    BufRef q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, k_pay, k_sc, v_pay, v_sc, o_pay, o_sc;
+    BufRef Q_a, sg_a, Q_o, sg_o, eora_qA, eora_qB, eora_oA, eora_oB, sink, kwp, vwp;
+    int k_bits = 4, v_bits = 4, ndyn = 0;
+    bool on = false;
+  };
+  struct Fv51Head {
+    BufRef t0_w, t1_pay, t1_sc, t2_pay, t2_sc, t3_pay, t3_al, Q, sg, perm, cb_vocab;
+    std::vector<uint32_t> h_inv_perm;
+    int n4 = 0, n3 = 0, nt = 0, n0 = 0;
+    bool on = false;
+  };
   struct Gate { BufRef down, forget, gain; };
   struct Layer {
     bool global = false, loop = false;
@@ -88,11 +102,15 @@ struct Inkling {
     BufRef qscale, rscale, relproj, projT, kconv, vconv, aconv, mconv;  // convs f32; projT f32 [rel_extent][Dr]
     BufRef router, rbias;
     Experts w13, w2;
+    Fv51Experts fv_gu, fv_dn;
+    Fv51Attn fv_attn;
     Gate gq, gk, gv, gm;
     struct Q8 { BufRef q, s; } Wq8, Wk8, Wv8, Wo8;  // INK_W8 & 1: 8-bit copies (INK_W8=2 is in the `fast` preset; 3 is an opt-in)
   };
   std::vector<Layer> L;
   BufRef embed, embed_norm, final_norm, final_q, unembed, msgq;  // msgq f32 [nloop][4][D]
+  Fv51Head fv_head;
+  BufRef fv_cb_exp, fv_xrot, fv_xrot_k, fv_xrot_v, fv_orot, fv_hrot, fv_eora_tmp, fv_tiles, fv_ntiles;  // native FV51MAC1 scratch
   // INK_W8 (an approximation, off in `exact`; the `fast` preset's Inkling option): 1 = 8-bit copies of the attention
   // projections for steps of <= 8 rows (decode and verify; prefill keeps the bf16 GEMM), 2 = an 8-bit head (`fast`),
   // 3 = both (a named opt-in: D10 fails on the median).
@@ -146,6 +164,17 @@ struct Inkling {
     ring_cap = (cfg.window - 1 + std::max(max_tokens, ring_rows) + 31) / 32 * 32;
     cfg_root = ck.config;
     load(ck);
+    load_w8();
+    alloc_caches();
+    alloc_scratch();
+  }
+  Inkling(Gpu& g, const fv51::Pack& pk, int max_tokens, int max_seqs, int n_slots, int max_ctx, int max_out = 0, int ring_rows = 0)
+      : g(g), c(g, max_tokens), cfg(pk.config), max_tokens(max_tokens), max_seqs(max_seqs), n_slots(n_slots),
+        max_ctx((max_ctx + 31) / 32 * 32), max_out(std::max(max_out, max_seqs)) {
+    ring_cap = (cfg.window - 1 + std::max(max_tokens, ring_rows) + 31) / 32 * 32;
+    cfg_root = pk.config;
+    check_fv51_dims(pk.dims);
+    load_fv51(pk);
     load_w8();
     alloc_caches();
     alloc_scratch();
@@ -268,6 +297,285 @@ struct Inkling {
       }
     }
   }
+  // FV51MAC1 (src/formats/fv51.h): fv51::Pack has validated the config and every size and index below before this
+  // runs; the accessors check the sizes again. InkConfig must read the header's config as Pack's Dims did.
+  void check_fv51_dims(const fv51::Dims& d) const {
+    const bool same = cfg.D == d.D && cfg.L == d.L && cfg.H == d.H && cfg.Hkv == d.Hkv && cfg.Dh == d.Dh && cfg.V == d.V &&
+                      cfg.Vu == d.Vu && cfg.Dr == d.Dr && cfg.rel_extent == d.rel_extent && cfg.window == d.window &&
+                      cfg.E == d.E && cfg.K == d.K && cfg.I == d.I && cfg.conv == d.conv && cfg.core_start == d.core_start &&
+                      cfg.core_end == d.core_end && cfg.passes == d.passes && cfg.rank == d.rank && cfg.block == d.block &&
+                      cfg.global == d.global;
+    if (!same) { fprintf(stderr, "fv51: the config reads differently as InkConfig and as fv51::Dims (refusing the file)\n"); exit(1); }
+  }
+  // Raw tensor bytes (as stored) into a GPU buffer; `need` = the bytes the kernels read.
+  BufRef fv_f32(const fv51::Pack& pk, const std::string& n, size_t need) {
+    const uint8_t* src = pk.bytes(n, need);
+    const size_t nb = pk.info(n).nbytes;
+    BufRef b = c.alloc(nb);
+    memcpy(b.ptr<void>(), src, nb);
+    return b;
+  }
+  // `count` f32 ("<f4") or f16 values -> bf16.
+  BufRef fv_b16(const fv51::Pack& pk, const std::string& n, size_t count) {
+    BufRef b = c.alloc(count * 2);
+    uint16_t* dst = b.ptr<uint16_t>();
+    if (pk.elem_bytes(n) == 4) {
+      const std::vector<float> src = pk.vec<float>(n, count);
+      for (size_t i = 0; i < count; i++) dst[i] = fv51::f32_to_bf16(src[i]);
+    } else {
+      const std::vector<uint16_t> src = pk.vec<uint16_t>(n, count);
+      for (size_t i = 0; i < count; i++) dst[i] = fv51::f32_to_bf16(fv51::f16_to_f32(src[i]));
+    }
+    return b;
+  }
+  Gate fv_gate(const fv51::Pack& pk, const std::string& p) {
+    const size_t D = cfg.D, r = cfg.rank;
+    return {fv_b16(pk, p + ".down_proj.weight", r * 2 * D), fv_b16(pk, p + ".forget_gate_proj.weight", D * r),
+            fv_b16(pk, p + ".message_gate_proj.weight", D * r)};
+  }
+  void load_fv51(const fv51::Pack& pk) {
+    const int D = cfg.D, V = cfg.V, Vu = cfg.Vu, E = cfg.E, I = cfg.I;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
+    // 1. Embeddings [V, D] bf16 (zero-padded for rows >= Vu)
+    embed = c.alloc((size_t)V * D * 2);
+    memset(embed.ptr<void>(), 0, (size_t)V * D * 2);
+    {
+      // Per-token tier and row: Pack checked tier <= 3 and row < that tier's row count (rows sized from nbytes).
+      const auto rows = [&](const char* n, size_t row_bytes) { return pk.info(n).nbytes / row_bytes; };
+      const std::vector<uint8_t> tierv = pk.vec<uint8_t>("embed.tier_of_tok", Vu);
+      const std::vector<uint32_t> rowv = pk.vec<uint32_t>("embed.row_of_tok", Vu);
+      const std::vector<float> t0v = pk.vec<float>("embed.t0_w", rows("embed.t0_w", (size_t)D * 4) * D);
+      const uint8_t* q4_q = pk.bytes("embed.q4_q", 0);
+      const std::vector<uint16_t> q4v = pk.vec<uint16_t>("embed.q4_sc", rows("embed.q4_sc", 2));
+      const uint8_t* q3_q = pk.bytes("embed.q3_q", 0);
+      const std::vector<uint16_t> q3v = pk.vec<uint16_t>("embed.q3_sc", rows("embed.q3_sc", 2));
+      const uint8_t* tail_p = pk.bytes("embed.tail_p", 0);
+      const std::vector<uint16_t> alv = pk.vec<uint16_t>("embed.tail_al", rows("embed.tail_al", 2));
+      const std::vector<float> Qv = pk.vec<float>("embed.Q", 81), sgv = pk.vec<float>("embed.sg", D);
+      const uint8_t* tier = tierv.data();
+      const uint32_t* row_of = rowv.data();
+      const float* t0_w = t0v.data();
+      const uint16_t *q4_sc = q4v.data(), *q3_sc = q3v.data(), *tail_al = alv.data();
+      const float *Q = Qv.data(), *sg = sgv.data();
+      const float* cb = pk.cb_vocab.data();
+      const int tail_r = pk.embed_tail_r;
+      const int stream_bytes = 18 * tail_r;
+      const int pad = (tail_r + 15) / tail_r;
+      const uint32_t mask = (1u << tail_r) - 1u;
+      uint16_t* edst = embed.ptr<uint16_t>();
+      dispatch_apply((size_t)Vu, q, ^(size_t tok) {
+        uint8_t t = tier[tok];
+        uint32_t row = row_of[tok];
+        uint16_t* out = edst + tok * D;
+        if (t == 3) {
+          const float* s = t0_w + (size_t)row * D;
+          for (int i = 0; i < D; i++) out[i] = fv51::f32_to_bf16(s[i]);
+          return;
+        }
+        float tmp[2304], unrot[2304];
+        if (t == 0) {
+          const uint8_t* pq = q4_q + (size_t)row * (D / 2);
+          const uint16_t* ps = q4_sc + (size_t)row * (D / 128);
+          for (int g = 0; g < D / 128; g++) {
+            float sc = fv51::f16_to_f32(ps[g]);
+            for (int i = 0; i < 64; i++) {
+              uint8_t b = pq[g * 64 + i];
+              tmp[g * 128 + 2 * i + 0] = fv51::kNF4[b & 0xFu] * sc;
+              tmp[g * 128 + 2 * i + 1] = fv51::kNF4[(b >> 4) & 0xFu] * sc;
+            }
+          }
+        } else if (t == 1) {
+          const uint8_t* pq = q3_q + (size_t)row * (D * 3 / 8);
+          const uint16_t* ps = q3_sc + (size_t)row * (D / 128);
+          for (int g = 0; g < D / 128; g++) {
+            float sc = fv51::f16_to_f32(ps[g]);
+            const uint8_t* pg = pq + g * 48;
+            for (int c3 = 0; c3 < 16; c3++) {
+              uint32_t v24 = (uint32_t)pg[c3 * 3] | ((uint32_t)pg[c3 * 3 + 1] << 8) | ((uint32_t)pg[c3 * 3 + 2] << 16);
+              for (int k = 0; k < 8; k++) tmp[g * 128 + c3 * 8 + k] = fv51::kNF3[(v24 >> (3 * k)) & 7u] * sc;
+            }
+          }
+        } else {
+          const float al = fv51::f16_to_f32(tail_al[row]);
+          const uint8_t* pr = tail_p + (size_t)row * 4 * stream_bytes;
+          uint8_t sym[144 + 4];
+          for (int s = 0; s < 4; s++) {
+            const uint8_t* sb = pr + s * stream_bytes;
+            for (int g = 0; g < 18; g++) {
+              uint64_t val = 0;
+              for (int b = 0; b < tail_r; b++) val = (val << 8) | sb[g * tail_r + b];
+              for (int k = 0; k < 8; k++) sym[pad + g * 8 + k] = (uint8_t)((val >> ((7 - k) * tail_r)) & mask);
+            }
+            for (int j = 0; j < pad; j++) sym[j] = sym[144 + j];
+            float* dst_s = tmp + s * 576;
+            for (int step = 0; step < 144; step++) {
+              uint32_t st = 0;
+              for (int j = 1; j <= pad; j++) st = (st << tail_r) | sym[step + j];
+              const float* cv = cb + (st & 0xFFFFu) * 4;
+              dst_s[step * 4 + 0] = cv[0] * al;
+              dst_s[step * 4 + 1] = cv[1] * al;
+              dst_s[step * 4 + 2] = cv[2] * al;
+              dst_s[step * 4 + 3] = cv[3] * al;
+            }
+          }
+        }
+        fv51::unrot_row(tmp, unrot, 9, 256, Q, sg);
+        for (int i = 0; i < D; i++) out[i] = fv51::f32_to_bf16(unrot[i]);
+      });
+    }
+
+    // 2. Native packed 4-tier LM Head (~158 MB vs 921 MB bf16)
+    {
+      fv_head.on = true;
+      fv_head.n4 = pk.head_n4; fv_head.n3 = pk.head_n3; fv_head.nt = pk.head_nt; fv_head.n0 = pk.head_n0;
+      const size_t n4 = pk.head_n4, n3 = pk.head_n3, nt = pk.head_nt, n0 = pk.head_n0;
+      fv_head.t0_w = fv_f32(pk, "head.t0_w", n0 * D * 2);
+      fv_head.t1_pay = fv_f32(pk, "head.t1_pay", fv51::Pack::nf4_pay(n4, D));
+      fv_head.t1_sc = fv_f32(pk, "head.t1_sc", fv51::Pack::nf4_sc(n4, D));
+      fv_head.t2_pay = fv_f32(pk, "head.t2_pay", n3 * D * 3 / 8);
+      fv_head.t2_sc = fv_f32(pk, "head.t2_sc", n3 * (D / 128) * 2);
+      fv_head.t3_pay = fv_f32(pk, "head.t3_pay", nt / 32 * 4 * 9 * 512);
+      fv_head.t3_al = fv_f32(pk, "head.t3_al", nt * 2);
+      fv_head.Q = fv_f32(pk, "head.Q", 81 * 4);
+      fv_head.sg = fv_f32(pk, "head.sg", (size_t)D * 4);
+      fv_head.h_inv_perm = pk.vec<uint32_t>("head.inv_perm", Vu);  // a permutation of [0, Vu) (Pack checked)
+      const uint32_t* inv_perm = fv_head.h_inv_perm.data();
+      fv_head.perm = c.alloc((size_t)Vu * 4);
+      uint32_t* perm = fv_head.perm.ptr<uint32_t>();
+      for (int tok = 0; tok < Vu; tok++) perm[inv_perm[tok]] = (uint32_t)tok;
+      fv_head.cb_vocab = c.alloc(65536 * 4 * 2);
+      __fp16* cbv = fv_head.cb_vocab.ptr<__fp16>();
+      for (size_t i = 0; i < 65536 * 4; i++) cbv[i] = (__fp16)pk.cb_vocab[i];
+    }
+
+    // 3. Global side tensors
+    embed_norm = fv_b16(pk, "side.embed_tokens.embed_norm.weight", D);
+    final_norm = fv_b16(pk, "side.norm.weight", D);
+    final_q = fv_f32(pk, "side.final_input.query", (size_t)D * 4);
+    msgq = fv_f32(pk, "side.message_input.query", (size_t)cfg.nloop() * 4 * D * 4);  // already [nloop, 4, D] f32
+
+    // 4. Layers
+    const std::vector<float> rbias_v = pk.vec<float>("router_bias", (size_t)cfg.L * E);
+    const float* all_rbias = rbias_v.data();
+    // Shared 128 KB exp_cb128k (pre-scaled by 8/9) for native FV51MAC1 MoE kernels (4x smaller cache footprint)
+    fv_cb_exp = c.alloc(16384 * 4 * 2);
+    {
+      const std::vector<uint16_t> srcv = pk.vec<uint16_t>("exp_cb128k", 16384 * 4);
+      const uint16_t* src = srcv.data();
+      __fp16* dst = fv_cb_exp.ptr<__fp16>();
+      for (size_t i = 0; i < 16384 * 4; i++) dst[i] = (__fp16)(fv51::f16_to_f32(src[i]) * (32.f / 36.f));
+    }
+    L.resize(cfg.L);
+    for (int l = 0; l < cfg.L; l++) {
+      Layer& y = L[l];
+      const std::string Lx = fv51::Pack::layer_tag(l);
+      const std::string sp = "side.layers." + std::to_string(l) + ".";
+      y.global = cfg.global[l];
+      y.loop = l >= cfg.core_start && l < cfg.core_end;
+
+      if (l > 0) y.attn_q = fv_f32(pk, sp + "attention_input.query", (size_t)(y.global ? 3 : 1) * D * 4);
+      y.mlp_q = fv_f32(pk, sp + "mlp_input.query", (size_t)D * 4);
+      if (y.global) {
+        y.q_norm = fv_b16(pk, sp + "q_input_layernorm.weight", D);
+        y.k_norm = fv_b16(pk, sp + "k_input_layernorm.weight", D);
+        y.v_norm = fv_b16(pk, sp + "v_input_layernorm.weight", D);
+      } else {
+        y.in_norm = fv_b16(pk, sp + "input_layernorm.weight", D);
+      }
+      y.post_norm = fv_b16(pk, sp + "post_attention_layernorm.weight", D);
+
+      // Native packed FV51MAC1 attention projections (~15 MB/layer vs ~50 MB bf16)
+      const int nq_q = cfg.H * cfg.Dh, nq_rel = cfg.H * cfg.Dr, nq_sink = cfg.H;
+      const int nkv = cfg.Hkv * cfg.Dh;
+      const int ndyn = y.global ? (int)pk.dim0(sp + "self_attn.k_proj.sconv.weight_proj.weight") : 0;  // 1..32 (Pack checked)
+      y.nq = nq_q + nq_q + nq_rel + nq_sink;
+      y.nk = nkv + ndyn;
+      y.fv_attn.on = true;
+      y.fv_attn.ndyn = ndyn;
+      using P = fv51::Pack;
+      const size_t Dz = D, qz = (size_t)nq_q, kvz = nkv, rz = 32;  // EoRA rank 32 (Pack's kEoraRank)
+      y.fv_attn.Q_a = fv_f32(pk, Lx + ".Q.attn_in", 81 * 4);
+      y.fv_attn.sg_a = fv_f32(pk, Lx + ".sg.attn_in", Dz * 4);
+      y.fv_attn.Q_o = fv_f32(pk, Lx + ".Q.o_in", 9 * 4);
+      y.fv_attn.sg_o = fv_f32(pk, Lx + ".sg.o_in", qz * 4);
+      {
+        auto itk = pk.attn_bits.find(Lx + ".k"); if (itk != pk.attn_bits.end()) y.fv_attn.k_bits = itk->second;
+        auto itv = pk.attn_bits.find(Lx + ".v"); if (itv != pk.attn_bits.end()) y.fv_attn.v_bits = itv->second;
+      }
+      const size_t kpay = y.fv_attn.k_bits == 5 ? P::nf5_pay(kvz, Dz) : P::nf4_pay(kvz, Dz);
+      const size_t ksc = y.fv_attn.k_bits == 5 ? P::nf5_sc(kvz, Dz) : P::nf4_sc(kvz, Dz);
+      const size_t vpay = y.fv_attn.v_bits == 5 ? P::nf5_pay(kvz, Dz) : P::nf4_pay(kvz, Dz);
+      const size_t vsc = y.fv_attn.v_bits == 5 ? P::nf5_sc(kvz, Dz) : P::nf4_sc(kvz, Dz);
+      const size_t relz = (size_t)cfg.H * cfg.Dr;
+      y.fv_attn.q_pay = fv_f32(pk, Lx + ".attn.q.pay", P::nf4_pay(qz, Dz));     y.fv_attn.q_sc = fv_f32(pk, Lx + ".attn.q.sc", P::nf4_sc(qz, Dz));
+      y.fv_attn.og_pay = fv_f32(pk, Lx + ".attn.og.pay", P::nf4_pay(qz, Dz));   y.fv_attn.og_sc = fv_f32(pk, Lx + ".attn.og.sc", P::nf4_sc(qz, Dz));
+      y.fv_attn.rel_pay = fv_f32(pk, Lx + ".attn.rel.pay", P::nf4_pay(relz, Dz)); y.fv_attn.rel_sc = fv_f32(pk, Lx + ".attn.rel.sc", P::nf4_sc(relz, Dz));
+      y.fv_attn.k_pay = fv_f32(pk, Lx + ".attn.k.pay", kpay);                   y.fv_attn.k_sc = fv_f32(pk, Lx + ".attn.k.sc", ksc);
+      y.fv_attn.v_pay = fv_f32(pk, Lx + ".attn.v.pay", vpay);                   y.fv_attn.v_sc = fv_f32(pk, Lx + ".attn.v.sc", vsc);
+      y.fv_attn.o_pay = fv_f32(pk, Lx + ".attn.o.pay", P::nf4_pay(Dz, qz));     y.fv_attn.o_sc = fv_f32(pk, Lx + ".attn.o.sc", P::nf4_sc(Dz, qz));
+      if (pk.has(Lx + ".attn.q.eora_A")) {
+        y.fv_attn.eora_qA = fv_f32(pk, Lx + ".attn.q.eora_A", qz * rz * 2);
+        y.fv_attn.eora_qB = fv_f32(pk, Lx + ".attn.q.eora_B", rz * Dz * 2);
+      }
+      if (pk.has(Lx + ".attn.o.eora_A")) {
+        y.fv_attn.eora_oA = fv_f32(pk, Lx + ".attn.o.eora_A", Dz * rz * 2);
+        y.fv_attn.eora_oB = fv_f32(pk, Lx + ".attn.o.eora_B", rz * qz * 2);
+      }
+      y.fv_attn.sink = fv_b16(pk, sp + "self_attn.sink_proj.weight", (size_t)cfg.H * Dz);
+      const size_t convz = (size_t)cfg.conv * kvz * 4;
+      if (y.global) {
+        y.fv_attn.kwp = fv_b16(pk, sp + "self_attn.k_proj.sconv.weight_proj.weight", (size_t)ndyn * Dz);
+        y.fv_attn.vwp = fv_b16(pk, sp + "self_attn.v_proj.sconv.weight_proj.weight", (size_t)ndyn * Dz);
+        y.kconv = fv_f32(pk, sp + "self_attn.k_proj.sconv.static_weight", convz);
+        y.vconv = fv_f32(pk, sp + "self_attn.v_proj.sconv.static_weight", convz);
+      } else {
+        y.kconv = fv_f32(pk, sp + "self_attn.k_proj.sconv.conv1d.weight", convz);
+        y.vconv = fv_f32(pk, sp + "self_attn.v_proj.sconv.conv1d.weight", convz);
+      }
+
+      y.qscale = fv_b16(pk, sp + "self_attn.q_proj.norm.scale", qz);
+      y.rscale = fv_b16(pk, sp + "self_attn.relative_position_bias.norm.scale", relz);
+      y.relproj = fv_b16(pk, sp + "self_attn.relative_position_bias.proj", (size_t)cfg.Dr * cfg.rel_extent);
+      {
+        const std::vector<float> pjv = pk.vec<float>(sp + "self_attn.relative_position_bias.proj", (size_t)cfg.Dr * cfg.rel_extent);
+        const float* pj = pjv.data();
+        y.projT = c.alloc((size_t)cfg.Dr * cfg.rel_extent * 4);
+        float* t = y.projT.ptr<float>();
+        for (int j = 0; j < cfg.Dr; j++)
+          for (int d = 0; d < cfg.rel_extent; d++) t[(size_t)d * cfg.Dr + j] = pj[(size_t)j * cfg.rel_extent + d];
+      }
+      y.aconv = fv_f32(pk, sp + "post_attention_convolution.conv1d.weight", Dz * cfg.conv * 4);
+      y.mconv = fv_f32(pk, sp + "post_mlp_convolution.conv1d.weight", Dz * cfg.conv * 4);
+      y.router = fv_b16(pk, sp + "mlp.gate.weight", (size_t)E * Dz);
+      y.rbias = c.alloc((size_t)E * 4);
+      memcpy(y.rbias.ptr<void>(), all_rbias + (size_t)l * E, (size_t)E * 4);
+
+      // Native FV51MAC1 sub-2-bit MoE experts (~3.49 GB total across all 24 layers; zero dequantization blowup)
+      // Pack checked every expert's bit widths (4..8) and that its payload lies inside gu_pay / dn_pay.
+      BufRef meta_buf = fv_f32(pk, Lx + ".moe.meta", (size_t)E * 16);
+      y.fv_gu.on = true;
+      y.fv_gu.pay = fv_f32(pk, Lx + ".moe.gu_pay", 0);
+      y.fv_gu.al = fv_f32(pk, Lx + ".moe.gu_al", (size_t)E * 2 * I * 2);
+      y.fv_gu.meta = meta_buf;
+      y.fv_gu.Q = fv_f32(pk, Lx + ".Q.gu", 81 * 4);
+      y.fv_gu.sg = fv_f32(pk, Lx + ".sg.gu", Dz * 4);
+
+      y.fv_dn.on = true;
+      y.fv_dn.pay = fv_f32(pk, Lx + ".moe.dn_pay", 0);
+      y.fv_dn.al = fv_f32(pk, Lx + ".moe.dn_al", (size_t)E * Dz * 2);
+      y.fv_dn.meta = meta_buf;
+      y.fv_dn.Q = fv_f32(pk, Lx + ".Q.dn", 81 * 4);
+      y.fv_dn.sg = fv_f32(pk, Lx + ".sg.dn", (size_t)I * 4);
+
+      if (y.loop) {
+        y.gq = fv_gate(pk, sp + "q_message_gate");
+        y.gk = fv_gate(pk, sp + "k_message_gate");
+        y.gv = fv_gate(pk, sp + "v_message_gate");
+        y.gm = fv_gate(pk, sp + "mlp_message_gate");
+      }
+    }
+  }
   Layer::Q8 quant8(const BufRef& W, int N, int K) {
     Layer::Q8 o{c.alloc((size_t)N * K), c.alloc((size_t)N * (K / 64) * 2)};
     const uint16_t* w = W.ptr<uint16_t>();
@@ -291,8 +599,80 @@ struct Inkling {
     });
     return o;
   }
+  // Decode a single unembed row from packed fv_head (for DFlash2's 16,450-row draft head).
+  void fv_decode_unembed_row(int tok, uint16_t* dst) const {
+    const int D = cfg.D;
+    const uint32_t srow = fv_head.h_inv_perm[tok];
+    const int n4 = fv_head.n4, n3 = fv_head.n3, nt = fv_head.nt;
+    if ((int)srow >= n4 + n3 + nt) {
+      const uint16_t* t0 = fv_head.t0_w.ptr<uint16_t>() + (size_t)(srow - (n4 + n3 + nt)) * D;
+      for (int i = 0; i < D; i++) dst[i] = fv51::f32_to_bf16(fv51::f16_to_f32(t0[i]));
+      return;
+    }
+    float tmp[2304], unrot[2304];
+    if ((int)srow < n4) {
+      size_t blk = srow / 32, lane = srow % 32;
+      const uint8_t* pb = fv_head.t1_pay.ptr<uint8_t>() + blk * 72 * 32 * 16;
+      const uint16_t* sb = fv_head.t1_sc.ptr<uint16_t>() + blk * 18 * 32;
+      for (int ks = 0; ks < 72; ks++) {
+        float sc = fv51::f16_to_f32(sb[(ks / 4) * 32 + lane]);
+        const uint8_t* p = pb + ((size_t)ks * 32 + lane) * 16;
+        for (int i = 0; i < 16; i++) {
+          tmp[ks * 32 + 2 * i + 0] = fv51::kNF4[p[i] & 0xFu] * sc;
+          tmp[ks * 32 + 2 * i + 1] = fv51::kNF4[(p[i] >> 4) & 0xFu] * sc;
+        }
+      }
+    } else if ((int)srow < n4 + n3) {
+      size_t r = srow - n4, blk = r / 32, lane = r % 32;
+      const uint8_t* pb = fv_head.t2_pay.ptr<uint8_t>() + blk * 18 * 1536;
+      const uint16_t* sb = fv_head.t2_sc.ptr<uint16_t>() + blk * 18 * 32;
+      for (int g = 0; g < 18; g++) {
+        float sc = fv51::f16_to_f32(sb[g * 32 + lane]);
+        const uint8_t* pg = pb + g * 1536;
+        const uint8_t* lo_a = pg + lane * 16, *lo_b = pg + 512 + lane * 16, *hi = pg + 1024 + lane * 16;
+        for (int i = 0; i < 16; i++) {
+          for (int k = 0; k < 4; k++) {
+            int idx = i * 4 + k;
+            tmp[g * 128 + idx] = fv51::kNF3[((lo_a[i] >> (2 * k)) & 3u) | (((hi[idx >> 3] >> (idx & 7)) & 1) << 2)] * sc;
+            int idx2 = 64 + idx;
+            tmp[g * 128 + idx2] = fv51::kNF3[((lo_b[i] >> (2 * k)) & 3u) | (((hi[idx2 >> 3] >> (idx2 & 7)) & 1) << 2)] * sc;
+          }
+        }
+      }
+    } else {
+      size_t r = srow - (n4 + n3), blk = r / 32, lane = r % 32;
+      const uint8_t* pb = fv_head.t3_pay.ptr<uint8_t>() + blk * 4 * 9 * 512;
+      float al = fv51::f16_to_f32(fv_head.t3_al.ptr<uint16_t>()[r]);
+      // Convert cb_vocab half4 on the fly for just this 1 row
+      const __fp16* cbv = fv_head.cb_vocab.ptr<__fp16>();
+      for (int st = 0; st < 4; st++) {
+        const uint8_t* sbuf = pb + st * 9 * 512;
+        uint32_t prev;
+        memcpy(&prev, sbuf + 8 * 512 + lane * 16 + 12, 4);
+        for (int step = 0; step < 9; step++) {
+          uint32_t w[4];
+          memcpy(w, sbuf + step * 512 + lane * 16, 16);
+          uint32_t idxs[16] = {
+              (prev << 8) | (w[0] >> 24), w[0] >> 16, w[0] >> 8, w[0],
+              (w[0] << 8) | (w[1] >> 24), w[1] >> 16, w[1] >> 8, w[1],
+              (w[1] << 8) | (w[2] >> 24), w[2] >> 16, w[2] >> 8, w[2],
+              (w[2] << 8) | (w[3] >> 24), w[3] >> 16, w[3] >> 8, w[3],
+          };
+          prev = w[3];
+          for (int k = 0; k < 16; k++) {
+            const __fp16* cv = cbv + (idxs[k] & 0xFFFFu) * 4;
+            float* td = tmp + st * 576 + (step * 16 + k) * 4;
+            td[0] = (float)cv[0] * al; td[1] = (float)cv[1] * al; td[2] = (float)cv[2] * al; td[3] = (float)cv[3] * al;
+          }
+        }
+      }
+    }
+    fv51::unrot_row(tmp, unrot, 9, 256, fv_head.Q.ptr<float>(), fv_head.sg.ptr<float>());
+    for (int i = 0; i < D; i++) dst[i] = fv51::f32_to_bf16(unrot[i]);
+  }
   void load_w8() {
     if (!w8) return;
+    if (fv_head.on) return;  // native FV51MAC1 weights are already 3-5 bit packed
     const int D = cfg.D, qcols = cfg.H * cfg.Dh;
     if (w8 & 1)
       for (auto& y : L) {
@@ -371,6 +751,12 @@ struct Inkling {
     qf = f((T + 16) * cfg.H * cfg.Dh);  // + 16 rows: ink_attn_tile reads whole 8-row tiles
     rs = f(T * cfg.H * cfg.Dr); ob = b(T * cfg.H * cfg.Dh); op = b(T * D);
     grp = i(1 + 10 * (T + cfg.E)); idx = i(R); wt = f(R); xs = b(R * D); gu = b(R * 2 * cfg.I); hh = b(R * cfg.I); ye = b(R * D);
+    if (fv_cb_exp.buf) {
+      fv_xrot = b(T * D); fv_xrot_k = b(T * D); fv_xrot_v = b(T * D);
+      fv_orot = b(T * cfg.H * cfg.Dh); fv_hrot = b(R * cfg.I);
+      fv_eora_tmp = f(T * 32);
+      fv_tiles = c.scratch((R / 16 + cfg.E + 2) * 16); fv_ntiles = c.scratch(16);
+    }
     offs = i(cfg.E + 1); offs2 = i(cfg.E + 1); perm = i(R); inv = i(R);
     if (ogq_level() > 0)  // MOE_OGQ: per part, the tile lists (w13, w2), their counts and the sorted row -> token row map
       for (int p = 0; p < 2; p++) og_t[p][0] = c.scratch(ogq_list_bytes((int)R, cfg.E)), og_t[p][1] = c.scratch(ogq_list_bytes((int)R, cfg.E)),
@@ -833,6 +1219,63 @@ struct Inkling {
                  xs = this->xs.at(p0 * D * 2), perm = this->perm.at(p0 * 4), inv = this->inv.at(p0 * 4),
                  ymoe = this->ymoe.at((size_t)r0 * D * 4), offs = part ? offs2 : this->offs;
     InkAct aa{R, I, cfg.cap_g, cfg.cap_u};
+    if (y.fv_gu.on) {
+      if (T > 16) {
+        // Mid-size concurrency (17..128: BM=16, BN=64, 10KB TG) or prefill (>128: BM=128, BN=64, 16KB TG)
+        const bool big = (T > 128);
+        struct { int R, E; } sa{R, cfg.E};
+        e.k("moe_sort").buf(0, idx).buf(1, offs).buf(2, perm).buf(3, inv).args(4, sa);
+        e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
+        e.k(big ? "fv51_mm_tiles" : "fv51_mm16_tiles").buf(0, offs).buf(1, fv_tiles).buf(2, fv_ntiles).args(3, cfg.E);
+        e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+        const int bm = big ? 128 : 16, bn = 64;
+        const int max_tiles = (R + bm - 1) / bm + std::min(cfg.E, R);
+        struct { int N, I, xdiv, direct, is_dn; } ga{2 * I, I, cfg.K, 0, 0}, da{D, I, 1, 0, 1};
+        e.k("fv51_rot2304").buf(0, xm).buf(1, y.fv_gu.Q).buf(2, y.fv_gu.sg).buf(3, fv_xrot);
+        e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+        e.k(big ? "fv51_moe_mm_gu" : "fv51_moe_mm16_gu").buf(0, y.fv_gu.pay).buf(1, y.fv_gu.al).buf(2, y.fv_gu.meta).buf(3, fv_cb_exp)
+            .buf(4, fv_xrot).buf(5, perm).buf(6, fv_tiles).buf(7, fv_ntiles).buf(8, gu).args(9, ga);
+        e.groups(MTLSizeMake((2 * I) / bn, max_tiles, 1), MTLSizeMake(32, 4, 1));
+        e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
+        e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
+        e.k("fv51_rot1152").buf(0, hh).buf(1, y.fv_dn.Q).buf(2, y.fv_dn.sg).buf(3, fv_hrot);
+        e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(128, 1, 1));
+        e.k(big ? "fv51_moe_mm_dn" : "fv51_moe_mm16_dn").buf(0, y.fv_dn.pay).buf(1, y.fv_dn.al).buf(2, y.fv_dn.meta).buf(3, fv_cb_exp)
+            .buf(4, fv_hrot).buf(5, perm).buf(6, fv_tiles).buf(7, fv_ntiles).buf(8, ye).args(9, da);
+        e.groups(MTLSizeMake(D / bn, max_tiles, 1), MTLSizeMake(32, 4, 1));
+        InkComb ca{T, D, cfg.K, 1};
+        e.k("ink_combine").buf(0, ye).buf(1, wt).buf(2, inv).buf(3, ymoe).args(4, ca);
+        e.threads(MTLSizeMake(D, T, 1), MTLSizeMake(256, 1, 1));
+        return;
+      }
+      const int direct = (T == 1) ? 1 : 0;
+      if (!direct) {
+        e.k("ink_group").buf(0, idx).buf(1, grp).args(2, R);
+        e.threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+      }
+      const int pm = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8;
+      const int ng = direct ? R : std::min(R, R / 8 + cfg.E);
+      struct { int N, I, xdiv, direct, is_dn; } ga{2 * I, I, cfg.K, direct, 0}, da{D, I, 1, direct, 1};
+      char kn[32];
+      e.k("fv51_rot2304").buf(0, xm).buf(1, y.fv_gu.Q).buf(2, y.fv_gu.sg).buf(3, fv_xrot);
+      e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+      snprintf(kn, sizeof kn, "fv51_moe_gu_p%d", pm);
+      e.k(kn).buf(0, y.fv_gu.pay).buf(1, y.fv_gu.al).buf(2, y.fv_gu.meta).buf(3, fv_cb_exp)
+          .buf(4, fv_xrot).buf(5, direct ? idx : grp).buf(6, gu).args(7, ga);
+      e.groups(MTLSizeMake((2 * I) / 32, ng, 1), MTLSizeMake(32, 4, 1));
+      e.k("ink_swiglu").buf(0, gu).buf(1, hh).args(2, aa);
+      e.threads(MTLSizeMake(I, R, 1), MTLSizeMake(256, 1, 1));
+      e.k("fv51_rot1152").buf(0, hh).buf(1, y.fv_dn.Q).buf(2, y.fv_dn.sg).buf(3, fv_hrot);
+      e.groups(MTLSizeMake(R, 1, 1), MTLSizeMake(128, 1, 1));
+      snprintf(kn, sizeof kn, "fv51_moe_dn_p%d", pm);
+      e.k(kn).buf(0, y.fv_dn.pay).buf(1, y.fv_dn.al).buf(2, y.fv_dn.meta).buf(3, fv_cb_exp)
+          .buf(4, fv_hrot).buf(5, direct ? idx : grp).buf(6, ye).args(7, da);
+      e.groups(MTLSizeMake(D / 32, ng, 1), MTLSizeMake(32, 2, 1));
+      InkComb ca{T, D, cfg.K, 0};
+      e.k("ink_combine").buf(0, ye).buf(1, wt).buf(2, inv).buf(3, ymoe).args(4, ca);
+      e.threads(MTLSizeMake(D, T, 1), MTLSizeMake(256, 1, 1));
+      return;
+    }
     // INK_GGV = NSG * 10 + IT of the grouped expert GEMV (default 42; every NSG / IT gives the same bits,
     // INK_GGV_CV=8 other ones); 0 = MLX's per-pair fp_gather_qmv (the pre-22 Nov bits).
     // M6 2k (b28, per-row-count PM instantiations): B=1 42.5 vs 42.3-42.8 ms, B=2 48.4 vs 56.1, B=4 61.1 vs 83.5,
@@ -937,14 +1380,90 @@ struct Inkling {
       }
     });
     const int kvC = cfg.Hkv * cfg.Dh;
-    lvl(e, [&] {
-      linc(e, xq, y.Wq, y.Wq8, Gq, y.nq, D);
-      linc(e, shared ? xq : xk, y.Wk, y.Wk8, Gk, y.nk, D);
-      linc(e, shared ? xq : xv, y.Wv, y.Wv8, Gv, y.nk, D);
-    });
+    const int qcols = cfg.H * cfg.Dh;  // Wq rows: q [0, qcols), gate [qcols, 2 qcols), rel [2 qcols, + H Dr), sink
+    if (y.fv_attn.on) {
+      struct { int M, N, K, out_stride, out_off; } la;
+      auto nf4 = [&](const BufRef& pay, const BufRef& sc, const BufRef& xr, const BufRef& out, int N, int K, int stride, int off) {
+        la = {T, N, K, stride, off};
+        if (T == 1) {
+          e.k("fv51_nf4_g128_m1").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
+          e.groups(MTLSizeMake(N / 32, 1, 1), MTLSizeMake(32, 8, 1));
+        } else if (T > 32) {
+          e.k("fv51_nf4_g128_mm").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
+          e.groups(MTLSizeMake(N / 64, (T + 63) / 64, 1), MTLSizeMake(32, 4, 1));
+        } else if (T > 8) {
+          e.k("fv51_nf4_g128_mm32").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
+          e.groups(MTLSizeMake(N / 32, (T + 31) / 32, 1), MTLSizeMake(32, 2, 1));
+        } else {
+          e.k("fv51_nf4_g128_bf16").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
+          e.groups(MTLSizeMake(N / 32, (T + 7) / 8, 1), MTLSizeMake(32, 4, 1));
+        }
+      };
+      auto nf5 = [&](const BufRef& pay, const BufRef& sc, const BufRef& xr, const BufRef& out, int N, int K, int stride, int off) {
+        la = {T, N, K, stride, off};
+        if (T == 1) {
+          e.k("fv51_nf5_g64_m1").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
+          e.groups(MTLSizeMake(N / 32, 1, 1), MTLSizeMake(32, 4, 1));
+        } else if (T > 32) {
+          e.k("fv51_nf5_g64_mm").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
+          e.groups(MTLSizeMake(N / 64, (T + 63) / 64, 1), MTLSizeMake(32, 4, 1));
+        } else if (T > 8) {
+          e.k("fv51_nf5_g64_mm32").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
+          e.groups(MTLSizeMake(N / 32, (T + 31) / 32, 1), MTLSizeMake(32, 2, 1));
+        } else {
+          e.k("fv51_nf5_g64_bf16").buf(0, pay).buf(1, sc).buf(2, xr).buf(3, out).args(4, la);
+          e.groups(MTLSizeMake(N / 32, (T + 7) / 8, 1), MTLSizeMake(32, 4, 1));
+        }
+      };
+      lvl(e, [&] {
+        e.k("fv51_rot2304").buf(0, xq).buf(1, y.fv_attn.Q_a).buf(2, y.fv_attn.sg_a).buf(3, fv_xrot);
+        e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+        if (!shared) {
+          e.k("fv51_rot2304").buf(0, xk).buf(1, y.fv_attn.Q_a).buf(2, y.fv_attn.sg_a).buf(3, fv_xrot_k);
+          e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+          e.k("fv51_rot2304").buf(0, xv).buf(1, y.fv_attn.Q_a).buf(2, y.fv_attn.sg_a).buf(3, fv_xrot_v);
+          e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+        }
+        if (y.fv_attn.eora_qA.buf) {
+          e.k("fv51_eora_b").buf(0, xq).buf(1, y.fv_attn.eora_qB).buf(2, fv_eora_tmp).args(3, D);
+          e.groups(MTLSizeMake(T, 32, 1), MTLSizeMake(32, 1, 1));
+        }
+      });
+      lvl(e, [&] {
+        nf4(y.fv_attn.q_pay, y.fv_attn.q_sc, fv_xrot, Gq, qcols, D, y.nq, 0);
+        nf4(y.fv_attn.og_pay, y.fv_attn.og_sc, fv_xrot, Gq, qcols, D, y.nq, qcols);
+        nf4(y.fv_attn.rel_pay, y.fv_attn.rel_sc, fv_xrot, Gq, cfg.H * cfg.Dr, D, y.nq, 2 * qcols);
+        la = {T, cfg.H, D, y.nq, 2 * qcols + cfg.H * cfg.Dr};
+        e.k("fv51_small_bf16").buf(0, xq).buf(1, y.fv_attn.sink).buf(2, Gq).args(3, la);
+        e.groups(MTLSizeMake(cfg.H, T, 1), MTLSizeMake(64, 1, 1));
+        const BufRef& xrk = shared ? fv_xrot : fv_xrot_k;
+        const BufRef& xrv = shared ? fv_xrot : fv_xrot_v;
+        if (y.fv_attn.k_bits == 5) nf5(y.fv_attn.k_pay, y.fv_attn.k_sc, xrk, Gk, kvC, D, y.nk, 0);
+        else nf4(y.fv_attn.k_pay, y.fv_attn.k_sc, xrk, Gk, kvC, D, y.nk, 0);
+        if (y.fv_attn.v_bits == 5) nf5(y.fv_attn.v_pay, y.fv_attn.v_sc, xrv, Gv, kvC, D, y.nk, 0);
+        else nf4(y.fv_attn.v_pay, y.fv_attn.v_sc, xrv, Gv, kvC, D, y.nk, 0);
+        if (y.global) {
+          la = {T, y.fv_attn.ndyn, D, y.nk, kvC};
+          e.k("fv51_small_bf16").buf(0, shared ? xq : xk).buf(1, y.fv_attn.kwp).buf(2, Gk).args(3, la);
+          e.groups(MTLSizeMake(y.fv_attn.ndyn, T, 1), MTLSizeMake(64, 1, 1));
+          e.k("fv51_small_bf16").buf(0, shared ? xq : xv).buf(1, y.fv_attn.vwp).buf(2, Gv).args(3, la);
+          e.groups(MTLSizeMake(y.fv_attn.ndyn, T, 1), MTLSizeMake(64, 1, 1));
+        }
+      });
+      if (y.fv_attn.eora_qA.buf) {
+        la = {T, qcols, D, y.nq, 0};
+        e.k("fv51_eora_a_add").buf(0, y.fv_attn.eora_qA).buf(1, fv_eora_tmp).buf(2, Gq).args(3, la);
+        e.groups(MTLSizeMake(qcols / 32, T, 1), MTLSizeMake(32, 1, 1));
+      }
+    } else {
+      lvl(e, [&] {
+        linc(e, xq, y.Wq, y.Wq8, Gq, y.nq, D);
+        linc(e, shared ? xq : xk, y.Wk, y.Wk8, Gk, y.nk, D);
+        linc(e, shared ? xq : xv, y.Wv, y.Wv8, Gv, y.nk, D);
+      });
+    }
     e.phases_begin();  // L: q prep and the K / V convs (closed below)
     // q / relative states
-    const int qcols = cfg.H * cfg.Dh;  // Wq rows: q [0, qcols), gate [qcols, 2 qcols), rel [2 qcols, + H Dr), sink
     InkQ qa{T, cfg.H, cfg.Dh, cfg.Dr, y.nq, 2 * qcols, cfg.thr_q, cfg.thr_r, cfg.alpha, cfg.n_floor, y.global ? 1 : 0};
     e.k("ink_qprep").buf(0, Gq).buf(1, y.qscale).buf(2, y.rscale).buf(3, rpos).buf(4, qf).buf(5, rs).args(6, qa);
     e.groups(MTLSizeMake(cfg.H, T, 1), MTLSizeMake(32, 1, 1));
@@ -1026,7 +1545,36 @@ struct Inkling {
       cp(ob, (size_t)T * qcols / 2); cp(qf, (size_t)T * qcols); cp(rs, (size_t)T * cfg.H * cfg.Dr);
       cp(Gq, (size_t)T * y.nq / 2); cp(kc[app], kvw); cp(vc[app], kvw); cp(y.projT, (size_t)cfg.rel_extent * cfg.Dr);
     }
-    linc(e, ob, y.Wo, y.Wo8, op, D, qcols);
+    if (y.fv_attn.on) {
+      struct { int M, N, K, out_stride, out_off; } la{T, D, qcols, D, 0};
+      lvl(e, [&] {
+        e.k("fv51_rot3072").buf(0, ob).buf(1, y.fv_attn.Q_o).buf(2, y.fv_attn.sg_o).buf(3, fv_orot);
+        e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+        if (y.fv_attn.eora_oA.buf) {
+          e.k("fv51_eora_b").buf(0, ob).buf(1, y.fv_attn.eora_oB).buf(2, fv_eora_tmp).args(3, qcols);
+          e.groups(MTLSizeMake(T, 32, 1), MTLSizeMake(32, 1, 1));
+        }
+      });
+      if (T == 1) {
+        e.k("fv51_nf4_g128_m1").buf(0, y.fv_attn.o_pay).buf(1, y.fv_attn.o_sc).buf(2, fv_orot).buf(3, op).args(4, la);
+        e.groups(MTLSizeMake(D / 32, 1, 1), MTLSizeMake(32, 8, 1));
+      } else if (T > 32) {
+        e.k("fv51_nf4_g128_mm").buf(0, y.fv_attn.o_pay).buf(1, y.fv_attn.o_sc).buf(2, fv_orot).buf(3, op).args(4, la);
+        e.groups(MTLSizeMake(D / 64, (T + 63) / 64, 1), MTLSizeMake(32, 4, 1));
+      } else if (T > 8) {
+        e.k("fv51_nf4_g128_mm32").buf(0, y.fv_attn.o_pay).buf(1, y.fv_attn.o_sc).buf(2, fv_orot).buf(3, op).args(4, la);
+        e.groups(MTLSizeMake(D / 32, (T + 31) / 32, 1), MTLSizeMake(32, 2, 1));
+      } else {
+        e.k("fv51_nf4_g128_bf16").buf(0, y.fv_attn.o_pay).buf(1, y.fv_attn.o_sc).buf(2, fv_orot).buf(3, op).args(4, la);
+        e.groups(MTLSizeMake(D / 32, (T + 7) / 8, 1), MTLSizeMake(32, 4, 1));
+      }
+      if (y.fv_attn.eora_oA.buf) {
+        e.k("fv51_eora_a_add").buf(0, y.fv_attn.eora_oA).buf(1, fv_eora_tmp).buf(2, op).args(3, la);
+        e.groups(MTLSizeMake(D / 32, T, 1), MTLSizeMake(32, 1, 1));
+      }
+    } else {
+      linc(e, ob, y.Wo, y.Wo8, op, D, qcols);
+    }
     // post-attention conv and the residual
     BufRef mi = mlp_in;
     if (fuse_on()) {  // post-attention conv + MLP attnres (+ the post norm) in one row kernel
@@ -1171,10 +1719,31 @@ struct Inkling {
     for (size_t i = 0; i < out_rows.size();) {
       size_t j = i + 1;
       while (j < out_rows.size() && out_rows[j] == out_rows[j - 1] + 1) j++;
-      if (w8 & 2) lin8(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed8, lg.at(i * (size_t)cfg.Vu * 4), (int)(j - i), cfg.Vu, D, true);
+      const int nout = (int)(j - i);
+      const BufRef xh = fin_b.at((size_t)out_rows[i] * D * 2);
+      const BufRef yh = lg.at(i * (size_t)cfg.Vu * 4);
+      if (fv_head.on) {
+        e.k("fv51_rot2304").buf(0, xh).buf(1, fv_head.Q).buf(2, fv_head.sg).buf(3, fv_xrot);
+        e.groups(MTLSizeMake(nout, 1, 1), MTLSizeMake(256, 1, 1));
+        struct { int M, Vu, perm_off, n_rows; } ha;
+        lvl(e, [&] {
+          ha = {nout, cfg.Vu, fv_head.n4 + fv_head.n3 + fv_head.nt, fv_head.n0};
+          e.k("fv51_head_t0").buf(0, fv_head.t0_w).buf(1, xh).buf(2, fv_head.perm).buf(3, yh).args(4, ha);
+          e.groups(MTLSizeMake(fv_head.n0, nout, 1), MTLSizeMake(64, 1, 1));
+          ha = {nout, cfg.Vu, 0, fv_head.n4};
+          e.k("fv51_head_t1_nf4").buf(0, fv_head.t1_pay).buf(1, fv_head.t1_sc).buf(2, fv_xrot).buf(3, fv_head.perm).buf(4, yh).args(5, ha);
+          e.groups(MTLSizeMake(fv_head.n4 / 32, (nout + 7) / 8, 1), MTLSizeMake(32, 4, 1));
+          ha = {nout, cfg.Vu, fv_head.n4, fv_head.n3};
+          e.k("fv51_head_t2_nf3").buf(0, fv_head.t2_pay).buf(1, fv_head.t2_sc).buf(2, fv_xrot).buf(3, fv_head.perm).buf(4, yh).args(5, ha);
+          e.groups(MTLSizeMake(fv_head.n3 / 32, (nout + 7) / 8, 1), MTLSizeMake(32, 3, 1));
+          ha = {nout, cfg.Vu, fv_head.n4 + fv_head.n3, fv_head.nt};
+          e.k("fv51_head_t3_hyb").buf(0, fv_head.t3_pay).buf(1, fv_head.t3_al).buf(2, fv_head.cb_vocab).buf(3, fv_xrot).buf(4, fv_head.perm).buf(5, yh).args(6, ha);
+          e.groups(MTLSizeMake(fv_head.nt / 32, (nout + 7) / 8, 1), MTLSizeMake(32, 4, 1));
+        });
+      } else if (w8 & 2) lin8(e, xh, unembed8, yh, nout, cfg.Vu, D, true);
       else if (head_nax && g.nax && Td > 0 && !row_family() && out_rows[j - 1] < Td)  // row-class rows past the threshold
-        head_gemm(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed, lg.at(i * (size_t)cfg.Vu * 4), (int)(j - i), cfg.Vu, D);
-      else lin(e, fin_b.at((size_t)out_rows[i] * D * 2), unembed, lg.at(i * (size_t)cfg.Vu * 4), (int)(j - i), cfg.Vu, D, true);
+        head_gemm(e, xh, unembed, yh, nout, cfg.Vu, D);
+      else lin(e, xh, unembed, yh, nout, cfg.Vu, D, true);
       i = j;
     }
     if (!out_rows.empty()) {

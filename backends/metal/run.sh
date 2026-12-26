@@ -211,6 +211,7 @@ sizing() {  # RAM GB -> RUNNING STEP KV SNAPS MAXCTX, SPILL_DEF (SSD tier GiB, 0
 # 32 (128 GB), 64 (256 GB+), max context 21,504 (a 16k agent context with room for its turns).
 ink_est() {  # N ctx rows -> estimated GiB in REPLY
   local -F e=$(( 17.66 + 0.3206 * $1 + 3.0766e-5 * $1 * $2 + 1.8196e-7 * $3 * $2 + 4.32e-4 * $3 ))
+  (( ${FV51:-0} )) && e=$(( e - 12.5 ))  # FV51MAC1 keeps MoE + attn + head packed (~5.2 GiB weights vs ~17.7 GiB Inkling)
   [[ ${INFERD_PRESET:-} == fast ]] && e=$(( e + 0.453 ))
   [[ ${INK_DSPARK:-0} == 1 && -z ${INK_DFLASH:-} ]] && e=$(( e + 1.0 ))
   [[ -n ${INK_DFLASH:-} ]] && e=$(( e + 1.6 + 0.0218 * $1 ))  # the DFlash2 draft (0.99 GB bf16 + 0.4 GB 8-bit copies, INK_DFLASH_BITS=8) + its 8-bit rings, ~22 MB a slot (not fitted)
@@ -368,10 +369,25 @@ ceil1() { local -i t=$(( $1 * 10 )); (( t < $1 * 10 )) && t+=1; REPLY=$(printf %
 # A GGUF file (0.5.1): recognised by its magic, whatever its name. The engine opens a GGUF by its .gguf name, so a file
 # without one (an Ollama blob) is served through a link named <file>.gguf in INFERD_CACHE/gguf/links/<hash of its path>.
 # Run once, before the memory plan (named start) or before the checks (positional form).
-GGUF=0 GGUF_SRC= GGUF_DONE=0 GGUF_ARCH= BASALT=0
+GGUF=0 GGUF_SRC= GGUF_DONE=0 GGUF_ARCH= BASALT=0 FV51=0 FV51_SRC=
 CACHE=${INFERD_CACHE:-$HOME/Library/Caches/inferd}
 gguf_detect() {
   GGUF_DONE=1
+  # A Fermion FV51MAC1 container (Neutrino-2, magic FV51MAC1): served by build/ink_server (src/formats/fv51.h).
+  if [[ -n ${MODEL:-} && -f $MODEL && $(head -c 8 -- "$MODEL" 2>/dev/null) == FV51MAC1 ]]; then
+    FV51=1 FV51_SRC=${MODEL:A}
+    return 0
+  fi
+  if [[ -n ${MODEL:-} && -d $MODEL ]]; then
+    local fp=($MODEL/neutrino-2-mac.weights(N) $MODEL/*.weights(N))
+    local f
+    for f in ${(u)fp}; do
+      if [[ -f $f && $(head -c 8 -- "$f" 2>/dev/null) == FV51MAC1 ]]; then
+        FV51=1 FV51_SRC=${f:A}
+        return 0
+      fi
+    done
+  fi
   # A directory of GGUF files (no config.json, no safetensors; e.g. a split Qwen4 download): its first part (sorted,
   # MTP-only files skipped). The engine reads the other parts of a split file itself.
   # A Basalt pack (.basalt, magic BASALTMF; lane basalt): served as a Qwen4 GGUF (src/formats/basalt.h reads it as one
@@ -940,9 +956,9 @@ elif [[ ${1:-} == start ]]; then
   # (M5 Pro 8 x 16k: 8 + 8 144.4, 8 + 16 168.7, the old 16 + 30 162.9; results/q27-size-2026-11-25).
   RUNNING=${o_agents:-$RUNNING} MAXCTX=${o_ctx:-$MAXCTX} KV=${o_kv:-$KV}
   INK=0
-  if [[ -n ${MODEL:-} && -f $MODEL/config.json ]] && grep -q -E '"model_type": *"inkling2_loop"' $MODEL/config.json; then
+  if (( FV51 )) || { [[ -n ${MODEL:-} && -f $MODEL/config.json ]] && grep -q -E '"model_type": *"inkling2_loop"' $MODEL/config.json; }; then
     INK=1; ink_drafter; ink_size; o_spill=off DRAFT=
-    SIZING="$SIZING, Inkling on a $INK_BUDGET GiB Metal budget"
+    SIZING="$SIZING, ${${FV51:#0}:+Neutrino-2 (FV51MAC1) via }Inkling on a $INK_BUDGET GiB Metal budget"
   fi
   # The Mac Studio-class model with its own engine server (29 Nov, release): DeepSeek V4.1 Flash (ds_server).
   # Minimum memory: the Mac Studio class it was gated on (512 GB: its Engram tables stay on disk, the rest is resident);
@@ -1221,7 +1237,7 @@ int_in max_ctx "$MAXCTX" 256 16777216
 [[ -n ${MODEL:-} ]] || die "set MODEL to the checkpoint directory (e.g. MODEL=~/models/Qwen3.8-27B-4bit)"
 (( GGUF_DONE )) || gguf_detect
 removed_check
-(( GGUF || ${mmiss:-0} )) || [[ ${BR:-} == nc ]] || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
+(( GGUF || FV51 || ${mmiss:-0} )) || [[ ${BR:-} == nc ]] || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
 # --quant converts bf16 weights (a bf16 / Hugging Face / GGUF source). An MLX checkpoint that is already quantised
 # (config.json "quantization": {...}, as mlx_lm / mlx_vlm write it) failed at load ("scales/biases are not [N, K/g]",
 # 29 Nov 2026): refuse it before anything starts.
@@ -1269,6 +1285,18 @@ if ! "$PY" -c 'import fastapi, uvicorn, transformers, jinja2' 2>/dev/null; then
 fi
 HOST=${INFERD_HOST:-127.0.0.1}
 FEMODEL=$MODEL  # what the front end loads (tokenizer, template): the checkpoint, or DeepSeek's / a GGUF's view below
+if (( FV51 )); then
+  if [[ -n ${o_tok:-} ]]; then
+    [[ -d $o_tok ]] || die "--tokenizer $o_tok is not a directory"
+    FEMODEL=$o_tok
+  elif [[ -d $MODEL && -f $MODEL/tokenizer.json ]]; then
+    FEMODEL=$MODEL
+  elif model_info inkling && model_find main; then
+    FEMODEL=$FOUND
+  else
+    need "FV51MAC1 container $FV51_SRC has no tokenizer.json: pass --tokenizer <Inkling-2-Mini dir> (or install Inkling-2-Mini into INFERD_MODELS)"
+  fi
+fi
 if (( GGUF )); then
   # The front end's view of the GGUF (frontend/gguf_view.py): tokenizer, chat template, stop ids and config from the
   # GGUF's metadata, or the --tokenizer folder's. It also refuses what the engine cannot load (architecture, tensor

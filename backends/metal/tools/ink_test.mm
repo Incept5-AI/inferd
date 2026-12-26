@@ -68,7 +68,22 @@ int main(int argc, char** argv) {
   knob::init(argc, argv, "ink_test");
   if (argc < 3) { fprintf(stderr, "usage: ink_test logits|gen|bench|repeat MODEL ...\n"); return 1; }
   const std::string cmd = argv[1];
-  Checkpoint ck(argv[2]);
+  const std::string fv51_path = fv51::find_weights(argv[2]);
+  std::unique_ptr<Checkpoint> ck_ptr;
+  std::unique_ptr<fv51::Pack> pk_ptr;
+  if (!fv51_path.empty()) pk_ptr = std::make_unique<fv51::Pack>(fv51_path);
+  else ck_ptr = std::make_unique<Checkpoint>(argv[2]);
+  auto make_ink = [&](Gpu& g, int mt, int ms, int ns, int mc, int mo = 0, int rr = 0) {
+    return pk_ptr ? std::make_unique<Inkling>(g, *pk_ptr, mt, ms, ns, mc, mo, rr)
+                  : std::make_unique<Inkling>(g, *ck_ptr, mt, ms, ns, mc, mo, rr);
+  };
+  // A FV51MAC1 container (src/formats/fv51.h) runs `bench` only, without INK_BENCH_DSPARK; every other command
+  // reads the safetensors checkpoint.
+  if (pk_ptr && (cmd != "bench" || knob::raw(KN::INK_BENCH_DSPARK))) {
+    fprintf(stderr, "ink_test: a FV51MAC1 container runs `bench` only (without INK_BENCH_DSPARK)\n");
+    return 1;
+  }
+  Checkpoint* ckp = ck_ptr.get();  // null for a FV51MAC1 container
   NSString* exe = [[NSBundle mainBundle] executablePath];
   std::string dir = [[exe stringByDeletingLastPathComponent] UTF8String];
   Gpu g(dir + "/inkling.metallib");
@@ -79,7 +94,7 @@ int main(int argc, char** argv) {
     const int stride = cmd == "logits" && argc >= 8 ? atoi(argv[7]) : 0;
     const int B = (int)seqs.size(), Tn = (int)seqs[0].size();
     const double t0 = now();
-    Inkling m(g, ck, std::max(chunk, 1), std::max(16, stride ? (chunk + stride - 1) / stride + 1 : 1), 1, Tn + chunk + 8);
+    Inkling m(g, *ckp, std::max(chunk, 1), std::max(16, stride ? (chunk + stride - 1) / stride + 1 : 1), 1, Tn + chunk + 8);
     fprintf(stderr, "loaded in %.1f s\n", now() - t0);
     const int Vu = m.cfg.Vu;
     std::vector<float> last((size_t)B * Vu), all(stride ? (size_t)B * (Tn / stride) * Vu : 0);
@@ -115,7 +130,7 @@ int main(int argc, char** argv) {
     const int R = atoi(argv[5]), stride = atoi(argv[6]);
     const int B = (int)seqs.size(), Tn = (int)seqs[0].size(), per = Tn / stride;
     if (R < 1 || stride < 1) { fprintf(stderr, "tfdec: R and STRIDE must be >= 1\n"); return 1; }
-    Inkling m(g, ck, std::max(R, 8), R, R, Tn + 8);
+    Inkling m(g, *ckp, std::max(R, 8), R, R, Tn + 8);
     const int Vu = m.cfg.Vu;
     std::vector<float> all((size_t)B * per * Vu);
     double t_steps = 0;
@@ -149,7 +164,7 @@ int main(int argc, char** argv) {
     // experts per row), layers 0 (NVFP4) and 20 (MXFP8): the w13 outputs (bf16 ulps, matched through inv) and the
     // combined f32 outputs (max relative difference).
     const int T = argc > 3 ? atoi(argv[3]) : 8, K = 8;
-    Inkling m(g, ck, std::max(T, 8), T, T, 64);
+    Inkling m(g, *ckp, std::max(T, 8), T, T, 64);
     uint32_t st = 777;
     auto rnd = [&]() { st = st * 1664525u + 1013904223u; return (st >> 8) / 16777216.f; };
     for (int i = 0; i < T * m.cfg.D; i++) { const float v = (rnd() - 0.5f) * 4.f; uint32_t u; memcpy(&u, &v, 4); m.xm.ptr<uint16_t>()[i] = (uint16_t)(u >> 16); }
@@ -186,7 +201,7 @@ int main(int argc, char** argv) {
     // ink_test gqcmp MODEL [GQ=42]: MLX's fp_gather_qmv vs ink_gqmv on random bf16 inputs, 64 (row, expert) pairs, for
     // layer 0 (NVFP4) and layer 20 (MXFP8), w13 (K 2304) and w2 (K 1152): outputs that differ and the max ulp distance.
     const int gq = argc > 3 ? atoi(argv[3]) : 42, P = 64;
-    Inkling m(g, ck, 64, 1, 1, 64);
+    Inkling m(g, *ckp, 64, 1, 1, 64);
     uint32_t st = 12345;
     auto rnd = [&]() { st = st * 1664525u + 1013904223u; return (st >> 8) / 16777216.f; };
     for (int i = 0; i < P * 2304; i++) {
@@ -217,7 +232,7 @@ int main(int argc, char** argv) {
     // by both MLX's kernel and ink_gqmv on the model's real activations; prints the calls whose outputs differ.
     auto seqs = read_toks(argv[3]);
     const int gq = argc > 4 ? atoi(argv[4]) : 42, npre = argc > 5 ? atoi(argv[5]) : 256, nst = argc > 6 ? atoi(argv[6]) : 2;
-    Inkling m(g, ck, 256, 1, 1, 1024);
+    Inkling m(g, *ckp, 256, 1, 1, 1024);
     m.chk_out = m.c.scratch((size_t)200 * 8 * 2304 * 2);
     m.chk_ref = m.c.scratch((size_t)200 * 8 * 2304 * 2);
     m.zero_slot(0);
@@ -250,7 +265,7 @@ int main(int argc, char** argv) {
     // top-k ids) followed by the logits at POS (f32 [Vu]).
     auto seqs = read_toks(argv[3]);
     const int P = atoi(argv[4]), chunk = atoi(argv[5]);
-    Inkling m(g, ck, chunk, 16, 1, P + chunk + 64);
+    Inkling m(g, *ckp, chunk, 16, 1, P + chunk + 64);
     const int A = m.cfg.napps(), Vu = m.cfg.Vu;
     m.probe_dump = m.c.scratch((size_t)A * m.probe_words() * 4);
     if (argc > 7) {  // [APP]: also the last step's whole ob at APP, written after the logits
@@ -292,7 +307,7 @@ int main(int argc, char** argv) {
     auto seqs = read_toks(argv[3]);
     const int B = atoi(argv[4]), NG = atoi(argv[5]);
     const int P = argc > 6 ? std::min(atoi(argv[6]), (int)seqs[0].size()) : (int)seqs[0].size();
-    Inkling m(g, ck, max_tokens, B, B, P + NG + 64);
+    Inkling m(g, *ckp, max_tokens, B, B, P + NG + 64);
     const int A = m.cfg.napps(), K = m.cfg.K, E = m.cfg.E, Vu = m.cfg.Vu;
     m.idx_dump = m.c.scratch((size_t)A * max_tokens * K * 4);
     std::vector<int> nxt(B), pos(B, P), sl(B), ones(B, 1), rows(B);
@@ -349,7 +364,7 @@ int main(int argc, char** argv) {
     auto seqs = read_toks(argv[3]);
     const int chunk = atoi(argv[4]), ndec = argc > 5 ? atoi(argv[5]) : 4;
     const int B = (int)seqs.size(), Tn = (int)seqs[0].size();
-    Inkling m(g, ck, B * chunk, B, B, Tn + ndec + chunk + 8);
+    Inkling m(g, *ckp, B * chunk, B, B, Tn + ndec + chunk + 8);
     const int Vu = m.cfg.Vu;
     auto lg = [&](int k) { return std::vector<float>(m.logits.ptr<float>() + (size_t)k * m.cfg.Vu, m.logits.ptr<float>() + (size_t)(k + 1) * m.cfg.Vu); };
     std::vector<std::vector<std::vector<float>>> solo(B), tog(B);
@@ -400,7 +415,7 @@ int main(int argc, char** argv) {
     const int R = atoi(argv[4]), ndec = atoi(argv[5]), chunk = argc > 6 ? atoi(argv[6]) : 256;
     const int Tn = (int)seqs[0].size(), Vu0 = 0;
     (void)Vu0;
-    Inkling m(g, ck, std::max(chunk, 2 * R), 2 * R, 2 * R, Tn + ndec + chunk + 8);
+    Inkling m(g, *ckp, std::max(chunk, 2 * R), 2 * R, 2 * R, Tn + ndec + chunk + 8);
     const int Vu = m.cfg.Vu;
     std::vector<int> len(R);
     std::vector<std::vector<int>> first(2, std::vector<int>(R));
@@ -481,9 +496,9 @@ int main(int argc, char** argv) {
     // rows and prefill chunk j. Every decode row's logits and the prompt's last-row logits must be byte-identical.
     auto seqs = read_toks(argv[3]);
     const int ch = atoi(argv[4]), NA = argc > 5 ? atoi(argv[5]) : 1;
-    const int Tn = (int)seqs[0].size(), nd = (Tn + ch - 1) / ch, Vu = Inkling::vu_of(ck);
+    const int Tn = (int)seqs[0].size(), nd = (Tn + ch - 1) / ch, Vu = Inkling::vu_of(*ckp);
     if ((int)seqs.size() < NA + 1) { fprintf(stderr, "mixed: need %d sequences\n", NA + 1); return 1; }
-    Inkling m(g, ck, std::max(ch, max_tokens) + NA, NA + 1, NA + 1, Tn + nd + ch + 8);
+    Inkling m(g, *ckp, std::max(ch, max_tokens) + NA, NA + 1, NA + 1, Tn + nd + ch + 8);
     auto lg = [&](int k) { return std::vector<float>(m.logits.ptr<float>() + (size_t)k * Vu, m.logits.ptr<float>() + (size_t)(k + 1) * Vu); };
     auto prefill = [&](int b, int slot) {
       m.zero_slot(slot);
@@ -536,7 +551,7 @@ int main(int argc, char** argv) {
     const int P = argc > 7 ? std::min(atoi(argv[7]), (int)seqs[0].size()) : (int)seqs[0].size();
     const int KM = Kfix > 0 ? Kfix : 7;
     if (B > (int)seqs.size() || B * (KM + 1) > 8) { fprintf(stderr, "spec: need B <= sequences and B (K + 1) <= 8\n"); return 1; }
-    Inkling m(g, ck, max_tokens, B, B, P + NG + 64, B * 8);
+    Inkling m(g, *ckp, max_tokens, B, B, P + NG + 64, B * 8);
     const char* dfdir = knob::raw(KN::INK_DFLASH);
     std::unique_ptr<Checkpoint> dck;
     std::unique_ptr<InkDrafter> drp;
@@ -549,7 +564,7 @@ int main(int argc, char** argv) {
       drp.reset(d);
     } else {
       auto* d = new InkDraft(m, B);
-      d->load(ck);
+      d->load(*ckp);
       attach = [d] { d->attach(); };
       drp.reset(d);
     }
@@ -669,7 +684,7 @@ int main(int argc, char** argv) {
     std::vector<int> ids;
     for (char* p = argv[3]; *p;) { char* e; long v = strtol(p, &e, 10); if (e == p) break; ids.push_back((int)v); p = e; }
     const int N = atoi(argv[4]);
-    Inkling m(g, ck, max_tokens, 1, 1, (int)ids.size() + N + max_tokens);
+    Inkling m(g, *ckp, max_tokens, 1, 1, (int)ids.size() + N + max_tokens);
     m.zero_slot(0);
     std::vector<int> out;
     const double t0 = now();
@@ -704,9 +719,10 @@ int main(int argc, char** argv) {
     const int N = argc > 5 ? atoi(argv[5]) : 32;
     int Bmax = 1;
     for (int b : Bs) Bmax = std::max(Bmax, b);
-    Inkling m(g, ck, std::max(max_tokens, Bmax), Bmax, Bmax, ctx + (N + 2) * (int)Bs.size() * 12 + max_tokens);
+    auto m_ptr = make_ink(g, std::max(max_tokens, Bmax), Bmax, Bmax, ctx + (N + 2) * (int)Bs.size() * 12 + max_tokens);
+    Inkling& m = *m_ptr;
     std::unique_ptr<InkDraft> dr;
-    if (knob::raw(KN::INK_BENCH_DSPARK)) { dr.reset(new InkDraft(m, Bmax)); dr->load(ck); dr->attach(); }  // the context update's prefill cost
+    if (knob::raw(KN::INK_BENCH_DSPARK)) { dr.reset(new InkDraft(m, Bmax)); dr->load(*ckp); dr->attach(); }  // the context update's prefill cost
     // Slots are prefilled once and kept across the B list (23 Nov: the scaling sweep 1..64 at 16k re-prefilled 127
     // sequences); INK_BENCH_REFILL=1 restores a fresh prefill of every sequence per B. Decode positions continue.
     // INK_BENCH_PF = sequences prefilled together per step (default 1; rows per sequence = max_tokens / that many).
