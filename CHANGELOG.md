@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+- **A Mac release built on a newer macOS 27 no longer starts on an older one, where its kernels can't load** (0.8.2, built on 27.3, on
+  27.2.1): `BUILD-INFO` now names the oldest macOS the build may start on (`macos_min`, by default the build host's version;
+  `MACOS_MIN=27.N tools/package.sh` once the gates have passed on that version), and `install.sh` and `run.sh` refuse an older system and
+  say what to do. Only the major version was compared before.
+
 ## [0.8.2] - 2026-12-24
 
 Faster prefill (the prompt pass, before the first token) for the tier-1 models on the DGX Spark and the Mac, and

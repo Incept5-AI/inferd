@@ -7,7 +7,10 @@
 # NN is the macOS major the kernels were built for, read back from build/core.metallib and build/inferd. build.sh builds
 # for the machine's own macOS and must stay that way: a lower Metal target made MLX's NAX matmuls compute WRONG logits
 # on macOS 27 (2026-11-03). So this refuses MACOSX_DEPLOYMENT_TARGET, and a build whose target is not this macOS.
-# Env: SKIP_BUILD=1 packages the existing build/ (default: ./build.sh first), OUT (default release/ here, gitignored).
+# The tarball also names the oldest macOS it may start on (macos_min in BUILD-INFO; install.sh and run.sh refuse an older one): by
+# default this Mac's version, because Metal on an older one can refuse the tensor-unit kernels (0.8.2, built on 27.3, on 27.2.1).
+# Env: SKIP_BUILD=1 packages the existing build/ (default: ./build.sh first), OUT (default release/ here, gitignored),
+#      MACOS_MIN=27.N an older macos_min, once the gates have passed on that version.
 emulate -L zsh
 setopt no_unset pipe_fail err_exit
 cd "${0:A:h}/.." || exit 1  # engine/
@@ -18,6 +21,8 @@ VER=${1:-}
   die "MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET is set: never lower the kernels' target (see build.sh); unset it"
 [[ $(uname -m) == arm64 ]] || die "build on Apple Silicon"
 host=${$(sw_vers -productVersion)%%.*}
+MIN=${MACOS_MIN:-$(sw_vers -productVersion)}
+[[ $MIN =~ '^[0-9]+(\.[0-9]+)+$' && ${MIN%%.*} == $host ]] || die "MACOS_MIN=$MIN: give a version of macOS $host, e.g. $host.2"
 
 if [[ -z ${SKIP_BUILD:-} ]]; then
   print "package.sh: ./build.sh"
@@ -84,6 +89,7 @@ cp -p third_party/mlx/LICENSE third_party/mlx/README $D/third_party/mlx/
   print "commit $commit"
   print "modified_files $dirty"
   print "macos_target $NN"
+  print "macos_min $MIN"
   print "built_on macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(xcodebuild -version 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
   print "built_at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   print "sha256 inferd $(shasum -a 256 < build/inferd | cut -d' ' -f1)"
@@ -94,7 +100,7 @@ cp -p third_party/mlx/LICENSE third_party/mlx/README $D/third_party/mlx/
 cat > $D/README.md <<EOF
 # inferd $VER for macOS $NN (Apple Silicon)
 
-A native inference engine for many AI agents at once, with an OpenAI-compatible API. Built for **macOS $NN only**:
+A native inference engine for many AI agents at once, with an OpenAI-compatible API. Built for **macOS $NN only, $MIN or newer**:
 on another macOS use the matching download or build from source (https://github.com/Incept5-AI/inferd).
 
 \`\`\`bash

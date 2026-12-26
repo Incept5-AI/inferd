@@ -59,13 +59,16 @@ for m in $models; do
 done
 [[ -f requirements.txt ]] || die "requirements.txt is missing next to install.sh"
 
-# The machine: Apple Silicon, and (for a release tarball) the macOS its kernels were built for
+# The machine: Apple Silicon, and (for a release tarball) the macOS its kernels were built for: the major, and no older than macos_min
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die "inferd needs a Mac with Apple Silicon (arm64 macOS)"
-host=${INFERD_MACOS:-${$(sw_vers -productVersion)%%.*}}
+macos=${INFERD_MACOS:-$(sw_vers -productVersion)} host=${macos%%.*}
 if [[ -f build/BUILD-INFO ]]; then
-  built=$(sed -n 's/^macos_target //p' build/BUILD-INFO)
+  built=$(sed -n 's/^macos_target //p' build/BUILD-INFO) oldest=$(sed -n 's/^macos_min //p' build/BUILD-INFO)
   [[ -z $built || $built == $host ]] ||
     die "this release is built for macOS $built and this Mac runs macOS $host: download the macos$host file (or build from source)"
+  autoload -Uz is-at-least
+  [[ -z $oldest || $macos == $host ]] || is-at-least $oldest $macos ||
+    die "this release needs macOS $oldest or newer and this Mac runs macOS $macos: update macOS, use an earlier release or build from source"
 elif [[ ! -x build/inferd ]]; then
   say "note: no build/inferd here yet: run ./build.sh (needs Xcode's Metal toolchain) before ./run.sh"
 fi

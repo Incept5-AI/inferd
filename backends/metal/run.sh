@@ -55,7 +55,8 @@
 #                               DeepSeek: Engram tables (tools/ds_engram_tables.py) and, for a checkpoint without a chat
 #                               template, a view with frontend/templates/deepseek-v4.1-flash.jinja, cached in
 #                               INFERD_CACHE (~/Library/Caches/inferd); DS_TABLES overrides the tables file.
-# A release tarball (tools/package.sh) carries build/BUILD-INFO: any start refuses a build for another macOS major.
+# A release tarball (tools/package.sh) carries build/BUILD-INFO: any start refuses a build for another macOS major, or for a
+#                               newer macOS than this one (macos_min).
 #                [--quant keep|a8|a4]  LOAD_QUANT for this start: a bf16 / HF / GGUF checkpoint quantised at load to MLX
 #                               affine 8 / 4-bit (LOSSY, named, in no preset; keep = the checkpoint's own format)
 #   run.sh start --model <file.gguf> [--tokenizer <folder>] [--quant a8|a4|keep] [options above]
@@ -1243,10 +1244,14 @@ elif (( ${INK:-0} )); then
 else
   [[ -x build/inferd && -f build/core.metallib ]] || need "build/inferd or its metallib is missing: run ./build.sh"
 fi
-if [[ -f build/BUILD-INFO ]]; then  # a release tarball (tools/package.sh): its kernels are for one macOS major
-  built=$(sed -n 's/^macos_target //p' build/BUILD-INFO) host=${INFERD_MACOS:-${$(sw_vers -productVersion)%%.*}}
+if [[ -f build/BUILD-INFO ]]; then  # a release tarball (tools/package.sh): its kernels are for one macOS major, from macos_min on
+  macos=${INFERD_MACOS:-$(sw_vers -productVersion)} host=${macos%%.*}
+  built=$(sed -n 's/^macos_target //p' build/BUILD-INFO) oldest=$(sed -n 's/^macos_min //p' build/BUILD-INFO)
   [[ -z $built || $built == $host ]] ||
     need "this build is for macOS $built and this Mac runs macOS $host: download the macos$host file or build from source"
+  autoload -Uz is-at-least
+  [[ -z $oldest || $macos == $host ]] || is-at-least $oldest $macos ||
+    need "this build needs macOS $oldest or newer and this Mac runs macOS $macos: update macOS, use an earlier release or build from source"
 fi
 # The front end's Python: PY, else the install.sh venv (INFERD_VENV, default ~/.venvs/inferd; set above), else python3.
 # When it lacks the packages, say which interpreter was tried, why that one, and the two ways out (0.5.2: the old line

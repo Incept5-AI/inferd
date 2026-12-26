@@ -216,6 +216,13 @@ check "a release build for another macOS refuses to start" eval '(( rc != 0 )) &
 print 'macos_target 27' > $E/build/BUILD-INFO
 out=$(INFERD_MACOS=27 INFERD_RAM_GB=32 $R start --port $P1 --model 27b --dry-run 2>&1)
 check "... and the matching one passes" eval '[[ $out != *warning* ]]'
+print 'macos_target 27\nmacos_min 27.3' > $E/build/BUILD-INFO
+out=$(INFERD_RAM_GB=64 INFERD_MACOS=27.2.1 $R start --port $P2 --model 27b 2>&1); rc=$?
+check "a release build for a newer macOS 27 refuses to start" eval '(( rc != 0 )) && has "this build needs macOS 27.3 or newer and this Mac runs macOS 27.2.1"'
+for v in 27.3 27.3.1 27.10; do
+  out=$(INFERD_MACOS=$v INFERD_RAM_GB=32 $R start --port $P1 --model 27b --dry-run 2>&1); rc=$?
+  check "... and macOS $v passes" eval '(( rc == 0 )) && [[ $out != *"or newer"* ]]'
+done
 rm -f $E/build/BUILD-INFO
 check "no errors created a log or run directory" eval '[[ ! -e $T/logs && ! -e $T/run ]]'
 
