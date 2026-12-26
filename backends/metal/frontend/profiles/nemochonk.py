@@ -7,7 +7,8 @@
                         The template has no switch lower than "low" (tekken's model_settings_builder enum is low/high/max
                         and the prompt cannot say "no thinking"), so thinking off is the lowest effort; the model may still
                         open a short [THINK] block, which the split routes to reasoning_content as it does for any effort.
-  prompt(text, kw)      unchanged: the template ends the prompt at [/INST] / [/TOOL_RESULTS], the reply starts there.
+  prompt(text, kw)      the template ends the prompt at [/INST] / [/TOOL_RESULTS], the reply starts there (thinking off: after an
+                        empty think block, with INFERD_NC_THINK_HISTORY=1 also before earlier replies).
   split / drain / final the reply grammar (mistral-common v13+/v15, vLLM's mistral parsers):
         [THINK]reasoning[/THINK]answer text[TOOL_CALLS]name[ARGS]{json}[TOOL_CALLS]name2[ARGS]{json}</s>
       [THINK]..[/THINK] -> reasoning_content (an unclosed block, cut off by max_tokens, is all reasoning); the rest ->
@@ -26,6 +27,8 @@ _MARKS = (THINK, ETHINK, TC, ARGS)  # not EOS: a reply ends at that token, its t
 _PRE = '{"args":'  # _Call parses {"name": N, "args": {...}}: the arguments object follows this prefix
 _MAXM = max(map(len, _MARKS))
 _ANY = re.compile("|".join(re.escape(m) for m in _MARKS))
+# where an earlier reply begins: after the user's turn or the tool results, unless another block follows ("[" other than a tool call)
+_REPLY_START = re.compile(r"(\[/INST\]|\[/TOOL_RESULTS\])(?=[^\[]|\[TOOL_CALLS\])")
 _EFFORT = {"low": "low", "minimal": "low", "none": "low", "off": "low", "no_think": "low",
            "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
 
@@ -63,6 +66,8 @@ def _whole(args):
 
 class NemoChonk:
     name = "nemochonk"
+    seg = "[INST]"   # serve.py cuts a prompt into turns before each of these, for its token cache and the ids of earlier replies
+    head_max = 4096  # a turn opens before the user's text here ([INST] text [/INST] reply), so a reply's head is as long as that text
 
     @staticmethod
     def force(fn=None):
@@ -87,7 +92,14 @@ class NemoChonk:
         return kw
 
     def prompt(self, text, kw):
-        return text + "[THINK][/THINK]" if kw.get("_nc_nothink") else text
+        if not kw.get("_nc_nothink"):
+            return text
+        # INFERD_NC_THINK_HISTORY=1: with thinking off every reply opened with a closed, empty think block. Shown again before the
+        # conversation's earlier replies, the next prompt is what the engine already holds and it reads the new turn only; without it
+        # a next turn leaves the cached tokens at the start of the last reply and reads all of it again.
+        if os.environ.get("INFERD_NC_THINK_HISTORY", "0") == "1":
+            text = _REPLY_START.sub(r"\1[THINK][/THINK]", text)
+        return text + "[THINK][/THINK]"
 
     def think_end(self, kw):
         """The end-of-thinking token a thinking budget appends (serve.py TB_BRIDGE); None with thinking off."""

@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- **NemoChonk, second turns** (Mac front end, also used on the DGX Spark): prompts are cut into turns at `[INST]`, so only new
+  messages are encoded (same ids; a 39,000-token prompt took 27 ms a request) and an earlier reply enters the next prompt as the ids
+  that were generated (`INFERD_GEN_IDS`, as for Qwen). `INFERD_NC_THINK_HISTORY=1` (off by default: it changes the prompt) shows the
+  empty think block of thinking-off replies in the history as well, so a next turn reads the new messages only.
+
 ### Fixed
 - **`nc_server` could crash on its first request** (Mac): the `NC_HEAT` thread looked its kernel up in the pipeline maps, which have no
   lock, while the first steps were filling them. It now gets the pipeline before the thread starts.

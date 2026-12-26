@@ -103,6 +103,14 @@ class Kwargs(unittest.TestCase):
         self.assertEqual(k({"enable_thinking": False, "reasoning_effort": "max"}), off)
         self.assertEqual(P.prompt("x[/INST]", off), "x[/INST][THINK][/THINK]")
         self.assertEqual(P.prompt("x[/INST]", {"reasoning_effort": "low"}), "x[/INST]")
+        two = "[INST]a[/INST]b</s>[INST]c[/INST][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]1[/TOOL_RESULTS]d</s>[INST]e[/INST]"
+        self.assertEqual(P.prompt(two, off), two + "[THINK][/THINK]")
+        os.environ["INFERD_NC_THINK_HISTORY"] = "1"
+        try:
+            self.assertEqual(P.prompt(two, off), two.replace("[/INST]", "[/INST][THINK][/THINK]").replace("[/TOOL_RESULTS]", "[/TOOL_RESULTS][THINK][/THINK]"))
+            self.assertEqual(P.prompt(two, {"reasoning_effort": "low"}), two)
+        finally:
+            del os.environ["INFERD_NC_THINK_HISTORY"]
         self.assertEqual(k({"enable_thinking": True, "reasoning_effort": "max"}), {"reasoning_effort": "max"})
         self.assertEqual(k({"enable_thinking": True}), {})
 
