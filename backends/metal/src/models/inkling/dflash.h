@@ -136,6 +136,12 @@ struct InkDFlash : InkDrafter {
       Ls.push_back(y);
     }
     const int Vu = m.cfg.Vu;
+    // A FV51MAC1 target (models/inkling/model.h, load_fv51) has no bf16 unembed, only its packed head: the drafter's
+    // compacted head is decoded row by row from it, so the full-vocabulary head (INK_DVOCAB=0) is not available.
+    if (!m.unembed.buf && knob::i(KN::INK_DVOCAB) <= 0) {
+      fprintf(stderr, "inkling dflash: a FV51MAC1 target needs INK_DVOCAB > 0 (it has no bf16 unembed)\n");
+      exit(1);
+    }
     if (const int n = knob::i(KN::INK_DVOCAB); n > 0) {
       std::vector<int> ids(kInkDvocab, kInkDvocab + std::min(n, kInkDvocabN));
       for (int t = 199990; t < Vu; t++) ids.push_back(t);

@@ -173,6 +173,7 @@ struct Inkling {
         max_ctx((max_ctx + 31) / 32 * 32), max_out(std::max(max_out, max_seqs)) {
     ring_cap = (cfg.window - 1 + std::max(max_tokens, ring_rows) + 31) / 32 * 32;
     cfg_root = pk.config;
+    check_fv51_dims(pk.dims);
     load_fv51(pk);
     load_w8();
     alloc_caches();
@@ -296,29 +297,41 @@ struct Inkling {
       }
     }
   }
-  BufRef fv_f32(const fv51::Pack& pk, const std::string& n) {
-    auto& e = pk.info(n);
-    BufRef b = c.alloc(e.nbytes);
-    memcpy(b.ptr<void>(), pk.ptr<void>(n), e.nbytes);
+  // FV51MAC1 (src/formats/fv51.h): fv51::Pack has validated the config and every size and index below before this
+  // runs; the accessors check the sizes again. InkConfig must read the header's config as Pack's Dims did.
+  void check_fv51_dims(const fv51::Dims& d) const {
+    const bool same = cfg.D == d.D && cfg.L == d.L && cfg.H == d.H && cfg.Hkv == d.Hkv && cfg.Dh == d.Dh && cfg.V == d.V &&
+                      cfg.Vu == d.Vu && cfg.Dr == d.Dr && cfg.rel_extent == d.rel_extent && cfg.window == d.window &&
+                      cfg.E == d.E && cfg.K == d.K && cfg.I == d.I && cfg.conv == d.conv && cfg.core_start == d.core_start &&
+                      cfg.core_end == d.core_end && cfg.passes == d.passes && cfg.rank == d.rank && cfg.block == d.block &&
+                      cfg.global == d.global;
+    if (!same) { fprintf(stderr, "fv51: the config reads differently as InkConfig and as fv51::Dims (refusing the file)\n"); exit(1); }
+  }
+  // Raw tensor bytes (as stored) into a GPU buffer; `need` = the bytes the kernels read.
+  BufRef fv_f32(const fv51::Pack& pk, const std::string& n, size_t need) {
+    const uint8_t* src = pk.bytes(n, need);
+    const size_t nb = pk.info(n).nbytes;
+    BufRef b = c.alloc(nb);
+    memcpy(b.ptr<void>(), src, nb);
     return b;
   }
-  BufRef fv_b16(const fv51::Pack& pk, const std::string& n) {
-    auto& e = pk.info(n);
-    size_t count = e.dtype == "<f4" ? e.nbytes / 4 : e.nbytes / 2;
+  // `count` f32 ("<f4") or f16 values -> bf16.
+  BufRef fv_b16(const fv51::Pack& pk, const std::string& n, size_t count) {
     BufRef b = c.alloc(count * 2);
     uint16_t* dst = b.ptr<uint16_t>();
-    if (e.dtype == "<f4") {
-      const float* src = pk.ptr<float>(n);
+    if (pk.elem_bytes(n) == 4) {
+      const std::vector<float> src = pk.vec<float>(n, count);
       for (size_t i = 0; i < count; i++) dst[i] = fv51::f32_to_bf16(src[i]);
     } else {
-      const uint16_t* src = pk.ptr<uint16_t>(n);
+      const std::vector<uint16_t> src = pk.vec<uint16_t>(n, count);
       for (size_t i = 0; i < count; i++) dst[i] = fv51::f32_to_bf16(fv51::f16_to_f32(src[i]));
     }
     return b;
   }
   Gate fv_gate(const fv51::Pack& pk, const std::string& p) {
-    return {fv_b16(pk, p + ".down_proj.weight"), fv_b16(pk, p + ".forget_gate_proj.weight"),
-            fv_b16(pk, p + ".message_gate_proj.weight")};
+    const size_t D = cfg.D, r = cfg.rank;
+    return {fv_b16(pk, p + ".down_proj.weight", r * 2 * D), fv_b16(pk, p + ".forget_gate_proj.weight", D * r),
+            fv_b16(pk, p + ".message_gate_proj.weight", D * r)};
   }
   void load_fv51(const fv51::Pack& pk) {
     const int D = cfg.D, V = cfg.V, Vu = cfg.Vu, E = cfg.E, I = cfg.I;
@@ -328,17 +341,23 @@ struct Inkling {
     embed = c.alloc((size_t)V * D * 2);
     memset(embed.ptr<void>(), 0, (size_t)V * D * 2);
     {
-      const uint8_t* tier = pk.ptr<uint8_t>("embed.tier_of_tok");
-      const uint32_t* row_of = pk.ptr<uint32_t>("embed.row_of_tok");
-      const float* t0_w = pk.ptr<float>("embed.t0_w");
-      const uint8_t* q4_q = pk.ptr<uint8_t>("embed.q4_q");
-      const uint16_t* q4_sc = pk.ptr<uint16_t>("embed.q4_sc");
-      const uint8_t* q3_q = pk.ptr<uint8_t>("embed.q3_q");
-      const uint16_t* q3_sc = pk.ptr<uint16_t>("embed.q3_sc");
-      const uint8_t* tail_p = pk.ptr<uint8_t>("embed.tail_p");
-      const uint16_t* tail_al = pk.ptr<uint16_t>("embed.tail_al");
-      const float* Q = pk.ptr<float>("embed.Q");
-      const float* sg = pk.ptr<float>("embed.sg");
+      // Per-token tier and row: Pack checked tier <= 3 and row < that tier's row count (rows sized from nbytes).
+      const auto rows = [&](const char* n, size_t row_bytes) { return pk.info(n).nbytes / row_bytes; };
+      const std::vector<uint8_t> tierv = pk.vec<uint8_t>("embed.tier_of_tok", Vu);
+      const std::vector<uint32_t> rowv = pk.vec<uint32_t>("embed.row_of_tok", Vu);
+      const std::vector<float> t0v = pk.vec<float>("embed.t0_w", rows("embed.t0_w", (size_t)D * 4) * D);
+      const uint8_t* q4_q = pk.bytes("embed.q4_q", 0);
+      const std::vector<uint16_t> q4v = pk.vec<uint16_t>("embed.q4_sc", rows("embed.q4_sc", 2));
+      const uint8_t* q3_q = pk.bytes("embed.q3_q", 0);
+      const std::vector<uint16_t> q3v = pk.vec<uint16_t>("embed.q3_sc", rows("embed.q3_sc", 2));
+      const uint8_t* tail_p = pk.bytes("embed.tail_p", 0);
+      const std::vector<uint16_t> alv = pk.vec<uint16_t>("embed.tail_al", rows("embed.tail_al", 2));
+      const std::vector<float> Qv = pk.vec<float>("embed.Q", 81), sgv = pk.vec<float>("embed.sg", D);
+      const uint8_t* tier = tierv.data();
+      const uint32_t* row_of = rowv.data();
+      const float* t0_w = t0v.data();
+      const uint16_t *q4_sc = q4v.data(), *q3_sc = q3v.data(), *tail_al = alv.data();
+      const float *Q = Qv.data(), *sg = sgv.data();
       const float* cb = pk.cb_vocab.data();
       const int tail_r = pk.embed_tail_r;
       const int stream_bytes = 18 * tail_r;
@@ -410,17 +429,18 @@ struct Inkling {
     {
       fv_head.on = true;
       fv_head.n4 = pk.head_n4; fv_head.n3 = pk.head_n3; fv_head.nt = pk.head_nt; fv_head.n0 = pk.head_n0;
-      fv_head.t0_w = fv_f32(pk, "head.t0_w");
-      fv_head.t1_pay = fv_f32(pk, "head.t1_pay");
-      fv_head.t1_sc = fv_f32(pk, "head.t1_sc");
-      fv_head.t2_pay = fv_f32(pk, "head.t2_pay");
-      fv_head.t2_sc = fv_f32(pk, "head.t2_sc");
-      fv_head.t3_pay = fv_f32(pk, "head.t3_pay");
-      fv_head.t3_al = fv_f32(pk, "head.t3_al");
-      fv_head.Q = fv_f32(pk, "head.Q");
-      fv_head.sg = fv_f32(pk, "head.sg");
-      const uint32_t* inv_perm = pk.ptr<uint32_t>("head.inv_perm");
-      fv_head.h_inv_perm.assign(inv_perm, inv_perm + Vu);
+      const size_t n4 = pk.head_n4, n3 = pk.head_n3, nt = pk.head_nt, n0 = pk.head_n0;
+      fv_head.t0_w = fv_f32(pk, "head.t0_w", n0 * D * 2);
+      fv_head.t1_pay = fv_f32(pk, "head.t1_pay", fv51::Pack::nf4_pay(n4, D));
+      fv_head.t1_sc = fv_f32(pk, "head.t1_sc", fv51::Pack::nf4_sc(n4, D));
+      fv_head.t2_pay = fv_f32(pk, "head.t2_pay", n3 * D * 3 / 8);
+      fv_head.t2_sc = fv_f32(pk, "head.t2_sc", n3 * (D / 128) * 2);
+      fv_head.t3_pay = fv_f32(pk, "head.t3_pay", nt / 32 * 4 * 9 * 512);
+      fv_head.t3_al = fv_f32(pk, "head.t3_al", nt * 2);
+      fv_head.Q = fv_f32(pk, "head.Q", 81 * 4);
+      fv_head.sg = fv_f32(pk, "head.sg", (size_t)D * 4);
+      fv_head.h_inv_perm = pk.vec<uint32_t>("head.inv_perm", Vu);  // a permutation of [0, Vu) (Pack checked)
+      const uint32_t* inv_perm = fv_head.h_inv_perm.data();
       fv_head.perm = c.alloc((size_t)Vu * 4);
       uint32_t* perm = fv_head.perm.ptr<uint32_t>();
       for (int tok = 0; tok < Vu; tok++) perm[inv_perm[tok]] = (uint32_t)tok;
@@ -430,113 +450,123 @@ struct Inkling {
     }
 
     // 3. Global side tensors
-    embed_norm = fv_b16(pk, "side.embed_tokens.embed_norm.weight");
-    final_norm = fv_b16(pk, "side.norm.weight");
-    final_q = fv_f32(pk, "side.final_input.query");
-    msgq = fv_f32(pk, "side.message_input.query");  // already [12, 4, D] f32
+    embed_norm = fv_b16(pk, "side.embed_tokens.embed_norm.weight", D);
+    final_norm = fv_b16(pk, "side.norm.weight", D);
+    final_q = fv_f32(pk, "side.final_input.query", (size_t)D * 4);
+    msgq = fv_f32(pk, "side.message_input.query", (size_t)cfg.nloop() * 4 * D * 4);  // already [nloop, 4, D] f32
 
     // 4. Layers
-    const float* all_rbias = pk.ptr<float>("router_bias");
+    const std::vector<float> rbias_v = pk.vec<float>("router_bias", (size_t)cfg.L * E);
+    const float* all_rbias = rbias_v.data();
     // Shared 128 KB exp_cb128k (pre-scaled by 8/9) for native FV51MAC1 MoE kernels (4x smaller cache footprint)
     fv_cb_exp = c.alloc(16384 * 4 * 2);
     {
-      const uint16_t* src = pk.ptr<uint16_t>("exp_cb128k");
+      const std::vector<uint16_t> srcv = pk.vec<uint16_t>("exp_cb128k", 16384 * 4);
+      const uint16_t* src = srcv.data();
       __fp16* dst = fv_cb_exp.ptr<__fp16>();
       for (size_t i = 0; i < 16384 * 4; i++) dst[i] = (__fp16)(fv51::f16_to_f32(src[i]) * (32.f / 36.f));
     }
     L.resize(cfg.L);
     for (int l = 0; l < cfg.L; l++) {
       Layer& y = L[l];
-      char lbuf[8];
-      snprintf(lbuf, sizeof lbuf, "L%02d", l);
-      const std::string Lx(lbuf);
+      const std::string Lx = fv51::Pack::layer_tag(l);
       const std::string sp = "side.layers." + std::to_string(l) + ".";
       y.global = cfg.global[l];
       y.loop = l >= cfg.core_start && l < cfg.core_end;
 
-      if (l > 0) y.attn_q = fv_f32(pk, sp + "attention_input.query");
-      y.mlp_q = fv_f32(pk, sp + "mlp_input.query");
+      if (l > 0) y.attn_q = fv_f32(pk, sp + "attention_input.query", (size_t)(y.global ? 3 : 1) * D * 4);
+      y.mlp_q = fv_f32(pk, sp + "mlp_input.query", (size_t)D * 4);
       if (y.global) {
-        y.q_norm = fv_b16(pk, sp + "q_input_layernorm.weight");
-        y.k_norm = fv_b16(pk, sp + "k_input_layernorm.weight");
-        y.v_norm = fv_b16(pk, sp + "v_input_layernorm.weight");
+        y.q_norm = fv_b16(pk, sp + "q_input_layernorm.weight", D);
+        y.k_norm = fv_b16(pk, sp + "k_input_layernorm.weight", D);
+        y.v_norm = fv_b16(pk, sp + "v_input_layernorm.weight", D);
       } else {
-        y.in_norm = fv_b16(pk, sp + "input_layernorm.weight");
+        y.in_norm = fv_b16(pk, sp + "input_layernorm.weight", D);
       }
-      y.post_norm = fv_b16(pk, sp + "post_attention_layernorm.weight");
+      y.post_norm = fv_b16(pk, sp + "post_attention_layernorm.weight", D);
 
       // Native packed FV51MAC1 attention projections (~15 MB/layer vs ~50 MB bf16)
       const int nq_q = cfg.H * cfg.Dh, nq_rel = cfg.H * cfg.Dr, nq_sink = cfg.H;
       const int nkv = cfg.Hkv * cfg.Dh;
-      const int ndyn = y.global ? (int)pk.info(sp + "self_attn.k_proj.sconv.weight_proj.weight").shape[0] : 0;
+      const int ndyn = y.global ? (int)pk.dim0(sp + "self_attn.k_proj.sconv.weight_proj.weight") : 0;  // 1..32 (Pack checked)
       y.nq = nq_q + nq_q + nq_rel + nq_sink;
       y.nk = nkv + ndyn;
       y.fv_attn.on = true;
       y.fv_attn.ndyn = ndyn;
-      y.fv_attn.Q_a = fv_f32(pk, Lx + ".Q.attn_in");
-      y.fv_attn.sg_a = fv_f32(pk, Lx + ".sg.attn_in");
-      y.fv_attn.Q_o = fv_f32(pk, Lx + ".Q.o_in");
-      y.fv_attn.sg_o = fv_f32(pk, Lx + ".sg.o_in");
-      y.fv_attn.q_pay = fv_f32(pk, Lx + ".attn.q.pay");   y.fv_attn.q_sc = fv_f32(pk, Lx + ".attn.q.sc");
-      y.fv_attn.og_pay = fv_f32(pk, Lx + ".attn.og.pay"); y.fv_attn.og_sc = fv_f32(pk, Lx + ".attn.og.sc");
-      y.fv_attn.rel_pay = fv_f32(pk, Lx + ".attn.rel.pay"); y.fv_attn.rel_sc = fv_f32(pk, Lx + ".attn.rel.sc");
-      y.fv_attn.k_pay = fv_f32(pk, Lx + ".attn.k.pay");   y.fv_attn.k_sc = fv_f32(pk, Lx + ".attn.k.sc");
-      y.fv_attn.v_pay = fv_f32(pk, Lx + ".attn.v.pay");   y.fv_attn.v_sc = fv_f32(pk, Lx + ".attn.v.sc");
-      y.fv_attn.o_pay = fv_f32(pk, Lx + ".attn.o.pay");   y.fv_attn.o_sc = fv_f32(pk, Lx + ".attn.o.sc");
+      using P = fv51::Pack;
+      const size_t Dz = D, qz = (size_t)nq_q, kvz = nkv, rz = 32;  // EoRA rank 32 (Pack's kEoraRank)
+      y.fv_attn.Q_a = fv_f32(pk, Lx + ".Q.attn_in", 81 * 4);
+      y.fv_attn.sg_a = fv_f32(pk, Lx + ".sg.attn_in", Dz * 4);
+      y.fv_attn.Q_o = fv_f32(pk, Lx + ".Q.o_in", 9 * 4);
+      y.fv_attn.sg_o = fv_f32(pk, Lx + ".sg.o_in", qz * 4);
       {
         auto itk = pk.attn_bits.find(Lx + ".k"); if (itk != pk.attn_bits.end()) y.fv_attn.k_bits = itk->second;
         auto itv = pk.attn_bits.find(Lx + ".v"); if (itv != pk.attn_bits.end()) y.fv_attn.v_bits = itv->second;
       }
+      const size_t kpay = y.fv_attn.k_bits == 5 ? P::nf5_pay(kvz, Dz) : P::nf4_pay(kvz, Dz);
+      const size_t ksc = y.fv_attn.k_bits == 5 ? P::nf5_sc(kvz, Dz) : P::nf4_sc(kvz, Dz);
+      const size_t vpay = y.fv_attn.v_bits == 5 ? P::nf5_pay(kvz, Dz) : P::nf4_pay(kvz, Dz);
+      const size_t vsc = y.fv_attn.v_bits == 5 ? P::nf5_sc(kvz, Dz) : P::nf4_sc(kvz, Dz);
+      const size_t relz = (size_t)cfg.H * cfg.Dr;
+      y.fv_attn.q_pay = fv_f32(pk, Lx + ".attn.q.pay", P::nf4_pay(qz, Dz));     y.fv_attn.q_sc = fv_f32(pk, Lx + ".attn.q.sc", P::nf4_sc(qz, Dz));
+      y.fv_attn.og_pay = fv_f32(pk, Lx + ".attn.og.pay", P::nf4_pay(qz, Dz));   y.fv_attn.og_sc = fv_f32(pk, Lx + ".attn.og.sc", P::nf4_sc(qz, Dz));
+      y.fv_attn.rel_pay = fv_f32(pk, Lx + ".attn.rel.pay", P::nf4_pay(relz, Dz)); y.fv_attn.rel_sc = fv_f32(pk, Lx + ".attn.rel.sc", P::nf4_sc(relz, Dz));
+      y.fv_attn.k_pay = fv_f32(pk, Lx + ".attn.k.pay", kpay);                   y.fv_attn.k_sc = fv_f32(pk, Lx + ".attn.k.sc", ksc);
+      y.fv_attn.v_pay = fv_f32(pk, Lx + ".attn.v.pay", vpay);                   y.fv_attn.v_sc = fv_f32(pk, Lx + ".attn.v.sc", vsc);
+      y.fv_attn.o_pay = fv_f32(pk, Lx + ".attn.o.pay", P::nf4_pay(Dz, qz));     y.fv_attn.o_sc = fv_f32(pk, Lx + ".attn.o.sc", P::nf4_sc(Dz, qz));
       if (pk.has(Lx + ".attn.q.eora_A")) {
-        y.fv_attn.eora_qA = fv_f32(pk, Lx + ".attn.q.eora_A");
-        y.fv_attn.eora_qB = fv_f32(pk, Lx + ".attn.q.eora_B");
+        y.fv_attn.eora_qA = fv_f32(pk, Lx + ".attn.q.eora_A", qz * rz * 2);
+        y.fv_attn.eora_qB = fv_f32(pk, Lx + ".attn.q.eora_B", rz * Dz * 2);
       }
       if (pk.has(Lx + ".attn.o.eora_A")) {
-        y.fv_attn.eora_oA = fv_f32(pk, Lx + ".attn.o.eora_A");
-        y.fv_attn.eora_oB = fv_f32(pk, Lx + ".attn.o.eora_B");
+        y.fv_attn.eora_oA = fv_f32(pk, Lx + ".attn.o.eora_A", Dz * rz * 2);
+        y.fv_attn.eora_oB = fv_f32(pk, Lx + ".attn.o.eora_B", rz * qz * 2);
       }
-      y.fv_attn.sink = fv_b16(pk, sp + "self_attn.sink_proj.weight");
+      y.fv_attn.sink = fv_b16(pk, sp + "self_attn.sink_proj.weight", (size_t)cfg.H * Dz);
+      const size_t convz = (size_t)cfg.conv * kvz * 4;
       if (y.global) {
-        y.fv_attn.kwp = fv_b16(pk, sp + "self_attn.k_proj.sconv.weight_proj.weight");
-        y.fv_attn.vwp = fv_b16(pk, sp + "self_attn.v_proj.sconv.weight_proj.weight");
-        y.kconv = fv_f32(pk, sp + "self_attn.k_proj.sconv.static_weight");
-        y.vconv = fv_f32(pk, sp + "self_attn.v_proj.sconv.static_weight");
+        y.fv_attn.kwp = fv_b16(pk, sp + "self_attn.k_proj.sconv.weight_proj.weight", (size_t)ndyn * Dz);
+        y.fv_attn.vwp = fv_b16(pk, sp + "self_attn.v_proj.sconv.weight_proj.weight", (size_t)ndyn * Dz);
+        y.kconv = fv_f32(pk, sp + "self_attn.k_proj.sconv.static_weight", convz);
+        y.vconv = fv_f32(pk, sp + "self_attn.v_proj.sconv.static_weight", convz);
       } else {
-        y.kconv = fv_f32(pk, sp + "self_attn.k_proj.sconv.conv1d.weight");
-        y.vconv = fv_f32(pk, sp + "self_attn.v_proj.sconv.conv1d.weight");
+        y.kconv = fv_f32(pk, sp + "self_attn.k_proj.sconv.conv1d.weight", convz);
+        y.vconv = fv_f32(pk, sp + "self_attn.v_proj.sconv.conv1d.weight", convz);
       }
 
-      y.qscale = fv_b16(pk, sp + "self_attn.q_proj.norm.scale");
-      y.rscale = fv_b16(pk, sp + "self_attn.relative_position_bias.norm.scale");
-      y.relproj = fv_b16(pk, sp + "self_attn.relative_position_bias.proj");
+      y.qscale = fv_b16(pk, sp + "self_attn.q_proj.norm.scale", qz);
+      y.rscale = fv_b16(pk, sp + "self_attn.relative_position_bias.norm.scale", relz);
+      y.relproj = fv_b16(pk, sp + "self_attn.relative_position_bias.proj", (size_t)cfg.Dr * cfg.rel_extent);
       {
-        const float* pj = pk.ptr<float>(sp + "self_attn.relative_position_bias.proj");
+        const std::vector<float> pjv = pk.vec<float>(sp + "self_attn.relative_position_bias.proj", (size_t)cfg.Dr * cfg.rel_extent);
+        const float* pj = pjv.data();
         y.projT = c.alloc((size_t)cfg.Dr * cfg.rel_extent * 4);
         float* t = y.projT.ptr<float>();
         for (int j = 0; j < cfg.Dr; j++)
           for (int d = 0; d < cfg.rel_extent; d++) t[(size_t)d * cfg.Dr + j] = pj[(size_t)j * cfg.rel_extent + d];
       }
-      y.aconv = fv_f32(pk, sp + "post_attention_convolution.conv1d.weight");
-      y.mconv = fv_f32(pk, sp + "post_mlp_convolution.conv1d.weight");
-      y.router = fv_b16(pk, sp + "mlp.gate.weight");
+      y.aconv = fv_f32(pk, sp + "post_attention_convolution.conv1d.weight", Dz * cfg.conv * 4);
+      y.mconv = fv_f32(pk, sp + "post_mlp_convolution.conv1d.weight", Dz * cfg.conv * 4);
+      y.router = fv_b16(pk, sp + "mlp.gate.weight", (size_t)E * Dz);
       y.rbias = c.alloc((size_t)E * 4);
       memcpy(y.rbias.ptr<void>(), all_rbias + (size_t)l * E, (size_t)E * 4);
 
       // Native FV51MAC1 sub-2-bit MoE experts (~3.49 GB total across all 24 layers; zero dequantization blowup)
-      BufRef meta_buf = fv_f32(pk, Lx + ".moe.meta");
+      // Pack checked every expert's bit widths (4..8) and that its payload lies inside gu_pay / dn_pay.
+      BufRef meta_buf = fv_f32(pk, Lx + ".moe.meta", (size_t)E * 16);
       y.fv_gu.on = true;
-      y.fv_gu.pay = fv_f32(pk, Lx + ".moe.gu_pay");
-      y.fv_gu.al = fv_f32(pk, Lx + ".moe.gu_al");
+      y.fv_gu.pay = fv_f32(pk, Lx + ".moe.gu_pay", 0);
+      y.fv_gu.al = fv_f32(pk, Lx + ".moe.gu_al", (size_t)E * 2 * I * 2);
       y.fv_gu.meta = meta_buf;
-      y.fv_gu.Q = fv_f32(pk, Lx + ".Q.gu");
-      y.fv_gu.sg = fv_f32(pk, Lx + ".sg.gu");
+      y.fv_gu.Q = fv_f32(pk, Lx + ".Q.gu", 81 * 4);
+      y.fv_gu.sg = fv_f32(pk, Lx + ".sg.gu", Dz * 4);
 
       y.fv_dn.on = true;
-      y.fv_dn.pay = fv_f32(pk, Lx + ".moe.dn_pay");
-      y.fv_dn.al = fv_f32(pk, Lx + ".moe.dn_al");
+      y.fv_dn.pay = fv_f32(pk, Lx + ".moe.dn_pay", 0);
+      y.fv_dn.al = fv_f32(pk, Lx + ".moe.dn_al", (size_t)E * Dz * 2);
       y.fv_dn.meta = meta_buf;
-      y.fv_dn.Q = fv_f32(pk, Lx + ".Q.dn");
-      y.fv_dn.sg = fv_f32(pk, Lx + ".sg.dn");
+      y.fv_dn.Q = fv_f32(pk, Lx + ".Q.dn", 81 * 4);
+      y.fv_dn.sg = fv_f32(pk, Lx + ".sg.dn", (size_t)I * 4);
 
       if (y.loop) {
         y.gq = fv_gate(pk, sp + "q_message_gate");

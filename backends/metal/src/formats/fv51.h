@@ -1,14 +1,28 @@
-// Fermion FV51MAC1 container reader and dequantizer (Neutrino-2 / Inkling-2-Mini, Apache-2.0).
-// Reads a FV51MAC1 .weights file (or a directory containing one) directly into Inkling's native
-// bf16 linears/embed/head and MXFP8 routed experts (lossless wrt the sub-2-bit source weights).
+// Fermion FV51MAC1 container reader (Neutrino-2, an Inkling-2-Mini-shaped model; Apache-2.0).
+// Reads a FV51MAC1 .weights file (or a directory containing one) for models/inkling/model.h's native packed path.
+//
+// The file is untrusted input. Pack's constructor validates everything the Inkling loader and the fv51 kernels read
+// before any of it is used, and refuses the file (message on stderr, exit status 1) otherwise:
+//   - the header: its length against the file, at most kMaxHeader bytes, parsed by core/json.h (UTF-8, nesting <= 256,
+//     range-checked integers);
+//   - the tensor table: unique non-empty names, offset + nbytes inside the file (overflow-safe), at most kMaxEntries;
+//   - the config: the dimensions the kernels hard-code are pinned (D 2304, I 1152, 24 x 128 query heads, 8 KV heads,
+//     d_rel 16, conv 4), everything else is bounded, and local_layer_ids must name layers that exist;
+//   - every tensor the loader reads must hold at least the bytes the loader and kernels read from it;
+//   - table contents that become indices: the embedding's tier / row tables, the head's tier counts and permutation,
+//     the experts' per-expert bit widths and payload offsets, attn_bits, embed_meta.tail_r.
+// No typed pointer into the mapping is handed out: readers copy (memcpy) into aligned memory, so a tensor at an odd
+// offset is read correctly. tools/fv51_test.cc exercises this on synthetic valid, truncated and corrupted files.
 #pragma once
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <stdexcept>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -18,6 +32,10 @@
 #include "../core/json.h"
 
 namespace fv51 {
+
+static constexpr uint64_t kMaxHeader = 256ull << 20;  // bytes of JSON header
+static constexpr size_t kMaxEntries = 1u << 20;
+static constexpr size_t kMaxName = 512;
 
 struct Entry {
   size_t offset = 0;
@@ -58,7 +76,7 @@ static inline std::string find_weights(const std::string& path) {
   return found;
 }
 
-// Half <-> float helpers (IEEE 754 binary16, round-to-nearest-even via __fp16 on arm64).
+// Half <-> float helpers (IEEE 754 binary16 via __fp16 on arm64).
 static inline float f16_to_f32(uint16_t h) {
   __fp16 v;
   memcpy(&v, &h, 2);
@@ -74,66 +92,6 @@ static inline uint16_t f32_to_bf16(float x) {
   return (uint16_t)(u >> 16);
 }
 
-// Encode float -> OCP FP8 E4M3FN (finite codes only, max 448.0, no NaN 0x7F/0xFF).
-static inline uint8_t f32_to_e4m3(float x) {
-  uint32_t u;
-  memcpy(&u, &x, 4);
-  uint8_t sign = (u >> 24) & 0x80u;
-  float ax = std::fabs(x);
-  if (ax >= 448.f) return sign | 0x7Eu;  // clamp to max finite 448.0
-  if (ax < 0.0009765625f) return sign;  // < 2^-10 -> rounds to 0 (smallest subnormal is 2^-9)
-  if (ax < 0.015625f) {                 // subnormal: < 2^-6, step 2^-9
-    int m = (int)std::lrintf(ax * 512.f);
-    if (m <= 0) return sign;
-    if (m >= 8) return sign | 0x08u;    // 2^-6 = exp 1, mant 0
-    return sign | (uint8_t)m;
-  }
-  // Normal: exp in [1..15], bias 7 -> f32 exp - 120
-  uint32_t au = u & 0x7FFFFFFFu;
-  int e = (int)(au >> 23) - 120;
-  uint32_t frac = au & 0x7FFFFFu;
-  // Round 23-bit mantissa to 3 bits (round-to-nearest-even)
-  uint32_t m = frac >> 20;
-  uint32_t rem = frac & 0xFFFFFu;
-  if (rem > 0x80000u || (rem == 0x80000u && (m & 1u))) {
-    m++;
-    if (m == 8u) { m = 0; e++; }
-  }
-  if (e >= 15 && m >= 7) return sign | 0x7Eu;  // avoid NaN (exp=15, m=7)
-  if (e > 15) return sign | 0x7Eu;
-  return sign | (uint8_t)((e << 3) | m);
-}
-
-// Quantize a row of K floats (K % 32 == 0) into OCP MXFP8: w[K] (F8_E4M3) + s[K/32] (E8M0).
-static inline void quant_row_mxfp8(const float* src, int K, uint8_t* w_dst, uint8_t* s_dst) {
-  const int G = K / 32;
-  for (int g = 0; g < G; g++) {
-    const float* x = src + g * 32;
-    float amax = 0.f;
-    for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(x[i]));
-    if (amax == 0.f) {
-      s_dst[g] = 0;
-      memset(w_dst + g * 32, 0, 32);
-      continue;
-    }
-    // Choose E8M0 exponent e so that amax / 2^(e - 127) <= 448.0f
-    // i.e. 2^(e - 127) >= amax / 448.0f -> e = ceil(log2(amax / 448.0f)) + 127
-    float ratio = amax * (1.f / 448.f);
-    int exp2 = 0;
-    float mant = std::frexp(ratio, &exp2);  // ratio = mant * 2^exp2, mant in [0.5, 1.0)
-    // If mant == 0.5, log2(ratio) = exp2 - 1 (exact power of 2); else ceil(log2(ratio)) = exp2.
-    int e = (mant == 0.5f ? exp2 - 1 : exp2) + 127;
-    if (e < 1) e = 1;
-    if (e > 254) e = 254;
-    s_dst[g] = (uint8_t)e;
-    uint32_t inv_bits = (uint32_t)(254 - e) << 23;  // 2^(127 - e)
-    float inv_scale;
-    memcpy(&inv_scale, &inv_bits, 4);
-    uint8_t* wd = w_dst + g * 32;
-    for (int i = 0; i < 32; i++) wd[i] = f32_to_e4m3(x[i] * inv_scale);
-  }
-}
-
 // Exact Lloyd-Max Gaussian N(0,1) centroid tables used by FV51MAC1.
 static constexpr float kNF3[8] = {
     -2.1519456f, -1.3439093f, -0.7560053f, -0.2450942f,
@@ -145,15 +103,6 @@ static constexpr float kNF4[16] = {
      0.1283950f,  0.3880483f,  0.6567591f,  0.9423405f,
      1.2562312f,  1.6180464f,  2.0690172f,  2.7325895f,
 };
-static inline void init_nf5(float out[32]) {
-  static constexpr uint16_t kBits[32] = {
-      0xC286, 0xC162, 0xC0A3, 0xC00F, 0xBF27, 0xBE4F, 0xBD8D, 0xBCDA,
-      0xBC33, 0xBB2A, 0xB9FC, 0xB8D8, 0xB77A, 0xB54F, 0xB259, 0xAC39,
-      0x2C39, 0x3259, 0x354F, 0x377A, 0x38D8, 0x39FC, 0x3B2A, 0x3C33,
-      0x3CDA, 0x3D8D, 0x3E4F, 0x3F27, 0x400F, 0x40A3, 0x4162, 0x4286,
-  };
-  for (int i = 0; i < 32; i++) out[i] = f16_to_f32(kBits[i]);
-}
 
 // Build 65536 x 4 float codebook from 1024 x 4 int8 LUT.
 static inline std::vector<float> build_cb64(const int8_t* lut_i8) {
@@ -205,66 +154,19 @@ static inline void unrot_row(const float* src, float* dst, int B, int M, const f
   }
 }
 
-// Helper: extract 16-bit trellis indices from a single GPU-tiled stream (9 steps x 32 lanes x 16 symbols/step = 144 4-vecs).
-static inline void decode_hyb_stream_lane(const uint8_t* sbuf, int r, int lane, const float* cb64, float alpha, float* out) {
-  const int step_bytes = 64 * r;
-  // Reconstruct 144 symbols of r bits each (MSB-first within each step's words).
-  // For any r in {4,5,6,7,8}, 16 symbols = 16*r bits <= 128 bits.
-  uint8_t sym[144 + 4];
-  const uint32_t mask = (1u << r) - 1u;
-  const int pad = (r + 15) / r;  // 4,4,3,3,2 for r=4,5,6,7,8
-  for (int step = 0; step < 9; step++) {
-    const uint8_t* sb = sbuf + step * step_bytes;
-    __uint128_t chunk = 0;
-    if (r == 4) {
-      uint32_t w0, w1;
-      memcpy(&w0, sb + lane * 8, 4);
-      memcpy(&w1, sb + lane * 8 + 4, 4);
-      chunk = ((__uint128_t)w0 << 32) | w1;
-    } else if (r == 5) {
-      uint32_t w0, w1; uint16_t w2;
-      memcpy(&w0, sb + lane * 8, 4);
-      memcpy(&w1, sb + lane * 8 + 4, 4);
-      memcpy(&w2, sb + 256 + lane * 2, 2);
-      chunk = ((__uint128_t)w0 << 48) | ((__uint128_t)w1 << 16) | w2;
-    } else if (r == 6) {
-      uint32_t w0, w1, w2;
-      memcpy(&w0, sb + lane * 8, 4);
-      memcpy(&w1, sb + lane * 8 + 4, 4);
-      memcpy(&w2, sb + 256 + lane * 4, 4);
-      chunk = ((__uint128_t)w0 << 64) | ((__uint128_t)w1 << 32) | w2;
-    } else if (r == 7) {
-      uint32_t w0, w1, w2; uint16_t w3;
-      memcpy(&w0, sb + lane * 8, 4);
-      memcpy(&w1, sb + lane * 8 + 4, 4);
-      memcpy(&w2, sb + 256 + lane * 4, 4);
-      memcpy(&w3, sb + 384 + lane * 2, 2);
-      chunk = ((__uint128_t)w0 << 80) | ((__uint128_t)w1 << 48) | ((__uint128_t)w2 << 16) | w3;
-    } else {  // r == 8
-      uint32_t w0, w1, w2, w3;
-      memcpy(&w0, sb + lane * 16, 4);
-      memcpy(&w1, sb + lane * 16 + 4, 4);
-      memcpy(&w2, sb + lane * 16 + 8, 4);
-      memcpy(&w3, sb + lane * 16 + 12, 4);
-      chunk = ((__uint128_t)w0 << 96) | ((__uint128_t)w1 << 64) | ((__uint128_t)w2 << 32) | w3;
-    }
-    for (int k = 0; k < 16; k++) {
-      int sh = (15 - k) * r;
-      sym[pad + step * 16 + k] = (uint8_t)((chunk >> sh) & mask);
-    }
-  }
-  // Tail-biting circular wrap
-  for (int j = 0; j < pad; j++) sym[j] = sym[144 + j];
-  for (int t = 0; t < 144; t++) {
-    uint32_t st = 0;
-    for (int j = 1; j <= pad; j++) st = (st << r) | sym[t + j];
-    const float* v = cb64 + (st & 0xFFFFu) * 4;
-    out[t * 4 + 0] = v[0] * alpha;
-    out[t * 4 + 1] = v[1] * alpha;
-    out[t * 4 + 2] = v[2] * alpha;
-    out[t * 4 + 3] = v[3] * alpha;
-  }
-}
+// The model dimensions, read from the header's config exactly as models/inkling/model.h's InkConfig reads them
+// (same keys, same defaults), but range-checked. Inkling's FV51 constructor refuses a config whose InkConfig differs.
+struct Dims {
+  int D = 2304, L = 24, H = 24, Hkv = 8, Dh = 128, V = 201024, Vu = 200058, Dr = 16, rel_extent = 1024, window = 1024;
+  int E = 128, K = 8, I = 1152, conv = 4, core_start = 6, core_end = 18, passes = 3, rank = 64, block = 6;
+  std::vector<bool> global;
+  int nloop() const { return core_end - core_start; }
+};
+
+// Fixed sizes of the FV51 layout (the kernels hard-code them): rotations are 9 blocks of 256 (D) or 128 (I) and
+// 3 blocks of 1024 (the 3072 attention output), with Q [9][9] / [3][3] f32 and sg [K] f32; EoRA adapters are rank 32;
+// trellis streams are 144 symbols of r bits (r in 4..8) and 4 values each, 576 values a stream.
+static constexpr int kRotB = 9, kRotOB = 3, kEoraRank = 32, kMaxDyn = 32, kStreamVals = 576;
 
 struct Pack {
   std::string path;
@@ -273,54 +175,45 @@ struct Pack {
   const uint8_t* base = nullptr;
   json::Value header;
   json::Value config;
+  Dims dims;
   std::unordered_map<std::string, Entry> entries;
   std::unordered_map<std::string, int> attn_bits;
   int head_n4 = 0, head_n3 = 0, head_nt = 0, head_n0 = 0;
   int embed_tail_r = 7;
-  float nf5[32] = {};
-  std::vector<float> cb_exp;
   std::vector<float> cb_vocab;
+
+  [[noreturn]] void refuse(const std::string& what) const {
+    fprintf(stderr, "fv51: %s: %s (refusing the file)\n", path.c_str(), what.c_str());
+    exit(1);
+  }
 
   explicit Pack(const std::string& weights_path) : path(weights_path) {
     fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "fv51: cannot open %s\n", path.c_str()); exit(1); }
+    if (fd < 0) refuse("cannot open");
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || st.st_size < 16) { fprintf(stderr, "fv51: invalid file %s\n", path.c_str()); exit(1); }
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 16) refuse("not a regular file of at least 16 bytes");
     file_size = (size_t)st.st_size;
     void* p = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (p == MAP_FAILED) { fprintf(stderr, "fv51: mmap failed for %s\n", path.c_str()); exit(1); }
+    if (p == MAP_FAILED) refuse("mmap failed");
     base = (const uint8_t*)p;
-    if (memcmp(base, "FV51MAC1", 8) != 0) { fprintf(stderr, "fv51: bad magic in %s\n", path.c_str()); exit(1); }
+    if (memcmp(base, "FV51MAC1", 8) != 0) refuse("bad magic");
     uint64_t hdr_len = 0;
     memcpy(&hdr_len, base + 8, 8);
-    if (16 + hdr_len > file_size) { fprintf(stderr, "fv51: truncated header in %s\n", path.c_str()); exit(1); }
-    std::string hdr_str((const char*)(base + 16), (size_t)hdr_len);
-    header = json::parse(hdr_str);
-    config = header["config"];
-    if (header.has("attn_bits")) {
-      for (auto& kv : header["attn_bits"].o) attn_bits[kv.first] = (int)kv.second.n;
+    if (hdr_len > file_size - 16) refuse("header length " + std::to_string(hdr_len) + " runs past the end of the file");
+    if (hdr_len > kMaxHeader) refuse("header length " + std::to_string(hdr_len) + " is over the limit");
+    try {
+      header = json::parse(std::string((const char*)(base + 16), (size_t)hdr_len));
+      if (header.type != json::Value::Obj) refuse("header is not a JSON object");
+      config = header["config"];
+      if (config.type != json::Value::Obj) refuse("header has no config object");
+      read_dims();
+      read_table((size_t)(16 + hdr_len));
+      read_meta();
+    } catch (const std::exception& ex) {
+      refuse(std::string("malformed header: ") + ex.what());
     }
-    if (header.has("head_meta")) {
-      auto& hm = header["head_meta"];
-      head_n4 = (int)hm["n4"].n;
-      head_n3 = (int)hm["n3"].n;
-      head_nt = (int)hm["nt"].n;
-      head_n0 = (int)hm["n0"].n;
-    }
-    if (header.has("embed_meta") && header["embed_meta"].has("tail_r")) {
-      embed_tail_r = (int)header["embed_meta"]["tail_r"].n;
-    }
-    for (auto& ev : header["entries"].a) {
-      Entry e;
-      e.offset = (size_t)ev["offset"].n;
-      e.nbytes = (size_t)ev["nbytes"].n;
-      e.dtype = ev["dtype"].s;
-      for (auto& s : ev["shape"].a) e.shape.push_back((int64_t)s.n);
-      entries[ev["name"].s] = std::move(e);
-    }
-    init_nf5(nf5);
-    cb_exp = build_cb64(ptr<int8_t>("exp_lut_i8"));
-    cb_vocab = build_cb64(ptr<int8_t>("vocab_lut_i8"));
+    check_layout();
+    cb_vocab = build_cb64((const int8_t*)bytes("vocab_lut_i8", 1024 * 4));
   }
 
   ~Pack() {
@@ -333,98 +226,278 @@ struct Pack {
   bool has(const std::string& name) const { return entries.count(name) > 0; }
   const Entry& info(const std::string& name) const {
     auto it = entries.find(name);
-    if (it == entries.end()) { fprintf(stderr, "fv51: missing tensor '%s'\n", name.c_str()); exit(1); }
+    if (it == entries.end()) refuse("missing tensor '" + name + "'");
     return it->second;
   }
-  template <class T> const T* ptr(const std::string& name) const {
-    return (const T*)(base + info(name).offset);
+  // The tensor's bytes, refusing a tensor shorter than `need` bytes. Never cast the result to a wider type: copy.
+  const uint8_t* bytes(const std::string& name, size_t need) const {
+    const Entry& e = info(name);
+    if (e.nbytes < need)
+      refuse("tensor '" + name + "' holds " + std::to_string(e.nbytes) + " bytes, " + std::to_string(need) + " needed");
+    return base + e.offset;
+  }
+  // `count` elements of T copied out of the mapping (alignment-free).
+  template <class T> std::vector<T> vec(const std::string& name, size_t count) const {
+    if (count > SIZE_MAX / sizeof(T)) refuse("tensor '" + name + "': element count overflows");
+    const uint8_t* p = bytes(name, count * sizeof(T));
+    std::vector<T> v(count);
+    if (count) memcpy(v.data(), p, count * sizeof(T));
+    return v;
+  }
+  // A tensor's element count as stored: 4-byte elements for "<f4", else 2-byte (f16 / bf16).
+  size_t elem_bytes(const std::string& name) const { return info(name).dtype == "<f4" ? 4 : 2; }
+  int64_t dim0(const std::string& name) const {
+    const Entry& e = info(name);
+    if (e.shape.empty()) refuse("tensor '" + name + "' has no shape");
+    return e.shape[0];
   }
 
-  // Decode a 4-bit g128 GPU-tiled linear [N, K] into unrotated f32 [N, K].
-  // pay: [N/32, K/32, 32, 16] bytes; sc: [N/32, K/128, 32] f16.
-  void decode_nf4_g128(const std::string& pay_name, const std::string& sc_name, int N, int K,
-                       int B, int M, const float* Q, const float* sg, float* dst) const {
-    const uint8_t* pay = ptr<uint8_t>(pay_name);
-    const uint16_t* sc = ptr<uint16_t>(sc_name);
-    const int nblk = N / 32, ksteps = K / 32, ng = K / 128;
-    std::vector<float> tmp(K);
-    for (int blk = 0; blk < nblk; blk++) {
-      const uint8_t* pb = pay + (size_t)blk * ksteps * 32 * 16;
-      const uint16_t* sb = sc + (size_t)blk * ng * 32;
-      for (int lane = 0; lane < 32; lane++) {
-        for (int ks = 0; ks < ksteps; ks++) {
-          const int g = ks / 4;
-          const float scale = f16_to_f32(sb[g * 32 + lane]);
-          const uint8_t* p = pb + ((size_t)ks * 32 + lane) * 16;
-          float* t = tmp.data() + ks * 32;
-          for (int i = 0; i < 16; i++) {
-            uint8_t b = p[i];
-            t[2 * i + 0] = kNF4[b & 0xFu] * scale;
-            t[2 * i + 1] = kNF4[(b >> 4) & 0xFu] * scale;
-          }
-        }
-        unrot_row(tmp.data(), dst + (size_t)(blk * 32 + lane) * K, B, M, Q, sg);
+  // Bytes of a 4-bit g128 / 5-bit g64 GPU-tiled linear [N, K] and its f16 scales.
+  static size_t nf4_pay(size_t N, size_t K) { return N * K / 2; }
+  static size_t nf4_sc(size_t N, size_t K) { return N * (K / 128) * 2; }
+  static size_t nf5_pay(size_t N, size_t K) { return N * K * 5 / 8; }
+  static size_t nf5_sc(size_t N, size_t K) { return N * (K / 64) * 2; }
+  // Bytes of one expert's trellis payload: N / 32 row blocks x (K / 576) streams, a stream 32 lanes x 144 r-bit
+  // symbols (576 r bytes; the kernels' 9 * 64 * r).
+  static size_t trellis_bytes(size_t N, size_t K, uint32_t r) { return N / 32 * (K / kStreamVals) * (size_t)kStreamVals * r; }
+  static std::string layer_tag(int l) {
+    char b[8];
+    snprintf(b, sizeof b, "L%02d", l);
+    return b;
+  }
+
+ private:
+  static int ival(const json::Value& v, const char* what) {
+    if (v.type != json::Value::Num) throw std::runtime_error(std::string(what) + " is not a number");
+    return v.i();
+  }
+  void read_dims() {
+    const json::Value& c = config.has("text_config") ? config["text_config"] : config;
+    if (c.type != json::Value::Obj) refuse("config.text_config is not an object");
+    Dims& d = dims;
+    auto gi = [&](const char* k, int& v) { if (c.has(k)) v = ival(c[k], k); };
+    gi("hidden_size", d.D); gi("num_hidden_layers", d.L); gi("num_attention_heads", d.H); gi("num_key_value_heads", d.Hkv);
+    gi("head_dim", d.Dh); gi("vocab_size", d.V); gi("unpadded_vocab_size", d.Vu); gi("d_rel", d.Dr);
+    gi("rel_extent", d.rel_extent); gi("sliding_window_size", d.window); gi("n_routed_experts", d.E);
+    gi("num_experts_per_tok", d.K); gi("intermediate_size", d.I); gi("sconv_kernel_size", d.conv);
+    gi("n_layers_per_attn_res_block", d.block);
+    if (c.has("loop_config")) {
+      const json::Value& l = c["loop_config"];
+      if (l.type != json::Value::Obj) refuse("config loop_config is not an object");
+      auto gl = [&](const char* k, int& v) { if (l.has(k)) v = ival(l[k], k); };
+      gl("core_start", d.core_start); gl("core_end", d.core_end); gl("num_passes", d.passes); gl("gate_rank", d.rank);
+    }
+    auto pin = [&](const char* k, int v, int want) {
+      if (v != want) refuse(std::string("config ") + k + " = " + std::to_string(v) + ": the FV51 kernels need " + std::to_string(want));
+    };
+    pin("hidden_size", d.D, 2304); pin("intermediate_size", d.I, 1152); pin("num_attention_heads", d.H, 24);
+    pin("head_dim", d.Dh, 128); pin("num_key_value_heads", d.Hkv, 8); pin("d_rel", d.Dr, 16);
+    pin("sconv_kernel_size", d.conv, 4);
+    auto range = [&](const char* k, int v, int lo, int hi) {
+      if (v < lo || v > hi) refuse(std::string("config ") + k + " = " + std::to_string(v) + " is outside [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+    };
+    range("num_hidden_layers", d.L, 1, 64);
+    range("core_start", d.core_start, 0, d.L);
+    range("core_end", d.core_end, d.core_start, d.L);
+    range("num_passes", d.passes, 1, 8);
+    range("gate_rank", d.rank, 1, 1024);
+    range("n_layers_per_attn_res_block", d.block, 1, d.L);
+    range("n_routed_experts", d.E, 1, 1024);
+    range("num_experts_per_tok", d.K, 1, std::min(d.E, 32));
+    range("unpadded_vocab_size", d.Vu, 32, 1 << 20);
+    range("vocab_size", d.V, d.Vu, 1 << 20);
+    range("rel_extent", d.rel_extent, 1, 1 << 16);
+    range("sliding_window_size", d.window, 1, 1 << 20);
+    d.global.assign(d.L, true);
+    if (c.has("local_layer_ids")) {
+      const json::Value& ids = c["local_layer_ids"];
+      if (ids.type != json::Value::Arr) refuse("config local_layer_ids is not an array");
+      for (auto& v : ids.a) {
+        const int l = ival(v, "local_layer_ids[]");
+        range("local_layer_ids[]", l, 0, d.L - 1);
+        d.global[l] = false;
       }
+    } else {
+      for (int i = 0; i < d.L; i++) d.global[i] = (i + 1) % 6 == 0;
     }
   }
-
-  // Decode a 5-bit g64 GPU-tiled linear [N, K] into unrotated f32 [N, K].
-  // pay: [N/32, K/64, 1280] bytes; sc: [N/32, K/64, 32] f16.
-  void decode_nf5_g64(const std::string& pay_name, const std::string& sc_name, int N, int K,
-                      int B, int M, const float* Q, const float* sg, float* dst) const {
-    const uint8_t* pay = ptr<uint8_t>(pay_name);
-    const uint16_t* sc = ptr<uint16_t>(sc_name);
-    const int nblk = N / 32, ng = K / 64;
-    std::vector<float> tmp(K);
-    for (int blk = 0; blk < nblk; blk++) {
-      const uint8_t* pb = pay + (size_t)blk * ng * 1280;
-      const uint16_t* sb = sc + (size_t)blk * ng * 32;
-      for (int lane = 0; lane < 32; lane++) {
-        for (int g = 0; g < ng; g++) {
-          const float scale = f16_to_f32(sb[g * 32 + lane]);
-          const uint8_t* pg = pb + (size_t)g * 1280;
-          const uint8_t* lo_a = pg + lane * 16;
-          const uint8_t* lo_b = pg + 512 + lane * 16;
-          const uint8_t* hi = pg + 1024 + lane * 8;
-          float* t = tmp.data() + g * 64;
-          for (int i = 0; i < 16; i++) {
-            uint8_t b = lo_a[i];
-            int idx0 = 2 * i, idx1 = 2 * i + 1;
-            int h0 = (hi[idx0 >> 3] >> (idx0 & 7)) & 1;
-            int h1 = (hi[idx1 >> 3] >> (idx1 & 7)) & 1;
-            t[idx0] = nf5[(b & 0xFu) | (h0 << 4)] * scale;
-            t[idx1] = nf5[((b >> 4) & 0xFu) | (h1 << 4)] * scale;
-          }
-          for (int i = 0; i < 16; i++) {
-            uint8_t b = lo_b[i];
-            int idx0 = 32 + 2 * i, idx1 = 32 + 2 * i + 1;
-            int h0 = (hi[idx0 >> 3] >> (idx0 & 7)) & 1;
-            int h1 = (hi[idx1 >> 3] >> (idx1 & 7)) & 1;
-            t[idx0] = nf5[(b & 0xFu) | (h0 << 4)] * scale;
-            t[idx1] = nf5[((b >> 4) & 0xFu) | (h1 << 4)] * scale;
-          }
-        }
-        unrot_row(tmp.data(), dst + (size_t)(blk * 32 + lane) * K, B, M, Q, sg);
+  void read_table(size_t data_start) {
+    const json::Value& ents = header["entries"];
+    if (ents.type != json::Value::Arr) refuse("header has no entries array");
+    if (ents.a.size() > kMaxEntries) refuse("too many entries");
+    for (auto& ev : ents.a) {
+      if (ev.type != json::Value::Obj) refuse("an entry is not an object");
+      const json::Value& nm = ev["name"];
+      if (nm.type != json::Value::Str || nm.s.empty() || nm.s.size() > kMaxName) refuse("an entry has no valid name");
+      if (ev["offset"].type != json::Value::Num || ev["nbytes"].type != json::Value::Num)
+        refuse("entry '" + nm.s + "' has no numeric offset / nbytes");
+      const uint64_t off = ev["offset"].u64(), nb = ev["nbytes"].u64();
+      // Offsets count from the start of the file; the data must not overlap the magic, length or header.
+      if (off < data_start || off > file_size || nb > file_size - off)
+        refuse("entry '" + nm.s + "' (offset " + std::to_string(off) + ", " + std::to_string(nb) + " bytes) is outside the data");
+      Entry e;
+      e.offset = (size_t)off;
+      e.nbytes = (size_t)nb;
+      if (ev.has("dtype")) {
+        if (ev["dtype"].type != json::Value::Str || ev["dtype"].s.size() > 16) refuse("entry '" + nm.s + "' has a bad dtype");
+        e.dtype = ev["dtype"].s;
       }
+      if (ev.has("shape")) {
+        const json::Value& sh = ev["shape"];
+        if (sh.type != json::Value::Arr || sh.a.size() > 8) refuse("entry '" + nm.s + "' has a bad shape");
+        for (auto& s : sh.a) {
+          if (s.type != json::Value::Num) refuse("entry '" + nm.s + "' has a bad shape");
+          const int64_t v = s.i64();
+          if (v < 0 || v > (int64_t)1 << 40) refuse("entry '" + nm.s + "' has a bad shape");
+          e.shape.push_back(v);
+        }
+      }
+      if (!entries.emplace(nm.s, std::move(e)).second) refuse("duplicate entry '" + nm.s + "'");
     }
   }
-
-  // Add unrotated EoRA adapter (A [N, R] f16 @ B [R, K] f16) into dst [N, K] f32.
-  void add_eora(const std::string& a_name, const std::string& b_name, int N, int K, float* dst) const {
-    if (!has(a_name)) return;
-    const auto& ea = info(a_name);
-    const int R = (int)ea.shape[1];
-    const uint16_t* A = ptr<uint16_t>(a_name);
-    const uint16_t* B = ptr<uint16_t>(b_name);
-    std::vector<float> Bf((size_t)R * K);
-    for (size_t i = 0; i < Bf.size(); i++) Bf[i] = f16_to_f32(B[i]);
-    for (int n = 0; n < N; n++) {
-      float* dn = dst + (size_t)n * K;
-      for (int r = 0; r < R; r++) {
-        float a = f16_to_f32(A[(size_t)n * R + r]);
-        const float* br = Bf.data() + (size_t)r * K;
-        for (int k = 0; k < K; k++) dn[k] += a * br[k];
+  void read_meta() {
+    if (header.has("attn_bits")) {
+      const json::Value& ab = header["attn_bits"];
+      if (ab.type != json::Value::Obj) refuse("attn_bits is not an object");
+      for (auto& kv : ab.o) {
+        const int b = ival(kv.second, "attn_bits");
+        if (b != 4 && b != 5) refuse("attn_bits[" + kv.first + "] = " + std::to_string(b) + " (4 or 5)");
+        attn_bits[kv.first] = b;
       }
+    }
+    if (!header.has("head_meta")) refuse("header has no head_meta");
+    const json::Value& hm = header["head_meta"];
+    if (hm.type != json::Value::Obj) refuse("head_meta is not an object");
+    head_n4 = ival(hm["n4"], "head_meta.n4");
+    head_n3 = ival(hm["n3"], "head_meta.n3");
+    head_nt = ival(hm["nt"], "head_meta.nt");
+    head_n0 = ival(hm["n0"], "head_meta.n0");
+    if (header.has("embed_meta") && header["embed_meta"].has("tail_r")) embed_tail_r = ival(header["embed_meta"]["tail_r"], "embed_meta.tail_r");
+    if (embed_tail_r < 4 || embed_tail_r > 8) refuse("embed_meta.tail_r = " + std::to_string(embed_tail_r) + " (4..8)");
+  }
+  // Byte sizes of everything the loader (models/inkling/model.h, load_fv51 / fv_decode_unembed_row) and the kernels
+  // read, and the table contents that become indices.
+  void check_layout() const {
+    const Dims& d = dims;
+    const size_t D = d.D, I = d.I, H = d.H, Vu = d.Vu, E = d.E, qcols = (size_t)d.H * d.Dh, kvC = (size_t)d.Hkv * d.Dh;
+    const size_t rotQ = kRotB * kRotB * 4, rotOQ = kRotOB * kRotOB * 4;
+    // Head: four row tiers that partition the vocabulary, a permutation onto it, and the payload of each tier.
+    {
+      const int64_t n4 = head_n4, n3 = head_n3, nt = head_nt, n0 = head_n0;
+      if (n4 < 0 || n3 < 0 || nt < 0 || n0 < 0 || n4 % 32 || n3 % 32 || nt % 32 || n4 + n3 + nt + n0 != (int64_t)Vu)
+        refuse("head_meta tiers (n4 " + std::to_string(n4) + ", n3 " + std::to_string(n3) + ", nt " + std::to_string(nt) +
+               ", n0 " + std::to_string(n0) + ") must be multiples of 32 (n0 excepted) summing to the vocabulary " + std::to_string(Vu));
+      bytes("head.t0_w", (size_t)n0 * D * 2);
+      bytes("head.t1_pay", nf4_pay(n4, D));
+      bytes("head.t1_sc", nf4_sc(n4, D));
+      bytes("head.t2_pay", (size_t)n3 * D * 3 / 8);
+      bytes("head.t2_sc", (size_t)n3 * (D / 128) * 2);
+      bytes("head.t3_pay", (size_t)nt / 32 * 4 * 9 * 512);
+      bytes("head.t3_al", (size_t)nt * 2);
+      bytes("head.Q", rotQ);
+      bytes("head.sg", D * 4);
+      const std::vector<uint32_t> inv = vec<uint32_t>("head.inv_perm", Vu);
+      std::vector<uint8_t> seen(Vu, 0);
+      for (size_t t = 0; t < Vu; t++) {
+        if (inv[t] >= Vu || seen[inv[t]]) refuse("head.inv_perm is not a permutation of the vocabulary");
+        seen[inv[t]] = 1;
+      }
+    }
+    // Embedding: per token a tier (0 nf4, 1 nf3, 2 trellis tail, 3 f32) and a row inside that tier's tables.
+    {
+      const int r = embed_tail_r;
+      const size_t rows[4] = {
+          std::min(info("embed.q4_q").nbytes / (D / 2), info("embed.q4_sc").nbytes / ((D / 128) * 2)),
+          std::min(info("embed.q3_q").nbytes / (D * 3 / 8), info("embed.q3_sc").nbytes / ((D / 128) * 2)),
+          std::min(info("embed.tail_p").nbytes / ((size_t)4 * 18 * r), info("embed.tail_al").nbytes / 2),
+          info("embed.t0_w").nbytes / (D * 4)};
+      const std::vector<uint8_t> tier = vec<uint8_t>("embed.tier_of_tok", Vu);
+      const std::vector<uint32_t> row = vec<uint32_t>("embed.row_of_tok", Vu);
+      for (size_t t = 0; t < Vu; t++)
+        if (tier[t] > 3 || row[t] >= rows[tier[t]])
+          refuse("embed: token " + std::to_string(t) + " names tier " + std::to_string(tier[t]) + " row " + std::to_string(row[t]) +
+                 ", outside its table");
+      bytes("embed.Q", rotQ);
+      bytes("embed.sg", D * 4);
+    }
+    bytes("vocab_lut_i8", 1024 * 4);
+    bytes("exp_cb128k", 16384 * 4 * 2);
+    bytes("router_bias", (size_t)d.L * E * 4);
+    auto b16 = [&](const std::string& n, size_t count) { bytes(n, count * elem_bytes(n)); };
+    b16("side.embed_tokens.embed_norm.weight", D);
+    b16("side.norm.weight", D);
+    bytes("side.final_input.query", D * 4);
+    bytes("side.message_input.query", (size_t)d.nloop() * 4 * D * 4);
+    for (int l = 0; l < d.L; l++) {
+      const std::string Lx = layer_tag(l), sp = "side.layers." + std::to_string(l) + ".";
+      const bool global = d.global[l], loop = l >= d.core_start && l < d.core_end;
+      if (l > 0) bytes(sp + "attention_input.query", (global ? 3 : 1) * D * 4);
+      bytes(sp + "mlp_input.query", D * 4);
+      if (global) {
+        b16(sp + "q_input_layernorm.weight", D);
+        b16(sp + "k_input_layernorm.weight", D);
+        b16(sp + "v_input_layernorm.weight", D);
+      } else {
+        b16(sp + "input_layernorm.weight", D);
+      }
+      b16(sp + "post_attention_layernorm.weight", D);
+      bytes(Lx + ".Q.attn_in", rotQ); bytes(Lx + ".sg.attn_in", D * 4);
+      bytes(Lx + ".Q.o_in", rotOQ); bytes(Lx + ".sg.o_in", qcols * 4);
+      bytes(Lx + ".Q.gu", rotQ); bytes(Lx + ".sg.gu", D * 4);
+      bytes(Lx + ".Q.dn", rotQ); bytes(Lx + ".sg.dn", I * 4);
+      auto nf4 = [&](const std::string& n, size_t N, size_t K) { bytes(n + ".pay", nf4_pay(N, K)); bytes(n + ".sc", nf4_sc(N, K)); };
+      nf4(Lx + ".attn.q", qcols, D);
+      nf4(Lx + ".attn.og", qcols, D);
+      nf4(Lx + ".attn.rel", H * d.Dr, D);
+      nf4(Lx + ".attn.o", D, qcols);
+      for (const char* kv : {"k", "v"}) {
+        auto it = attn_bits.find(Lx + "." + kv);
+        const int bits = it == attn_bits.end() ? 4 : it->second;
+        const std::string n = Lx + ".attn." + kv;
+        if (bits == 5) { bytes(n + ".pay", nf5_pay(kvC, D)); bytes(n + ".sc", nf5_sc(kvC, D)); }
+        else nf4(n, kvC, D);
+      }
+      if (has(Lx + ".attn.q.eora_A")) { bytes(Lx + ".attn.q.eora_A", qcols * kEoraRank * 2); bytes(Lx + ".attn.q.eora_B", kEoraRank * D * 2); }
+      if (has(Lx + ".attn.o.eora_A")) { bytes(Lx + ".attn.o.eora_A", D * kEoraRank * 2); bytes(Lx + ".attn.o.eora_B", kEoraRank * qcols * 2); }
+      b16(sp + "self_attn.sink_proj.weight", H * D);
+      if (global) {
+        const int64_t ndyn = dim0(sp + "self_attn.k_proj.sconv.weight_proj.weight");
+        if (ndyn < 1 || ndyn > kMaxDyn) refuse("layer " + std::to_string(l) + ": " + std::to_string(ndyn) + " dynamic conv rows (1.." + std::to_string(kMaxDyn) + ")");
+        b16(sp + "self_attn.k_proj.sconv.weight_proj.weight", (size_t)ndyn * D);
+        b16(sp + "self_attn.v_proj.sconv.weight_proj.weight", (size_t)ndyn * D);
+        bytes(sp + "self_attn.k_proj.sconv.static_weight", (size_t)d.conv * kvC * 4);
+        bytes(sp + "self_attn.v_proj.sconv.static_weight", (size_t)d.conv * kvC * 4);
+      } else {
+        bytes(sp + "self_attn.k_proj.sconv.conv1d.weight", kvC * d.conv * 4);
+        bytes(sp + "self_attn.v_proj.sconv.conv1d.weight", kvC * d.conv * 4);
+      }
+      b16(sp + "self_attn.q_proj.norm.scale", qcols);
+      b16(sp + "self_attn.relative_position_bias.norm.scale", H * d.Dr);
+      bytes(sp + "self_attn.relative_position_bias.proj", (size_t)d.Dr * d.rel_extent * 4);  // read as f32 by the loader
+      bytes(sp + "post_attention_convolution.conv1d.weight", D * d.conv * 4);
+      bytes(sp + "post_mlp_convolution.conv1d.weight", D * d.conv * 4);
+      b16(sp + "mlp.gate.weight", E * D);
+      // Experts: per expert {gu bits, dn bits, gu offset, dn offset} (uint32 x 4); each expert's payload in bounds.
+      {
+        const std::vector<uint32_t> meta = vec<uint32_t>(Lx + ".moe.meta", E * 4);
+        const size_t gu_n = info(Lx + ".moe.gu_pay").nbytes, dn_n = info(Lx + ".moe.dn_pay").nbytes;
+        for (size_t e = 0; e < E; e++) {
+          const uint32_t rg = meta[e * 4 + 0], rd = meta[e * 4 + 1], og = meta[e * 4 + 2], od = meta[e * 4 + 3];
+          if (rg < 4 || rg > 8 || rd < 4 || rd > 8) refuse(Lx + " expert " + std::to_string(e) + ": bit widths must be 4..8");
+          const size_t bg = trellis_bytes(2 * I, D, rg), bd = trellis_bytes(D, I, rd);
+          if (og > gu_n || bg > gu_n - og || od > dn_n || bd > dn_n - od)
+            refuse(Lx + " expert " + std::to_string(e) + ": payload outside its tensor");
+        }
+        bytes(Lx + ".moe.gu_al", E * 2 * I * 2);
+        bytes(Lx + ".moe.dn_al", E * D * 2);
+      }
+      if (loop)
+        for (const char* gname : {"q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate"}) {
+          const std::string gp = sp + gname;
+          b16(gp + ".down_proj.weight", (size_t)d.rank * 2 * D);
+          b16(gp + ".forget_gate_proj.weight", D * d.rank);
+          b16(gp + ".message_gate_proj.weight", D * d.rank);
+        }
     }
   }
 };

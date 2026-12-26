@@ -24,6 +24,7 @@ seed_test         cc    -     -
 srvloop_test      cc    -     -
 kvelastic_test    cc    -     -
 gguf_fuzz_test    cc    1000  -
+fv51_test         cc    400   -
 schedloop_test    objc  -     -
 stephost_test     mtl   -     -
 ds_depth_test     mtl   -     -
