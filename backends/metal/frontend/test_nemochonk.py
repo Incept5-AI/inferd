@@ -225,5 +225,47 @@ class Split(unittest.TestCase):
         self.assertEqual(P.drain({}, "[THI"), (None, "[THI"))
 
 
+
+# serve.py's text decode with NemoChonk's drop_eos (pr0826 follow-up to #52): the end-of-reply token never reaches the
+# content, also when ignore_eos lets generation run past it; a "</s>" the model writes as ordinary tokens stays.
+import ast  # noqa: E402
+_SRC = os.path.join(HERE, "serve.py")
+_nodes = [n for n in ast.parse(open(_SRC).read()).body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in ("_text_skip", "Detok")]
+
+
+class FakeTok:  # id 2 is the eos token "</s>"; ids 60.. are single characters
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join("</s>" if i == 2 else chr(i) for i in ids)
+
+
+class EosInText(unittest.TestCase):
+    def ns(self, profile):
+        ns = {"tok": FakeTok(), "STOP": [2], "SKIP_IDS": frozenset(), "PROFILE": profile}
+        exec(compile(ast.Module(body=_nodes, type_ignores=[]), _SRC, "exec"), ns)
+        return ns
+
+    def served(self, ids, profile=P, body=None):
+        """-> (streamed text through Detok, whole text as choice_full decodes it), both through the profile's final()."""
+        ns = self.ns(profile)
+        skip = ns["_text_skip"](body or {"ignore_eos": True})
+        dt = ns["Detok"](skip)
+        streamed = "".join(dt.add(t) for t in ids) + dt.flush()
+        whole = FakeTok().decode([t for t in ids if t not in skip] if skip else ids)
+        return P.final(streamed)[1], P.final(whole)[1]
+
+    def test_eos_token_mid_reply_is_not_content(self):
+        ids = [ord(c) for c in "the story."] + [2] + [ord(c) for c in "A lighthouse"]
+        self.assertEqual(self.served(ids), ("the story.A lighthouse",) * 2)
+
+    def test_written_eos_text_stays(self):
+        ids = [ord(c) for c in "ends with </s> here"]
+        self.assertEqual(self.served(ids), ("ends with </s> here",) * 2)
+        call = [ord(c) for c in '[TOOL_CALLS]f[ARGS]{"t": "<s>old</s>"}']
+        self.assertIn("<s>old</s>", self.served(call)[0])
+
+    def test_other_profiles_unchanged(self):
+        self.assertEqual(self.ns(None)["_text_skip"]({}), frozenset())
+        self.assertEqual(self.ns(P)["_text_skip"]({}), frozenset([2]))
+
 if __name__ == "__main__":
     unittest.main()

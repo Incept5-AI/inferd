@@ -1170,6 +1170,17 @@ try:
                           "</arg_value>"))  # GLM's tool-call markers are special tokens too
 except Exception:  # a tokenizer without the HF surface (tests): nothing to skip
     SKIP_IDS = frozenset()
+
+
+def _text_skip(body):
+    """Token ids left out of a reply's text. skip_special_tokens: true -> SKIP_IDS. A profile with drop_eos (NemoChonk)
+    also never shows its end-of-reply token: a reply ends AT it, but under ignore_eos generation goes on past it, and
+    its text "</s>" reached the content (#52 stopped dropping the TEXT "</s>", which the model may write itself; 0.8.2
+    dropped it, so the served --ref against 0.8.2 differed). Keyed on the ids, so a "</s>" written as ordinary tokens stays."""
+    skip = SKIP_IDS if body.get("skip_special_tokens") is True else frozenset()
+    if getattr(globals().get("PROFILE"), "drop_eos", False):
+        skip = skip | frozenset(STOP)
+    return skip
 _TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\s]+)>(.*?)</function>\s*(?:</tool_call>|$)", re.S)
 _PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.S)
 
@@ -3688,7 +3699,7 @@ async def complete(body, prompts=None):
     # skip_special_tokens: true (explicitly; absent keeps inferd's behaviour, which is vLLM's output whenever the model
     # emits no special token outside the stop ids): special tokens are left out of the text (not of the token counts,
     # logprobs or stop handling). The reasoning and tool-call markers are never left out: the text is parsed on them.
-    skip = SKIP_IDS if body.get("skip_special_tokens") is True else frozenset()
+    skip = _text_skip(body)
     min_tokens = int(body.get("min_tokens") or 0)  # stop ids are masked and stop strings ignored until then
     user_stop_ids = [int(t) for t in body.get("stop_token_ids") or []]
     if not engine.alive:
