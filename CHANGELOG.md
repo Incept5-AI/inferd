@@ -22,6 +22,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   server never passes on, so every call came back as `inferd.incomplete_tool_call` with no `tool_calls`, and a streamed call's
   arguments lacked their closing brace. The last call of a reply is now complete when its arguments are whole JSON. The text
   `</s>` or `[TOOL_CALLS]` inside an argument no longer ends the call.
+- **NemoChonk with `tool_choice` `required` or a named function**: the reply was opened in Qwen's tool markup, which the model does
+  not know, so it often answered without a call. It now opens in Mistral's (`[TOOL_CALLS]name[ARGS]`).
 
 ## [0.8.2] - 2026-12-24
 

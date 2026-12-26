@@ -3209,10 +3209,11 @@ async def chat(req: Request):
     tc = v_tool_choice(body)  # required / a named function: the reply opens with the call's markup (thinking off)
     if tc not in (None, "none") and getattr(PROFILE, "no_force", False):  # Glimmer: the forced opening is Qwen markup
         return _echo_id(ApiError(400, f"tool_choice {tc!r} is not supported for this model; use \"auto\"").response(), xr)
+    forcer = PROFILE if hasattr(PROFILE, "force") else TOOL_DIALECT  # a profile's opening is in its model's own markup
     if tc == "required":
-        body["_force"] = TOOL_DIALECT.force()
+        body["_force"] = forcer.force()
     elif tc not in (None, "none"):
-        body["_force"] = TOOL_DIALECT.force(tc)
+        body["_force"] = forcer.force(tc)
     tr = Trace("/v1/chat/completions")
     _trace.set(tr)
     try:
@@ -3838,6 +3839,7 @@ async def complete(body, prompts=None):
     tc = v_tool_choice(body) if chat else None
     tools = body.get("tools") if chat and tc != "none" else None  # tool_choice none: tool markup stays text
     force = body.get("_force") if chat else None
+    own_force = force if hasattr(globals().get("PROFILE"), "force") else None  # the profile's split turns it into tool markup, as the reply
     one_call = body.get("parallel_tool_calls") is False
 
     # tool_choice naming a function: that call, once (vLLM); parallel_tool_calls false: one (ToolStream filters)
@@ -3911,7 +3913,7 @@ async def complete(body, prompts=None):
                     yield piece({"role": "assistant", "content": ""},
                                 **({"prompt_token_ids": prompt.get("tokens", [])} if want_ids else {}))
                 if ts is not None and force:  # tool_choice required / named: the reply opens inside the call
-                    for d in tool_deltas(ts.feed(force)):
+                    for d in tool_deltas(ts.feed((split(state, force)[1] or "") if own_force else force)):
                         yield piece(d)
                 if echo or (not chat and body.get("echo")):
                     text0 = echo if chat else prompt.get("text") or ""
@@ -4115,7 +4117,7 @@ async def complete(body, prompts=None):
         text = tok.decode([t for t in out if t not in skip] if skip else out, skip_special_tokens=False)
         reasoning = None
         if PROFILE:
-            reasoning, text = PROFILE.final(text)
+            reasoning, text = PROFILE.final((own_force or "") + text)
         elif thinking and (sp := split_think(text, THINK_END)) is not None:
             reasoning, text = sp
             text = text.lstrip("\n")
@@ -4148,7 +4150,7 @@ async def complete(body, prompts=None):
                 choices[-1].update(prompt_token_ids=prompts[i // n].get("tokens", []), token_ids=list(out))
             continue
         calls, diag = [], None
-        if force:
+        if force and not own_force:
             text = force + text
         if tools:  # the stream's parser (ToolStream), so both paths return the same calls
             ts = ToolStream(tools, tool_only, one_call, TOOL_DIALECT)
