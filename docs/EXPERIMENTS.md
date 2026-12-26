@@ -753,3 +753,9 @@ the first version of this change had them level.
 No task-level quality suite was run on either side, and no KL run against reference logits: which verify block
 length sits closest to an fp32 forward was not measured. `spec_test` was not run: it covers the greedy DFlash2 path, which this change does not touch. The chain-cost
 table (`COPY_COST`) is the default one, not re-measured for this model.
+
+**Diagnosed 2026-12-25: NemoChonk tool calls were always reported as cut off.** Symptom: `tool_calls` missing,
+`finish_reason` `stop`, and `inferd.incomplete_tool_call` holding the right name and the arguments without their last `}`.
+Evidence: the raw reply is a correct `[TOOL_CALLS]name[ARGS]{...}`; the unit tests passed because their canned replies end in the
+text `</s>`. Cause: `profiles/nemochonk.py` closed a call at that text, and the engine ends a reply at the token without sending it.
+Fix: at the end of a reply, a call whose arguments are whole JSON is complete; the tests now use replies as they are served.
