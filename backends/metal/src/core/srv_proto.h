@@ -8,6 +8,7 @@
 // against tools/testdata/srvproto_golden.txt, recorded from verbatim copies of the old server code.
 // The target (core::ServerLoop over a narrow per-model interface) is described in the same README.
 #pragma once
+#include "fast_pick.h"
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -714,13 +715,18 @@ inline int sample(const Dialect& d, const float* lg, int V, Stream& r) {
   }
   if (r.temperature > 0.f && (r.top_k <= 0 || r.top_k > 1024))
     return lproc::pick(lg, V, r.temperature, r.top_p, r.top_k, 0, r.rng);
-  int best = 0;
-  for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
-  if (r.temperature <= 0.f) return best;
-  std::vector<std::pair<float, int>> c(V);
-  for (int i = 0; i < V; i++) c[i] = {lg[i] / r.temperature, i};
+  if (r.temperature <= 0.f) return fpick::argmax_first(lg, V);
   const int k = std::min(std::min(r.top_k, V), 1024);  // top_k is 1..1024 here
-  std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
+  static thread_local std::vector<std::pair<float, int>> c;
+  fpick::top_k(lg, V, std::min(k + 1, V), c);  // the k largest and the next one, without sorting the vocabulary
+  for (auto& e : c) e.first /= r.temperature;
+  bool tie = false;
+  for (size_t i = 1; i < c.size(); i++) tie |= !(c[i - 1].first > c[i].first);
+  if (tie) {  // equal values among them: the original sort, because seeded replies depend on the order it gives ties
+    c.resize(V);
+    for (int i = 0; i < V; i++) c[i] = {lg[i] / r.temperature, i};
+    std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
+  }
   double mx = c[0].first, sum = 0;
   std::vector<double> p(k);
   for (int i = 0; i < k; i++) sum += p[i] = std::exp(c[i].first - mx);

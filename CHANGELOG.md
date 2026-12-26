@@ -18,6 +18,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   messages are encoded (same ids; a 39,000-token prompt took 27 ms a request) and an earlier reply enters the next prompt as the ids
   that were generated (`INFERD_GEN_IDS`, as for Qwen). `INFERD_NC_THINK_HISTORY=1` (off by default: it changes the prompt) shows the
   empty think block of thinking-off replies in the history as well, so a next turn reads the new messages only.
+- **NemoChonk decodes faster with many agents: tokens are picked without a scalar loop or a sort** (`src/core/fast_pick.h`): each row's
+  262,144 logits were scanned one after another while the GPU waited, 25 ms a step at 64 rows. NEON scans, a heap for `top_k`, and
+  on the Mac all rows side by side. Same tokens, same seeds. Every server that samples with `srv::sample` gets the faster scan.
 
 ### Fixed
 - **`nc_server` could crash on its first request** (Mac): the `NC_HEAT` thread looked its kernel up in the pipeline maps, which have no

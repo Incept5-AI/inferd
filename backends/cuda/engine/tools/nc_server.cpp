@@ -29,11 +29,7 @@
 static double gpu_used_gib() { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); return (t - f) / 1073741824.0; }
 static double gpu_total_gib() { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); return t / 1073741824.0; }
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-static int argmax_row(const float* x) {
-  int a = 0;
-  for (int i = 1; i < 262144; i++) if (x[i] > x[a]) a = i;
-  return a;
-}
+static int argmax_row(const float* x) { return fpick::argmax_first(x, 262144); }
 static constexpr int kMaxDraftSeqs = 4;
 static const srv::Dialect kNc{"nc_server", false, false, true, 1, true, 256, true};
 
@@ -539,6 +535,13 @@ int main(int argc, char** argv) {
         const double gpu = m.step(seqs);
         const double dt = now() - t1;
         slog.t2 = now(); slog.gpu = gpu; slog.rows = (int)seqs.size();
+        // Every row's token first, side by side (a row reads its own logits and changes only its request's sampler state): one
+        // after another, 64 rows kept the GPU waiting for 25 ms. They are then handed on in order, as before.
+        std::vector<int> pick(seqs.size(), -1);
+        fpick::par_rows(seqs.size(), [&](size_t j) {
+          Req* r = who[j];
+          if (r->decoding || r->fed.size() + seqs[j].n == r->prompt.size()) pick[j] = tok.draw(*r, m.logit_rows() + j * V, V);
+        });
         for (size_t j = 0; j < seqs.size(); j++) {
           Req* r = who[j];
           const float* row = m.logit_rows() + (size_t)j * V;
@@ -546,7 +549,7 @@ int main(int argc, char** argv) {
             r->fed.push_back(seqs[j].tok[0]);
             r->t_dec += dt;
             r->n_dec++;
-            tok(*r, -1, row, V);
+            tok(*r, pick[j], row, V);
             continue;
           }
           r->fed.insert(r->fed.end(), seqs[j].tok, seqs[j].tok + seqs[j].n);
@@ -561,7 +564,7 @@ int main(int argc, char** argv) {
           if (r->fed.size() == r->prompt.size()) {
             r->decoding = true;
             r->t_first = now();
-            tok(*r, -1, row, V);
+            tok(*r, pick[j], row, V);
           }
         }
       };
