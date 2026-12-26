@@ -37,6 +37,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk refused strict JSON schemas** (HTTP 400, "not supported by nc_server yet"): `response_format` `json_schema` with
   `strict: true` now takes the instruct, validate and retry path of schemas that are not strict. `json_constrained` in the reply says
   that decoding was not constrained, and `"constrained": true` still gets the error.
+- **NemoChonk conversations with several images were refused**: the default size limit of a request line counted text only (64 MiB up
+  to 786k tokens of context), while an image token is an 8 KB row and every turn sends all images again. The default now leaves room for
+  131,072 image tokens (`INFERD_MAX_LINE_MIB`, `INFERD_INBOX_MIB` as before).
 
 ## [0.8.2] - 2026-12-24
 
