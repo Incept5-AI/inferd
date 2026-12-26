@@ -46,6 +46,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk conversations with several images were refused**: the default size limit of a request line counted text only (64 MiB up
   to 786k tokens of context), while an image token is an 8 KB row and every turn sends all images again. The default now leaves room for
   131,072 image tokens (`INFERD_MAX_LINE_MIB`, `INFERD_INBOX_MIB` as before).
+- **A Mac release built on a newer macOS 27 no longer starts on an older one, where its kernels can't load** (0.8.2, built on 27.3, on
+  27.2.1): `BUILD-INFO` now names the oldest macOS the build may start on (`macos_min`, by default the build host's version;
+  `MACOS_MIN=27.N tools/package.sh` once the gates have passed on that version), and `install.sh` and `run.sh` refuse an older system and
+  say what to do. Only the major version was compared before.
 
 ## [0.8.2] - 2026-12-24
 

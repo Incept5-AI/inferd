@@ -12,7 +12,7 @@ Model: **Qwen3.8-27B** (mlx-community 4-bit, 8-bit or bf16) with the **incoai Qw
 - An M5-class or newer GPU (the kernels use the Metal 4 tensor units). M4-family GPUs work but are only lightly
   tested (Mac mini M4 Pro, 2026-11-01). Tested on M5 Ultra (Mac Studio), M5 Max
   (MacBook Pro), M5 Pro (Mac mini, 64 GB) and M6 (Mac mini, 32 GB).
-- macOS 27 for the prebuilt `build/` (`build/BUILD-INFO`; a build refuses to start on another macOS major). macOS 26
+- macOS 27 for the prebuilt `build/` (`build/BUILD-INFO`; a build refuses to start on another macOS major, or on a version older than its `macos_min`). macOS 26
   is a beta, source build only, and no 0.5.x release is tested on it: a macOS 26 Metal target computes wrong logits
   on macOS 27, so one build cannot serve both ([SUPPORT.md](../../SUPPORT.md#platforms)). To build from source, use Xcode (not just the Command Line Tools) and
   its Metal toolchain (`./build.sh`; if it reports "missing Metal Toolchain", run
