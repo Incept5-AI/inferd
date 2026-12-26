@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 691 knobs: 53 same-bits, 119 bit-changing, 282 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 147 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 692 knobs: 53 same-bits, 119 bit-changing, 282 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -676,7 +676,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_STRIDE` | tooling | all | 1 | 1 | 1 | 1 | nc_test / nc_check logits: write every Nth position's logits |
 | `NC_DECODE_TAIL` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: run the last N positions as one-row decode steps |
 
-## frontend (68)
+## frontend (69)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -687,6 +687,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_VISION_STATS` | tooling | front end | 0 | 0 | 0 | 0 | NemoChonk vision (test): print per-layer activation maxima |
 | `NC_VISION_PATCH_BUDGET` | tooling | front end | 12100 | 12100 | 12100 | 12100 | NemoChonk vision (Spark front end, vision_torch.py): patches per tower pass; images are batched under it, attention per image |
 | `INFERD_NC_THINK_OFF` | tooling | front end | - | - | - | - | NemoChonk profile: low = thinking-off is plain effort low (default: effort low + an empty [THINK][/THINK]) |
+| `INFERD_NC_THINK_HISTORY` | tooling | front end | 0 | 0 | 0 | 0 | NemoChonk profile, thinking off: 1 = the empty [THINK][/THINK] is shown before earlier replies too, so a next turn continues the cached tokens |
 | `INFERD_GLIMMER_EFFORT` | tooling | front end | - | - | - | - | Muse Glimmer profile: reasoning_effort when a request names none (low / medium / high / xhigh; default medium, not the template's xhigh) |
 | `INFERD_API_KEY` | tooling | front end | - | - | - | - | front end |
 | `INFERD_EQUIVALENT` | tooling | front end | - | - | - | - | run.sh |
