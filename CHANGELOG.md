@@ -13,6 +13,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- **NemoChonk on the Mac: the gated-delta mixer of a decode step runs as one kernel** instead of five that wait for each other in each
+  of 32 layers (with drafting six). The same bits; one agent 54.2 -> 55.6 tok/s. `NC_GDP_STEP=0` opts out.
+
 ## [0.8.3] - 2026-12-28
 
 Faster NemoChonk with many agents, NemoChonk tool calls and strict schemas that work, snapshot tiers that clean up

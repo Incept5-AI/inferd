@@ -534,9 +534,27 @@ struct Model {
     }
     return v;
   }();
+  // NC_GDP_STEP: a step's leading sequences of up to kStepRows rows (decoding, or verifying a draft) go through one kernel,
+  // same bits; what follows them (prompt chunks) through the staged ones
+  const bool gdp_step = knob::on(KN::NC_GDP_STEP);
+  static constexpr int kStepRows = 8;
+  int short_seqs = 0;  // how many those are; set per step
   void gdp(Enc& e, const Layer& y, int T, int S) {
-    const int C = cfg.convC(), N = y.np, H = cfg.gH;
+    const int C = cfg.convC(), N = y.np, H = cfg.gH, Sh = gdp_step ? short_seqs : 0;
     lin(e, xn, y.Wp, P, T, N, cfg.D, false, 0, &y.qWp);
+    const NcGdp a{T, H, cfg.dk, cfg.dv, cfg.NH, N, C + H * cfg.dv, C + H * cfg.dv + H * cfg.NH, C, 1.f / std::sqrt((float)cfg.dk), cfg.eps,
+                  tape_on ? 1 : 0, cfg.glo};
+    if (S > Sh) gdp_staged(e, y, a, S - Sh, BufRef(stab, (size_t)Sh * 16));
+    if (Sh) {  // after them: some of the staged kernels run over all rows of the step
+      e.k("nc_gdp_step").buf(0, P).buf(1, cst[y.gidx]).buf(2, y.convw).buf(3, y.alog).buf(4, y.dtb).buf(5, sst[y.gidx]).buf(6, y.onorm)
+          .buf(7, go).args(8, a).buf(9, stab).buf(10, tape_on ? tapes[y.gidx] : dummy).buf(11, tape_on ? tapec[y.gidx] : dummy);
+      e.groups(MTLSizeMake(H, Sh, 1), MTLSizeMake(256, 1, 1));
+    }
+    lin(e, go, y.Wo, u0, T, cfg.D, H * cfg.dv, false, 0, &y.qWo);
+  }
+  // P -> go for the S sequences in stab
+  void gdp_staged(Enc& e, const Layer& y, const NcGdp& a, int S, BufRef stab) {
+    const int T = a.T, C = cfg.convC(), N = y.np, H = cfg.gH;
     NcConv cv{T, C, N};
     e.k("nc_conv").buf(0, P).buf(1, cst[y.gidx]).buf(2, y.convw).buf(3, CV).args(4, cv).buf(5, rtab);
     e.threads(MTLSizeMake(C, T, 1), MTLSizeMake(256, 1, 1));
@@ -546,8 +564,6 @@ struct Model {
     }
     e.k("nc_conv_state").buf(0, P).buf(1, cst[y.gidx]).args(2, cv).buf(3, stab);
     e.threads(MTLSizeMake(C, S, 1), MTLSizeMake(256, 1, 1));
-    NcGdp a{T, H, cfg.dk, cfg.dv, cfg.NH, N, C + H * cfg.dv, C + H * cfg.dv + H * cfg.NH, C, 1.f / std::sqrt((float)cfg.dk), cfg.eps,
-            tape_on ? 1 : 0, cfg.glo};
     e.k("nc_gdp_prep").buf(0, CV).buf(1, P).buf(2, y.alog).buf(3, y.dtb).buf(4, Qn).buf(5, Kn).buf(6, Bt).buf(7, G).args(8, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(128, 1, 1));
     if (gdp_chunk && !tape_on && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_CHUNK: a reorder
@@ -573,7 +589,6 @@ struct Model {
     }
     e.k("nc_gdp_out").buf(0, O).buf(1, P).buf(2, y.onorm).buf(3, go).args(4, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(cfg.dv, 1, 1));
-    lin(e, go, y.Wo, u0, T, cfg.D, H * cfg.dv, false, 0, &y.qWo);
   }
   // maxn: the most keys a row of the step has (its position + 1)
   void attn(Enc& e, const Layer& y, int T, int maxn) {
@@ -819,6 +834,7 @@ struct Model {
       maxn = std::max(maxn, q.pos0 + q.n);
     }
     n_out = (int)orow.size();
+    short_seqs = (int)(std::find_if(seqs.begin(), seqs.end(), [](const Seq& q) { return q.n > kStepRows; }) - seqs.begin());
     const int S = (int)seqs.size();
     moe_tg = 0;
     for (const Seq& q : seqs) { if (q.n > kGroupRows) break; moe_tg += q.n; }

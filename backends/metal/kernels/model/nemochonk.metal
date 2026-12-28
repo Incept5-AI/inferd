@@ -280,6 +280,95 @@ kernel void nc_gdp_scan_blk(device const float* CV [[buffer(0)]], device const f
 #define NC_GDPB(RS, TB) template [[host_name("nc_gdp_scan_blk_" #RS "_" #TB)]] kernel void nc_gdp_scan_blk<RS, TB>(device const float*, device const float*, device const float*, device const float*, device const float*, device float*, device float*, constant NcGdp&, device const int4*, uint3, uint);
 NC_GDPB(1, 8) NC_GDPB(2, 8) NC_GDPB(4, 8) NC_GDPB(8, 8)
 
+// ---- the GDP mixer of a decode or verify step in one kernel (NC_GDP_STEP). nc_conv (+ nc_conv_tape), nc_conv_state,
+// nc_gdp_prep, nc_gdp_scan and nc_gdp_out are five or six dispatches a layer, each waiting for the one before; at one row each
+// is over in microseconds. Here are their expressions in the same order on the same lanes, with threadgroup memory between
+// the stages: same bits. A threadgroup is one head of one sequence and takes its few rows one after the other.
+// NH = 3, dk = 128, dv = 64. grid (H, S), 256 threads
+kernel void nc_gdp_step(device const bfloat* P [[buffer(0)]], device float* cst [[buffer(1)]], device const float* cw [[buffer(2)]],
+                        device const float* alog [[buffer(3)]], device const float* dtb [[buffer(4)]], device float* state [[buffer(5)]],
+                        device const bfloat* on [[buffer(6)]], device bfloat* Y [[buffer(7)]], constant NcGdp& a [[buffer(8)]],
+                        device const int4* sq [[buffer(9)]], device float* tape [[buffer(10)]], device float* tapec [[buffer(11)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int NH = 3, dk = 128, dv = 64, QK = dk + NH * dk, CH = QK + NH * dv;  // a head's channels: q, k [3], v [3]
+  threadgroup float tc[CH], ty[dv], red[2][8];
+  const int h = tg.x, H = a.H, i = tid / 4, c = tid % 4, C = H * CH;  // the scan: value row i, quarter c of the key columns
+  const auto chan = [&](int j) { return j < dk ? h * dk + j : j < QK ? H * dk + h * NH * dk + j - dk : H * QK + h * NH * dv + j - QK; };
+  const int4 q = sq[tg.y];
+  device float* cs = cst + (size_t)q.z * 3 * C;
+  device float* st = state + (((size_t)q.z * H + h) * dv + i) * dk + c * 32;
+  float S[32];
+  for (int j = 0; j < 32; j++) S[j] = st[j];
+  for (int t = q.x; t < q.x + q.y; t++) {
+    device const bfloat* p = P + (size_t)t * a.ld;
+    // nc_conv, nc_conv_tape
+    for (int j = tid; j < CH; j += 256) {
+      const int ch = chan(j);
+      float acc = 0;
+      for (int u = 0; u < 4; u++) {
+        const int tl = t - q.x - 3 + u;
+        acc = fma(cw[ch * 4 + u], tl >= 0 ? float(P[(size_t)(t - 3 + u) * a.ld + ch]) : cs[(3 + tl) * C + ch], acc);
+      }
+      tc[j] = silu(acc);
+      if (a.tape) for (int u = 0; u < 3; u++) {
+        const int m = t - q.x + 1 + u;
+        tapec[((size_t)t * 3 + u) * C + ch] = m < 3 ? cs[m * C + ch] : float(P[(size_t)(q.x + m - 3) * a.ld + ch]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // nc_gdp_prep: threads 0 .. 127 have q and k1, the others k0 and k2
+    const float2 n = float2(simd_sum(tc[tid] * tc[tid]), simd_sum(tc[tid + 256] * tc[tid + 256]));
+    if (lane == 0) { red[0][sg] = n.x; red[1][sg] = n.y; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int s0 = tid / 128 * 4;
+    const float2 rs = precise::rsqrt(float2(red[0][s0] + red[0][s0 + 1] + red[0][s0 + 2] + red[0][s0 + 3],
+                                            red[1][s0] + red[1][s0 + 1] + red[1][s0 + 2] + red[1][s0 + 3]) + 1e-6f);
+    tc[tid] = tid < dk ? tc[tid] * rs.x * a.scale : tc[tid] * rs.x;
+    tc[tid + 256] = tc[tid + 256] * rs.y;
+    float g = -precise::exp(alog[h]) * softplus(float(p[a.doff + h]) + dtb[h]);
+    if (a.glo < 0) g = clamp(g, a.glo, 0.f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // nc_gdp_scan
+    const float decay = precise::exp(g);
+    for (int j = 0; j < 32; j++) S[j] *= decay;
+    for (int u = 0; u < NH; u++) {
+      threadgroup const float* k = tc + dk + u * dk + c * 32;
+      float kv = 0;
+      for (int j = 0; j < 32; j++) kv = fma(S[j], k[j], kv);
+      kv += simd_shuffle_xor(kv, 1);
+      kv += simd_shuffle_xor(kv, 2);
+      const float delta = (tc[QK + u * dv + i] - kv) * sigm(float(p[a.boff + h * NH + u]));
+      for (int j = 0; j < 32; j++) S[j] = fma(delta, k[j], S[j]);
+    }
+    float o = 0;
+    for (int j = 0; j < 32; j++) o = fma(S[j], tc[c * 32 + j], o);
+    o += simd_shuffle_xor(o, 1);
+    o += simd_shuffle_xor(o, 2);
+    if (a.tape) {
+      device float* tp = tape + ((((size_t)t * H + h) * dv + i) * dk + c * 32);
+      for (int j = 0; j < 32; j++) tp[j] = S[j];
+    }
+    // nc_gdp_out
+    if (c == 0) ty[i] = o * silu(float(p[a.zoff + h * dv + i]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < dv) {
+      const float y2 = simd_sum(ty[tid] * ty[tid]);
+      if (lane == 0) red[0][sg] = y2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < dv) Y[((size_t)t * H + h) * dv + tid] = bfloat(float(on[h * dv + tid]) * (ty[tid] * precise::rsqrt((red[0][0] + red[0][1]) / dv + a.eps)));
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // the next row writes all of them again
+  }
+  for (int j = 0; j < 32; j++) st[j] = S[j];
+  for (int j = tid; j < CH; j += 256) {  // nc_conv_state: a thread owns its channels
+    const int ch = chan(j);
+    float n[3];
+    for (int u = 0; u < 3; u++) { const int m = q.y + u; n[u] = m < 3 ? cs[m * C + ch] : float(P[(size_t)(q.x + m - 3) * a.ld + ch]); }
+    for (int u = 0; u < 3; u++) cs[u * C + ch] = n[u];
+  }
+}
+
 // ---- GDP scan, chunked (NC_GDP_CHUNK, lane pf082m, 21 Dec): the same recurrence in the WY / chunked form of the gated
 // delta rule (Yang et al., "Gated Delta Networks"), for prefill steps without a tape. A REORDER (different fp32 sums than
 // nc_gdp_scan), so it is gated by D16, never assumed same-bits. Sub-tokens r = 3 t + u (the NH = 3 Householder steps of a
