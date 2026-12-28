@@ -846,7 +846,15 @@ struct Model {
         read(e, y0.ac.r, y0.anorm, xn, T);
         if (y0.b.ffn == 'E') read(e, y0.sr, y0.snorm, sc, T);
       }
+      std::vector<id<MTLCommandBuffer>> sent;
       for (size_t li = 0; li < Ls.size(); li++) {
+        if (early_commit && (li == 1 || li == 8) && !Enc::prof) {
+          e.end();
+          [cb commit];
+          sent.push_back(cb);
+          cb = [g.queue commandBufferWithUnretainedReferences];
+          e.restart(cb);
+        }
         const Layer& y = Ls[li];
         const bool moe_l = y.b.ffn == 'E';
         if (y.b.mixer == 'M') gdp(e, y, T, S);
@@ -877,11 +885,17 @@ struct Model {
       e.end();
       [cb commit];
       [cb waitUntilCompleted];
-      if (cb.error) { fprintf(stderr, "nemochonk: GPU error: %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
-      t = cb.GPUEndTime - cb.GPUStartTime;
+      sent.push_back(cb);
+      for (id<MTLCommandBuffer> c : sent)
+        if (c.error) { fprintf(stderr, "nemochonk: GPU error: %s\n", c.error.localizedDescription.UTF8String); exit(1); }
+      t = cb.GPUEndTime - sent[0].GPUStartTime;
     }
     return t;
   }
+  // NC_EARLY_COMMIT: the CPU hands a step to the GPU in three parts, the first block, the next seven and the rest, so that the GPU starts
+  // at once and does not wait for the encoding (0.4 ms, in the server up to 1.6: a core wakes up slowly after each step). The later
+  // parts keep no references to what they bind: a step waits for them, and all of it outlives the step. Same bits.
+  const bool early_commit = knob::on(KN::NC_EARLY_COMMIT);
   // one sequence: T tokens at pos0 in slot, logits for the last n_out rows
   double step(int slot, const int* tok, int pos0, int T, int n_out, const uint16_t* emb = nullptr, const int* eix = nullptr) {
     return step({Seq{slot, pos0, T, tok, n_out, emb, eix}});

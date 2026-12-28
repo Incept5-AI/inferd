@@ -13,6 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- **NemoChonk on the Mac: the GPU no longer waits while the CPU encodes a step.** It gets the step in three parts, the first block at once,
+  and the command buffers of the later parts don't retain what they bind. The same bits; a step takes 0.3 to 1 ms less, 3% with one to four
+  agents (Mac Studio M5 Ultra, 64 GPU cores). `NC_EARLY_COMMIT=0` opts out.
+
 ## [0.8.3] - 2026-12-28
 
 Faster NemoChonk with many agents, NemoChonk tool calls and strict schemas that work, snapshot tiers that clean up
