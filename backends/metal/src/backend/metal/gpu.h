@@ -234,6 +234,37 @@ struct Enc {
   void bar() { if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
   void phases_begin() { autobar = false; }
   void phases_end() { bar(); autobar = true; }
+  // Two chains of dispatches side by side, for code that is written one chain after the other. While `rec` points to a
+  // chain, calls are kept there instead of encoded; beside(a, b) then encodes the n-th dispatch of both, a barrier, the
+  // next of both, and so on. par(): the next dispatch joins the one before it. Dispatches that share a phase may not touch
+  // what one of them writes, nor may the chains, and every dispatch binds all it reads.
+  struct Op { char op; int i; size_t n, at; __unsafe_unretained id x; MTLSize a, b; };
+  struct Chain { std::vector<Op> ops; std::vector<char> args; };
+  Chain* rec = nullptr;
+  Enc& par() { if (rec) rec->ops.push_back({'+'}); return *this; }
+  bool play(const Chain& c, size_t& at) {  // the chain's next phase; false: it has no more
+    const size_t from = at;
+    while (at < c.ops.size()) {
+      const Op& o = c.ops[at++];
+      if (o.op == '+') continue;
+      if (o.op == 'k') [e setComputePipelineState:o.x];
+      else if (o.op == 'b') [e setBuffer:o.x offset:o.n atIndex:o.i];
+      else if (o.op == 'a') [e setBytes:c.args.data() + o.at length:o.n atIndex:o.i];
+      else {
+        o.op == 'g' ? groups(o.a, o.b) : threads(o.a, o.b);
+        if (at == c.ops.size() || c.ops[at].op != '+') break;
+      }
+    }
+    return at > from;
+  }
+  void beside(Chain& a, Chain& b) {
+    rec = nullptr;
+    phases_begin();
+    size_t i = 0, j = 0;
+    while (play(a, i) | play(b, j)) bar();
+    autobar = true;
+    for (Chain* c : {&a, &b}) c->ops.clear(), c->args.clear();
+  }
   void prof_flush() {
     [e endEncoding];
     [pcb commit];
@@ -246,7 +277,11 @@ struct Enc {
   Enc& k(const char* name) {
     if (hist) (*hist)[name]++;
     if (prof) pname = name;
-    [e setComputePipelineState:g.pso_ptr(name)];
+    return set(g.pso_ptr(name));
+  }
+  Enc& set(id<MTLComputePipelineState> p) {
+    if (rec) rec->ops.push_back({'k', 0, 0, 0, p});
+    else [e setComputePipelineState:p];
     return *this;
   }
   // A pipeline an op cached at its first use (refactor P16: per (op, shape bucket), no name built per call). `hist` is
@@ -255,7 +290,7 @@ struct Enc {
   struct Pso { id<MTLComputePipelineState> p = nil; std::string hist; };
   Enc& k(const Pso& c) {
     if (hist && !c.hist.empty()) (*hist)[c.hist]++;
-    if (prof && !c.hist.empty()) { pname = c.hist; [e setComputePipelineState:c.p]; return *this; }
+    if (prof && !c.hist.empty()) { pname = c.hist; return set(c.p); }
     return k(c.p);
   }
   Enc& k(id<MTLComputePipelineState> p) {
@@ -264,17 +299,27 @@ struct Enc {
       pname = it != g.pso_names.end() ? it->second : "(pipeline)";
       if (hist) (*hist)[pname]++;
     }
-    [e setComputePipelineState:p];
+    return set(p);
+  }
+  Enc& buf(int i, const BufRef& r) {
+    if (rec) rec->ops.push_back({'b', i, r.off, 0, r.buf});
+    else [e setBuffer:r.buf offset:r.off atIndex:i];
     return *this;
   }
-  Enc& buf(int i, const BufRef& r) { [e setBuffer:r.buf offset:r.off atIndex:i]; return *this; }
-  template <class T> Enc& args(int i, const T& v) { [e setBytes:&v length:sizeof(T) atIndex:i]; return *this; }
+  template <class T> Enc& args(int i, const T& v) {
+    if (!rec) { [e setBytes:&v length:sizeof(T) atIndex:i]; return *this; }
+    rec->ops.push_back({'a', i, sizeof(T), rec->args.size()});
+    rec->args.insert(rec->args.end(), (const char*)&v, (const char*)(&v + 1));
+    return *this;
+  }
   static inline uint64_t dispatches = 0;  // running count of kernel dispatches (profiling)
   void groups(MTLSize grid, MTLSize tg) {
+    if (rec) { rec->ops.push_back({'g', 0, 0, 0, nil, grid, tg}); return; }
     dispatches++; [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     if (prof) prof_flush(); else if (conc && autobar) bar();
   }
   void threads(MTLSize grid, MTLSize tg) {
+    if (rec) { rec->ops.push_back({'t', 0, 0, 0, nil, grid, tg}); return; }
     dispatches++; [e dispatchThreads:grid threadsPerThreadgroup:tg];
     if (prof) prof_flush(); else if (conc && autobar) bar();
   }

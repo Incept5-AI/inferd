@@ -13,6 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- **NemoChonk on the Mac: a block's routed experts run beside its mixer and shared expert**, which need nothing of each other until the
+  block's last write, and the attention's projections beside each other. The same bits; GPU time a step 16.1 -> 14.9 ms at one row,
+  52.5 -> 47.7 at 16, 103 -> 98 at 64, a 2,048-row prompt chunk 613 -> 570 (Mac Studio M5 Ultra, 64 GPU cores). `NC_BESIDE=0` opts out.
+
 ## [0.8.3] - 2026-12-28
 
 Faster NemoChonk with many agents, NemoChonk tool calls and strict schemas that work, snapshot tiers that clean up

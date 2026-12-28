@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 698 knobs: 59 same-bits, 119 bit-changing, 282 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 699 knobs: 59 same-bits, 119 bit-changing, 283 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -147,7 +147,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_MOE_MMA` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Spark): prefill-row routed experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in another order; a reorder, KL-gated). 0 = per-pair GEMV |
 | `NC_MOE_MMA_DECODE_MIN` | bit-changing | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): a step whose decode rows carry at least this many expert pairs (160 = 16 decoders) runs them on the tensor-core experts too (k_xmma: a reorder, through the formal D10 gate 18 Dec; never in a verify step); 0 = decode rows always on the per-pair arithmetic |
 
-## perf (291)
+## perf (292)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -433,6 +433,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_MOE_MMA_MIN` | bit-changing? | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): the fewest prefill-row expert pairs in a step that use NC_MOE_MMA |
 | `NC_SKINNY_MAX` | bit-changing? | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, opt-in): bf16 linears of 9..N-row steps on gemm_bf16_skinny (weights streamed once, split-K tensor cores; a reorder, +2-8% benchb); 0 = off |
 | `NC_SEL_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk sparse-attention prefill (nc_attn_sel) runs 2 / 4 / 8 heads a threadgroup (0 or 1 = one a threadgroup, the 0.8.1 kernel), loading each selected K / V row once for all of them (MQA); per head the same arithmetic in the same order: same bits (pf082m, 22 Dec: pfprof 32k +8.6% Nano, +8.8% Flas... |
+| `NC_BESIDE` | bit-changing? | all | 1 | 1 | 1 | 1 | NemoChonk (Mac): kernels of a block that do not need each other run side by side (a concurrent encoder): the routed experts beside the mixer and the shared expert, the attention's and the indexer's projections; same bits; 0 = one kernel after the other |
 | `NC_IX_TILE` | bit-changing? | all | 1 | 1 | 1 | 1 | NemoChonk (Mac + Spark): tiled DSA indexer scoring (Mac nc_ix_score_t, Spark k_ix_score_t: each key read once per 16 rows; k_ix_score's arithmetic spelled out, byte-identical since 19 Dec); 0 = k_ix_score. 128k prefill with NC_IX_RADIX: 618 -> 872 tok/s (nc_check bench, DGX Spark) |
 | `NC_IX_RADIX` | bit-changing? | all | 1 | 1 | 1 | 1 | NemoChonk (Mac + Spark): the DSA indexer's top-k threshold by an 8-bit radix select (4 passes over a row's scores instead of 32 bisection passes); the same threshold and keys; 0 = bisection |
 | `NC_XMMA_MT` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): k_xmma tiles of 16 x N pairs of one expert (1, 2 or 4); each dequantised weight slice serves N row groups; every row's mma sequence unchanged |

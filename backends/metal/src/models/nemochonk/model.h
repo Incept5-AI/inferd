@@ -578,7 +578,19 @@ struct Model {
   // maxn: the most keys a row of the step has (its position + 1)
   void attn(Enc& e, const Layer& y, int T, int maxn) {
     const int N = y.np, Dh = cfg.Dh;
+    // one phase for what reads only xn (par), the next for what reads only that: the K / V store, the indexer's keys and queries
     lin(e, xn, y.Wp, P, T, N, cfg.D, false, 0, &y.qWp);
+    const bool far = dsa && maxn > cfg.topk;  // the indexer picks the keys
+    const int ixr = 128 + cfg.ixH;            // wk (128) + weights_proj (ixH)
+    if (dsa) {
+      e.par();
+      lin(e, xn, y.ixkw, ixkwo, T, ixr, cfg.D);
+    }
+    if (far) {
+      const NcLn ln{T, cfg.D, cfg.D, 1e-6f};
+      e.par().k("nc_layernorm").buf(0, xn).buf(1, y.ixqn_w).buf(2, y.ixqn_b).buf(3, ixln).args(4, ln);
+      e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+    }
     id<MTLBuffer> k = kc[y.aidx], v = vc[y.aidx];
     NcKv kv{T, Dh, max_ctx, N, cfg.H * Dh, cfg.H * Dh + Dh};
     id<MTLBuffer> ks = ksc[y.aidx], vs = vsc[y.aidx];
@@ -586,16 +598,12 @@ struct Model {
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(Dh, 1, 1));
     NcAttn a{T, cfg.H, Dh, max_ctx, N, 1.f / std::sqrt((float)Dh)};
     if (dsa) {  // the indexer's keys for these rows (every step), then the selection when a row has > topk keys
-      NcLn ln{T, cfg.D, cfg.D, 1e-6f};
-      const int ixr = 128 + cfg.ixH;  // wk (128) + weights_proj (ixH)
-      lin(e, xn, y.ixkw, ixkwo, T, ixr, cfg.D);
       NcIx ix{T, cfg.ixH * 128, ixr, max_ctx, 1.f / std::sqrt(128.f) / std::sqrt((float)cfg.ixH), cfg.ixH};
-      e.k(ixq == 0 ? "nc_ix_k" : ixq == 1 ? "nc_ix_k_b16" : "nc_ix_k_q8").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b)
+      e.par().k(ixq == 0 ? "nc_ix_k" : ixq == 1 ? "nc_ix_k_b16" : "nc_ix_k_q8").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b)
           .buf(3, ixk[y.aidx]).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
       e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(128, 1, 1));
-      if (maxn > cfg.topk) {
-        e.k("nc_layernorm").buf(0, xn).buf(1, y.ixqn_w).buf(2, y.ixqn_b).buf(3, ixln).args(4, ln);
-        e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+      if (far) {
+        e.par();
         lin(e, ixln, y.ixq, ixqo, T, cfg.ixH * 128, cfg.D, false, 0, &y.qixq);
         if (ix_tile && T > 1) {  // NC_IX_TILE: each key read once per 16 rows (same per-(row, key) code)
           e.k(ixq == 0 ? "nc_ix_score_t" : ixq == 1 ? "nc_ix_score_t_b16" : "nc_ix_score_t_q8").buf(0, ixqo).buf(1, ixkwo)
@@ -771,6 +779,9 @@ struct Model {
     NcRoute ra{T, cfg.E, cfg.K, cfg.rscale, cfg.bias_logit ? 1 : 0};
     e.k("nc_topk").buf(0, rl).buf(1, y.rbias).buf(2, idx).buf(3, wt).args(4, ra);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(cfg.E, 1, 1));
+    // beside the picks (NC_BESIDE): it needs only the block's input. In a prompt chunk the experts' first matrix then runs beside
+    // the gated-delta scan, which goes token by token and leaves most cores idle (8,192 rows: 2.52 -> 2.41 s, 64 GPU cores)
+    e.par();
     lin(e, sc, y.down, lat, T, cfg.Lat, cfg.D, false, 0, &y.qdown);
     sorted_step = g.nax && T >= sort_min;
     if (sorted_step) experts_sorted(e, y, T);
@@ -786,6 +797,11 @@ struct Model {
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
     lin(e, lat2, y.up, u1, T, cfg.D, cfg.Lat, false, 0, &y.qup);
   }
+
+  // NC_BESIDE: a block's routed experts run beside its mixer and shared expert. They read the shortcut taken at the block's
+  // start (sc) and write u1, which the block's last write adds; the other two use neither before that. Same bits.
+  const bool beside = knob::on(KN::NC_BESIDE);
+  Enc::Chain chain[2];
 
   // A ragged step: sequences, each n rows of tokens at positions pos0.. in its slot (the caller keeps pos0 + n <=
   // max_ctx; every slot at most once). Logits (f32 [n_out][V]): each sequence's last `out` rows, in sequence order.
@@ -835,7 +851,7 @@ struct Model {
     double t = 0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-      Enc e(g, cb);
+      Enc e(g, cb, beside);
       NcEmbed em{T, cfg.D};
       e.k("nc_embed").buf(0, embed).buf(1, toks).buf(2, this->S).args(3, em).buf(4, imap).buf(5, imgb);
       e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
@@ -848,7 +864,8 @@ struct Model {
       }
       for (size_t li = 0; li < Ls.size(); li++) {
         const Layer& y = Ls[li];
-        const bool moe_l = y.b.ffn == 'E';
+        const bool moe_l = y.b.ffn == 'E', two = moe_l && e.conc;
+        if (two) e.rec = &chain[0];
         if (y.b.mixer == 'M') gdp(e, y, T, S);
         else attn(e, y, T, maxn);
         // the reads after a write: this block's FFN read, else the next block's mixer (+ shortcut) reads, else the head
@@ -861,10 +878,13 @@ struct Model {
         };
         if (!y.b.ffn) { next_reads(y.ac, u0, nil); continue; }
         write_read(e, y.ac, u0, nil, T, y.fc.r, y.fnorm, fn);
+        if (two) e.rec = &chain[1];
         if (moe_l) moe(e, y, T);  // routed -> u1
+        if (two) e.rec = &chain[0];
         lin(e, fn, y.W1, ffh, T, y.f1, cfg.D, false, 0, &y.qW1);
         relu2(e, ffh, T, y.f1, false);
         lin(e, ffh, y.W2, u0, T, cfg.D, y.f1, false, 0, &y.qW2);
+        if (two) e.beside(chain[0], chain[1]);
         next_reads(y.fc, u0, moe_l ? u1 : nil);
       }
       const int D = cfg.D;
