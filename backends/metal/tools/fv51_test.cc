@@ -525,6 +525,7 @@ int main(int argc, char** argv) {
     printf("random: %d cases, %d accepted, %d refused, %d crashes\n", ncases, acc, ncases - acc - crashes, crashes);
   }
 
+  for (const char* n : {"cut", "rnd"}) unlink((tmpdir + "/" + n + ".weights").c_str());  // the loops' last copies, 68 MB a run
   unlink(base_path.c_str());
   rmdir(tmpdir.c_str());
   if (fails) { printf("fv51_test: %d FAILED\n", fails); return 1; }
