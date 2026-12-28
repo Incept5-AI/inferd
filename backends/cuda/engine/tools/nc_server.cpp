@@ -348,8 +348,8 @@ int main(int argc, char** argv) {
             if ((int)r->fed.size() == P) {
               r->decoding = true;
               r->t_first = now();
-              if (!tok(*r, -1, m.logit_rows() + (size_t)j * V, V)) { r->d0 = -1; continue; }
-              last = r->next;
+              if (tok(*r, -1, m.logit_rows() + (size_t)j * V, V)) last = r->next;
+              else r->d0 = -1;  // its rows stay in the drafter's pass: that reads the step's rows one for one
             }
             for (int i = 0; i < n; i++) {
               const int nt = pos + i + 1 < P ? r->prompt[pos + i + 1] : last;

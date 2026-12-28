@@ -13,6 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+- **NemoChonk with the MTP head: fewer good drafts after a request that ended with its first token** (Mac and DGX Spark): the drafter then
+  read the prompts behind it in the same step with one another's hidden states. No token was wrong; of the drafts of three such
+  requests 61% were kept, now 71%.
+
 ## [0.8.3] - 2026-12-28
 
 Faster NemoChonk with many agents, NemoChonk tool calls and strict schemas that work, snapshot tiers that clean up
