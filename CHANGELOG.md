@@ -13,6 +13,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- **NemoChonk on the Mac: a layer's write into the residual streams and the next layer's read load a whole row at once**, not one part
+  after the other. The same bits; one agent 54.2 -> 57.6 tok/s. `NC_FUSE_AHEAD=0` opts out.
+
 ## [0.8.3] - 2026-12-28
 
 Faster NemoChonk with many agents, NemoChonk tool calls and strict schemas that work, snapshot tiers that clean up

@@ -505,7 +505,7 @@ struct Model {
     e.threads(MTLSizeMake(cfg.D, T, 1), MTLSizeMake(256, 1, 1));
   }
   // write + the next reads in one dispatch (NC_FUSE=0: the separate kernels; same bits)
-  const bool fuse_wr = knob::on(KN::NC_FUSE);
+  const bool fuse_wr = knob::on(KN::NC_FUSE), fuse_ahead = knob::on(KN::NC_FUSE_AHEAD);  // NC_FUSE_AHEAD: all loads before the first store
   void write_read(Enc& e, const Conn& c, id<MTLBuffer> U0, id<MTLBuffer> U1, int T, const float* r1, id<MTLBuffer> w1,
                   id<MTLBuffer> Y1, const float* r2 = nullptr, id<MTLBuffer> w2 = nil, id<MTLBuffer> Y2 = nil) {
     if (!fuse_wr) {
@@ -516,7 +516,7 @@ struct Model {
     }
     NcWR a{T, cfg.D, U1 ? 2 : 1, r2 ? 2 : 1, c.w[0], c.w[1], c.w[2], c.k[0], c.k[1], c.k[2], cfg.eps,
            r1[0], r1[1], r1[2], r2 ? r2[0] : 0.f, r2 ? r2[1] : 0.f, r2 ? r2[2] : 0.f};
-    e.k("nc_wread").buf(0, S).buf(1, U0).buf(2, U1 ? U1 : U0).buf(3, w1).buf(4, Y1).buf(5, r2 ? w2 : w1).buf(6, r2 ? Y2 : Y1).args(7, a);
+    e.k(!fuse_ahead ? "nc_wread" : cfg.D == 3072 ? "nc_wread_12" : cfg.D == 5632 ? "nc_wread_22" : "nc_wread").buf(0, S).buf(1, U0).buf(2, U1 ? U1 : U0).buf(3, w1).buf(4, Y1).buf(5, r2 ? w2 : w1).buf(6, r2 ? Y2 : Y1).args(7, a);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
   }
   void relu2(Enc& e, id<MTLBuffer> X, int n, int cols, bool rnd) {

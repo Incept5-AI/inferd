@@ -1015,6 +1015,60 @@ kernel void nc_wread(device float* S [[buffer(0)]], device const bfloat* U0 [[bu
     if (a.nread > 1) Y2[(size_t)t * a.D + d] = bfloat(float(W2[d]) * (v2[n] * rs2));
   }
 }
+// nc_wread for D = 256 N (Nano 12, Flash 22) with all loads of a row on their way at once. nc_wread's loop stores into the
+// residual streams that it loads from, so its N turns wait for each other: 1.85 ms a step for the 72 dispatches at one row, 0.8 with this one.
+// The same expressions on the same threads: same bits. grid T, 256 threads
+template <int N>
+kernel void nc_wread_n(device float* S [[buffer(0)]], device const bfloat* U0 [[buffer(1)]], device const bfloat* U1 [[buffer(2)]],
+                       device const bfloat* W1 [[buffer(3)]], device bfloat* Y1 [[buffer(4)]], device const bfloat* W2 [[buffer(5)]],
+                       device bfloat* Y2 [[buffer(6)]], constant NcWR& a [[buffer(7)]],
+                       uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int D = 256 * N;
+  threadgroup float red[8];
+  device float* s0 = S + (size_t)t * 3 * D + tid;
+  device const bfloat* u0 = U0 + (size_t)t * D + tid;
+  device const bfloat* u1 = U1 + (size_t)t * D + tid;
+  float s[3][N], u[N], w1[N], w2[N], v1[N], v2[N];
+#pragma unroll
+  for (int n = 0; n < N; n++) {
+    const int d = 256 * n;
+    s[0][n] = s0[d]; s[1][n] = s0[D + d]; s[2][n] = s0[2 * D + d];
+    u[n] = float(u0[d]);
+    if (a.n_upd > 1) u[n] += float(u1[d]);
+    w1[n] = float(W1[tid + d]);
+    w2[n] = a.nread > 1 ? float(W2[tid + d]) : 0.f;
+  }
+  float ss1 = 0, ss2 = 0;
+#pragma unroll
+  for (int n = 0; n < N; n++) {
+    s[0][n] = fma(a.w0, u[n], s[0][n] * a.k0);
+    s[1][n] = fma(a.w1, u[n], s[1][n] * a.k1);
+    s[2][n] = fma(a.w2, u[n], s[2][n] * a.k2);
+    const float x = a.a0 * s[0][n] + a.a1 * s[1][n] + a.a2 * s[2][n];
+    v1[n] = x;
+    ss1 = fma(x, x, ss1);
+    if (a.nread > 1) {
+      const float y = a.b0 * s[0][n] + a.b1 * s[1][n] + a.b2 * s[2][n];
+      v2[n] = y;
+      ss2 = fma(y, y, ss2);
+    }
+  }
+#pragma unroll
+  for (int n = 0; n < N; n++) { const int d = 256 * n; s0[d] = s[0][n]; s0[D + d] = s[1][n]; s0[2 * D + d] = s[2][n]; }
+  const float rs1 = precise::rsqrt(tg_sum<8>(ss1, red, lane, sg) / D + a.eps);
+  float rs2 = 0;
+  if (a.nread > 1) rs2 = precise::rsqrt(tg_sum<8>(ss2, red, lane, sg) / D + a.eps);
+#pragma unroll
+  for (int n = 0; n < N; n++) {
+    const size_t at = (size_t)t * D + tid + 256 * n;
+    Y1[at] = bfloat(w1[n] * (v1[n] * rs1));
+    if (a.nread > 1) Y2[at] = bfloat(w2[n] * (v2[n] * rs2));
+  }
+}
+#define NC_WREAD(N) template [[host_name("nc_wread_" #N)]] kernel void nc_wread_n<N>(device float*, device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*, device const bfloat*, device bfloat*, constant NcWR&, uint, uint, uint, uint);
+NC_WREAD(12) NC_WREAD(22)
+
 // the ds_xqmv plan of ONE row (its K experts are distinct: K groups of one pair), without ds_xplan_par's
 // threadgroup pass; per pair the expert GEMV arithmetic does not depend on the plan. grid 1 x K
 kernel void nc_plan1(device const int* idx [[buffer(0)]], device int* plan [[buffer(1)]], constant int& K [[buffer(2)]],
