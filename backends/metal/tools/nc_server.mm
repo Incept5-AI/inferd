@@ -385,7 +385,7 @@ int main(int argc, char** argv) {
             m.draft(drows, m.fin_rows(0), outs.empty() ? std::vector<int>{(int)drows.size() - 1} : outs);
             for (size_t j = 0; j < got.size(); j++) {
               got[j]->d0 = argmax_row(m.draft_logits() + (size_t)j * V);
-              got[j]->hrow0 = outs[j];
+              got[j]->hrow0 = (int)j;
               got[j]->t_draft += now() - t2;
             }
           }
@@ -478,7 +478,7 @@ int main(int argc, char** argv) {
           m.draft(crow, H, outs);
           for (size_t j = 0; j < got.size(); j++) {
             got[j]->d0 = argmax_row(m.draft_logits() + j * V);
-            got[j]->hrow0 = outs[j];
+            got[j]->hrow0 = (int)j;
             got[j]->t_draft += now() - t4;
           }
         }

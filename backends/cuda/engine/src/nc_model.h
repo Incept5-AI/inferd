@@ -154,11 +154,11 @@ struct Model {
   double draft(const std::vector<DRow>& rows, const bf16* H, const std::vector<int>& outs);
   const bf16* gather_hidden(const bf16* src, const std::vector<int>& rows);
   const bf16* fin_buf() const { return fin; }
-  const bf16* mh_buf() const { return mh; }
+  const bf16* mh_buf() const { return fout; }  // the output hiddens of the last drafter pass's outs, in their order
   int tape_capacity() const { return tape_rows; }
   const float* draft_logits() const { return h_dlog; }
   const bf16* fin_rows(int r0) const { return fin + (size_t)r0 * cfg.D; }
-  const bf16* mtp_hidden(int row) const { return mh + (size_t)row * cfg.D; }
+  const bf16* mtp_hidden(int i) const { return fout + (size_t)i * cfg.D; }  // of the last pass's i-th out
   void enable_spec(int rows);
   void set_tape(bool on) { tape_on = on; }
   double commit_rows(int slot, int k);

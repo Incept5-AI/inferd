@@ -195,7 +195,7 @@ struct Model {
   // caches are attention index nA (kc / vc / ixk), its layer `mtp`.
   bool has_mtp = false;
   Layer mtp;
-  id<MTLBuffer> mtp_lin, mtp_ne, mtp_nh, mtp_nf, mcat, mres, mh, dlog, mhin;
+  id<MTLBuffer> mtp_lin, mtp_ne, mtp_nh, mtp_nf, mcat, mres, dlog, mhin;
   // copy rows (indices into `src`, bf16 [.][D]) into mhin, contiguous: the drafter's hidden inputs for a batched pass
   BufRef gather_hidden(id<MTLBuffer> src, const std::vector<int>& rows) {
     memcpy(otab.contents, rows.data(), rows.size() * 4);
@@ -212,7 +212,7 @@ struct Model {
     return BufRef(mhin);
   }
   id<MTLBuffer> fin_buf() const { return fin; }
-  id<MTLBuffer> mh_buf() const { return mh; }
+  id<MTLBuffer> mh_buf() const { return fout; }  // the output hiddens of the last drafter pass's outs, in their order
   // speculative verify tapes (enable_spec): per GDP layer the state / conv tail after each verify row
   int tape_rows = 0;
   bool tape_on = false;
@@ -575,8 +575,8 @@ struct Model {
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(cfg.dv, 1, 1));
     lin(e, go, y.Wo, u0, T, cfg.D, H * cfg.dv, false, 0, &y.qWo);
   }
-  // maxn: the most keys a row of the step has (its position + 1)
-  void attn(Enc& e, const Layer& y, int T, int maxn) {
+  // maxn: the most keys a row of the step has (its position + 1). Only the first Tq rows attend, the others leave their keys
+  void attn(Enc& e, const Layer& y, int T, int maxn, int Tq = INT_MAX) {
     const int N = y.np, Dh = cfg.Dh;
     lin(e, xn, y.Wp, P, T, N, cfg.D, false, 0, &y.qWp);
     id<MTLBuffer> k = kc[y.aidx], v = vc[y.aidx];
@@ -593,6 +593,7 @@ struct Model {
       e.k(ixq == 0 ? "nc_ix_k" : ixq == 1 ? "nc_ix_k_b16" : "nc_ix_k_q8").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b)
           .buf(3, ixk[y.aidx]).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
       e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(128, 1, 1));
+      T = ix.T = std::min(T, Tq);
       if (maxn > cfg.topk) {
         e.k("nc_layernorm").buf(0, xn).buf(1, y.ixqn_w).buf(2, y.ixqn_b).buf(3, ixln).args(4, ln);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
@@ -623,6 +624,7 @@ struct Model {
         return;
       }
     }
+    T = std::min(T, Tq);
     e.k(kv8 ? "nc_attn_q8" : "nc_attn").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, rtab).buf(6, ks).buf(7, vs);
     e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
     lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh, false, 0, &y.qWo);
@@ -1030,38 +1032,48 @@ struct Model {
     mtp_nf = load(ts, {"mtp_norm.weight"});
     has_mtp = true;
     const size_t T = max_tokens, D = cfg.D;
-    mcat = bufb(T * 2 * D * 2); mres = bufb(T * D * 4); mh = bufb(T * D * 2); dlog = bufb((size_t)n_slots * cfg.V * 4);
+    mcat = bufb(T * 2 * D * 2); mres = bufb(T * D * 4); dlog = bufb((size_t)n_slots * cfg.V * 4);
     mhin = bufb(T * D * 2);
     fprintf(stderr, "nemochonk: MTP head loaded (%.1f GiB of weights in all)\n", weight_bytes / 1073741824.0);
   }
   // One drafter pass over n rows of the sequence in `slot`: row i pairs the hidden H[i] (bf16 [n][D]: the target's
   // final-norm output at position pos0 + i, or the drafter's own output for depth > 1) with tok[i] (the token at
   // position pos0 + i + 1) and writes the drafter's K / V / indexer key at cache position pos0 + i. The last row's
-  // output hidden goes to mh (row n - 1) and its logits to dlog. Returns the GPU time.
+  // output hidden goes to mh_buf() and its logits to dlog. Returns the GPU time.
   double draft(int slot, const int* tok, BufRef H, int pos0, int n) {
     std::vector<DRow> rows;
     for (int i = 0; i < n; i++) rows.push_back({slot, pos0 + i, tok[i]});
     return draft(rows, H, {n - 1});
   }
-  // drafter pass over rows of several sequences (row i: slot, cache position, input token; hidden H[i]); logits for
-  // the rows in `outs` go to dlog rows 0.. in that order (and their output hiddens stay in mh at their row)
+  // drafter pass over rows of several sequences (row i: slot, cache position, input token; hidden H[i]); the output hiddens and
+  // logits of the rows in `outs` go to mh_buf() and dlog, rows 0.. in that order. The drafter is one layer: all that later rows see of
+  // a row is its K / V and indexer key. So the other rows end there, and only those in `outs` go through the rest of it
   struct DRow { int slot, pos, tok; };
   double draft(const std::vector<DRow>& rows, BufRef H, const std::vector<int>& outs) {
-    const int D = cfg.D, n = (int)rows.size();
-    std::vector<int> rt, tk(n);
-    for (int i = 0; i < n; i++) { rt.insert(rt.end(), {rows[i].slot, rows[i].pos, i, 0}); tk[i] = rows[i].tok; }
+    const int D = cfg.D, no = (int)outs.size();
+    int n = (int)rows.size();
+    std::vector<int> rt, tk(n), ord = outs;  // ord: the rows in this pass, those in outs first
+    std::vector<char> is_out(n);
+    for (int i : outs) is_out[i] = 1;
+    for (int i = 0; i < n; i++) if (!is_out[i]) ord.push_back(i);
+    for (int i = 0; i < n; i++) { const DRow& r = rows[ord[i]]; rt.insert(rt.end(), {r.slot, r.pos, i, 0}); tk[i] = r.tok; }
     memcpy(rtab.contents, rt.data(), rt.size() * 4);
     const int* tok = tk.data();
     int maxn = 0;
-    for (auto& r : rows) maxn = std::max(maxn, r.pos + 1);
-    memcpy(otab.contents, outs.data(), outs.size() * 4);
+    for (int i : outs) maxn = std::max(maxn, rows[i].pos + 1);
+    memcpy(otab.contents, ord.data(), n * 4);
     for (int i = 0; i < n; i++) ((int*)toks.contents)[i] = tok[i] >= cfg.V ? 10 : tok[i];  // image rows: the [IMG] embedding
-    moe_tg = n <= kGroupRows ? n : 0;
+    moe_tg = no <= kGroupRows ? no : 0;
     double t = 0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
       Enc e(g, cb);
       NcRms re{n, D, D, 2 * D, cfg.eps}, rh{n, D, D, 2 * D, cfg.eps}, rf{n, D, D, D, cfg.eps};
+      if (!std::is_sorted(ord.begin(), ord.end())) {
+        e.k("nc_gather_rows").buf(0, H).buf(1, otab).buf(2, fn).args(3, D);
+        e.threads(MTLSizeMake(D, n, 1), MTLSizeMake(256, 1, 1));
+        H = BufRef(fn);
+      }
       e.k("nc_rms_e").buf(0, embed).buf(1, mtp_ne).buf(2, mcat).args(3, re).buf(4, toks);
       e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
       e.k("nc_rms_b").buf(0, H).buf(1, mtp_nh).buf(2, BufRef(mcat, (size_t)D * 2)).args(3, rh).buf(4, toks);
@@ -1078,7 +1090,8 @@ struct Model {
         e.k("nc_rms_f").buf(0, mres).buf(1, y.snorm).buf(2, sc).args(3, rf).buf(4, toks);  // shortcut: the layer input
         e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
       }
-      attn(e, y, n, maxn);  // -> u0
+      attn(e, y, n, maxn, no);  // -> u0
+      n = no;
       e.k("nc_resid").buf(0, mres).buf(1, u0).buf(2, u0).args(3, add1);
       e.threads(MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
       e.k("nc_rms_f").buf(0, mres).buf(1, y.fnorm).buf(2, fn).args(3, rf).buf(4, toks);
@@ -1093,11 +1106,8 @@ struct Model {
       lin(e, ffh, y.W2, u0, n, D, y.f1, false, 0, &y.qW2);
       e.k("nc_resid").buf(0, mres).buf(1, u0).buf(2, u1).args(3, add2);
       e.threads(MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
-      e.k("nc_rms_f").buf(0, mres).buf(1, mtp_nf).buf(2, mh).args(3, rf).buf(4, toks);
+      e.k("nc_rms_f").buf(0, mres).buf(1, mtp_nf).buf(2, fout).args(3, rf).buf(4, toks);
       e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
-      const int no = (int)outs.size();
-      e.k("nc_gather_rows").buf(0, mh).buf(1, otab).buf(2, fout).args(3, D);
-      e.threads(MTLSizeMake(D, no, 1), MTLSizeMake(256, 1, 1));
       NcMv p{no, cfg.V, D, D, cfg.V};
       e.k(no <= 4 ? "nc_mv16_m2" : "nc_mv16_r8_m2").buf(0, fout).buf(1, head).buf(2, dlog).args(3, p);
       e.groups(MTLSizeMake((no + (no <= 4 ? 3 : 7)) / (no <= 4 ? 4 : 8), (cfg.V + 7) / 8, 1), MTLSizeMake(256, 1, 1));
@@ -1112,7 +1122,7 @@ struct Model {
   const float* draft_logits() const { return (const float*)dlog.contents; }
   // the target's final-norm rows of the last step (the drafter's hidden input)
   BufRef fin_rows(int r0) const { return BufRef(fin, (size_t)r0 * cfg.D * 2); }
-  BufRef mtp_hidden(int row) const { return BufRef(mh, (size_t)row * cfg.D * 2); }
+  BufRef mtp_hidden(int i) const { return BufRef(fout, (size_t)i * cfg.D * 2); }  // of the last pass's i-th out
 
   // ---- speculative verify: tapes for up to `rows` verify rows; set_tape(true) makes the next steps write them (the
   // step's first sequence); commit_rows(slot, k) sets the slot's GDP state to the state after verify row k

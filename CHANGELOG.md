@@ -13,6 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but
+  its last, leave their keys and values and skip the drafter's attention, experts and feed-forward. Same replies. Mac Studio M5 Ultra,
+  64 GPU cores, head on: prompts of 8,000 / 32,000 tokens 3,465 / 3,059 -> 3,564 / 3,193 tok/s.
+
 ## [0.8.3] - 2026-12-28
 
 Faster NemoChonk with many agents, NemoChonk tool calls and strict schemas that work, snapshot tiers that clean up
