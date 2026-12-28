@@ -765,12 +765,13 @@ struct Model {
     fprintf(stderr, "moe_check T=%d: offsets[0..3] %d %d %d %d, inv[0..3] %d %d %d %d\n", T, off[0], off[1], off[2], off[3], inv[0], inv[1], inv[2], inv[3]);
     return {d1, d2};
   }
+  const bool topk_sg = knob::on(KN::NC_TOPK_SG);  // NC_TOPK_SG: the router's picks on one simdgroup a row (Config lets in 512 experts, K <= 16)
   void moe(Enc& e, const Layer& y, int T) {
     const int R = T * cfg.K;
     lin(e, sc, y.gate, rl, T, cfg.E, cfg.D, true);
     NcRoute ra{T, cfg.E, cfg.K, cfg.rscale, cfg.bias_logit ? 1 : 0};
-    e.k("nc_topk").buf(0, rl).buf(1, y.rbias).buf(2, idx).buf(3, wt).args(4, ra);
-    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(cfg.E, 1, 1));
+    e.k(topk_sg ? "nc_topk_512" : "nc_topk").buf(0, rl).buf(1, y.rbias).buf(2, idx).buf(3, wt).args(4, ra);
+    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(topk_sg ? 32 : cfg.E, 1, 1));
     lin(e, sc, y.down, lat, T, cfg.Lat, cfg.D, false, 0, &y.qdown);
     sorted_step = g.nax && T >= sort_min;
     if (sorted_step) experts_sorted(e, y, T);

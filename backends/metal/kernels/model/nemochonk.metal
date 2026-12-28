@@ -583,6 +583,40 @@ kernel void nc_topk(device const float* L [[buffer(0)]], device const float* bia
   }
 }
 
+// nc_topk for 512 experts on one simdgroup a row: a lane has 16 keys, a round is a simd_max and two simd reductions. A round of
+// nc_topk is three barriers of a threadgroup of 512. The same picks in the same order (ties: the lower index), the same
+// weights to the bit. K <= 16. grid T, 32 threads
+kernel void nc_topk_512(device const float* L [[buffer(0)]], device const float* bias [[buffer(1)]], device int* idx [[buffer(2)]],
+                        device float* wt [[buffer(3)]], constant NcRoute& a [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  float k[16], s[16];
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    const float lg = L[(size_t)t * 512 + j * 32 + lane];
+    s[j] = sigm(lg);
+    k[j] = (a.logit ? lg : s[j]) + bias[j * 32 + lane];
+  }
+  float sum = 0, mine = 0;
+  int at = 0;
+  for (int r = 0; r < a.K; r++) {
+    float m = -INFINITY, ms = 0;
+    int mj = 0;
+#pragma unroll
+    for (int j = 0; j < 16; j++) { const bool b = k[j] > m; m = b ? k[j] : m; ms = b ? s[j] : ms; mj = b ? j : mj; }
+    const float top = simd_max(m);
+    const int e = mj * 32 + lane, id = simd_min(m == top ? e : INT_MAX);
+    const float score = simd_max(id == e ? ms : -INFINITY);
+#pragma unroll
+    for (int j = 0; j < 16; j++) k[j] = id == e && j == mj ? -INFINITY : k[j];
+    sum += score;
+    if ((int)lane == r) { mine = score; at = id; }
+  }
+  if ((int)lane < a.K) {
+    idx[(size_t)t * a.K + lane] = at;
+    wt[(size_t)t * a.K + lane] = mine / sum * a.scale;
+  }
+}
+
 // ---- routed combine: r = bf16(sum_j wt[j] ye[t K + j]); out = w * rmsnorm(r) (latent L = 768). grid T x 256 threads
 kernel void nc_moe_comb(device const bfloat* Ye [[buffer(0)]], device const float* wt [[buffer(1)]],
                         device const bfloat* w [[buffer(2)]], device bfloat* Y [[buffer(3)]], constant NcComb& a [[buffer(4)]],
@@ -683,8 +717,7 @@ kernel void nc_ix_topk(device const float* Sc [[buffer(0)]], device int* idx [[b
                        constant NcSel& a [[buffer(3)]], device const int4* rt [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint red[32];
-  threadgroup uint scan_gt[1024], scan_eq[1024];
+  threadgroup uint red[32], red_eq[32];
   const int n = rt[t].y + 1;
   device int* out = idx + (size_t)t * a.topk;
   if (n <= a.topk) {
@@ -708,16 +741,16 @@ kernel void nc_ix_topk(device const float* Sc [[buffer(0)]], device int* idx [[b
         if ((k & mask) == prefix) atomic_fetch_add_explicit(&hist[sg & 7][(k >> shift) & 255], 1u, memory_order_relaxed);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (tid == 0) {
-        uint c = 0;
-        int d = 255;
-        for (; d > 0; d--) {
-          uint h = 0;
-          for (int i = 0; i < 8; i++) h += atomic_load_explicit(&hist[i][d], memory_order_relaxed);
-          if (c + h >= need) break;
-          c += h;
-        }
-        sel[0] = (uint)d; sel[1] = need - c;
+      // the digit: bin 255 - tid holds the need-th key from the top if the bins down to it reach need and those above don't
+      uint c = 0;
+      if (tid < 256) for (int i = 0; i < 8; i++) c += atomic_load_explicit(&hist[i][255 - tid], memory_order_relaxed);
+      uint upto = simd_prefix_inclusive_sum(c);
+      const uint sum = simd_sum(c);
+      if (lane == 0) red[sg] = sum;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid < 256) {
+        for (uint i = 0; i < sg; i++) upto += red[i];
+        if (upto >= need && upto - c < need) { sel[0] = 255 - tid; sel[1] = need - (upto - c); }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       prefix |= sel[0] << shift; mask |= 255u << shift; need = sel[1];
@@ -741,16 +774,12 @@ kernel void nc_ix_topk(device const float* Sc [[buffer(0)]], device int* idx [[b
   const int chunk = (n + 1023) / 1024, s0 = tid * chunk, s1 = min(n, s0 + chunk);
   uint gt = 0, eq = 0;
   for (int s = s0; s < s1; s++) { const uint k = ord_key(sc[s]); gt += k > th; eq += k == th; }
-  scan_gt[tid] = gt; scan_eq[tid] = eq;
+  uint g = simd_prefix_exclusive_sum(gt), e = simd_prefix_exclusive_sum(eq), total = 0;  // those before this thread's keys
+  const uint gs = simd_sum(gt), es = simd_sum(eq);
+  if (lane == 0) { red[sg] = gs; red_eq[sg] = es; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) {
-    uint g = 0, e = 0;
-    for (int i = 0; i < 1024; i++) { const uint a1 = scan_gt[i], b1 = scan_eq[i]; scan_gt[i] = g; scan_eq[i] = e; g += a1; e += b1; }
-    red[0] = g;  // total > th
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint need_eq = (uint)a.topk - red[0];
-  uint g = scan_gt[tid], e = scan_eq[tid];
+  for (uint i = 0; i < 32; i++) { const uint x = red[i]; total += x; if (i < sg) { g += x; e += red_eq[i]; } }
+  const uint need_eq = (uint)a.topk - total;
   // output position of a selected key = (# selected keys before it) = gt before + min(eq before, need_eq)
   for (int s = s0; s < s1; s++) {
     const uint k = ord_key(sc[s]);

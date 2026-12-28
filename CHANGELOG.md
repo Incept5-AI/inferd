@@ -13,6 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- **NemoChonk on the Mac: the router's 10 experts and the indexer's 2,048 keys are picked without serial parts.** The same picks in the
+  same order with the same weights; one agent 54.2 -> 56.3 tok/s. `NC_TOPK_SG=0` opts out for the router; the indexer's kernel is the old
+  selection with its sums made by all threads.
+
 ## [0.8.3] - 2026-12-28
 
 Faster NemoChonk with many agents, NemoChonk tool calls and strict schemas that work, snapshot tiers that clean up
