@@ -295,16 +295,22 @@ metal_budget() {
 # at its largest image (1540 x 1540, bf16-stored weights) and a 0.5 GiB margin.
 # NemoChonk-Flash 422B-A24B (0.8.1, NC_FLASH=1): least-squares fit of 20 actual starts on the 512 GB Mac Studio (1 x 8k
 # .. 64 x 64k and 1 x 1M; max error 0.05 / 0.20 GiB): 231.65 + 17.167 N C / 1e6 + 0.0628 N + 1.89 C / 1e6; MTP head
-# 238.05 + 18.606 N C / 1e6 + 0.0681 N + 1.68 C / 1e6 (the same tower and margin as Nano). Default 64 x 65536: ~314 GiB.
+# 238.05 + 18.606 N C / 1e6 + 0.0681 N + 1.68 C / 1e6 (the same tower and margin as Nano). Default 64 x 65536: ~321 GiB.
+# These starts had room for 512 prompt rows a step. Now it is NC_PF_IDLE rows (nc_server: 8,192 with 192 GB or more, else 2,048), and
+# each takes 4 bytes a token of context (the indexer's scores) and s / 1,024 GiB of other scratch (from the buffers' sizes; Nano:
+# within 0.1 GiB of 20 starts on the 256 GB Mac Studio, 1 to 128 agents x 8,192 to 98,304, with 2,048 and 8,192 rows).
 nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + the tower + the margin); NC_FLASH=1: Flash
-  local -F f a b c
+  local -F f a b c s
+  local -i rows=${NC_PF_IDLE:--1}
+  (( rows < 0 )) && rows=$(( RAM_GB >= 192 ? 8192 : 2048 ))
   if (( ${NC_FLASH:-0} )); then  # Flash: exact only (its 8-bit caches were not measured; NC_KV8 keeps this, larger, estimate)
-    if (( $3 )); then f=238.05 a=18.606 b=0.0681 c=1.68; else f=231.65 a=17.167 b=0.0628 c=1.89; fi
+    if (( $3 )); then f=238.05 a=18.606 b=0.0681 c=1.68 s=0.75; else f=231.65 a=17.167 b=0.0628 c=1.89 s=0.68; fi
   elif [[ ${NC_KV8:-0} == 1 ]]; then
-    if (( $3 )); then f=56.05 a=5.575 b=0.0306 c=1.68; else f=54.13 a=4.885 b=0.0303 c=1.91; fi
+    if (( $3 )); then f=56.05 a=5.575 b=0.0306 c=1.68 s=0.43; else f=54.13 a=4.885 b=0.0303 c=1.91 s=0.39; fi
   else
-    if (( $3 )); then f=56.05 a=12.930 b=0.0319 c=1.73; else f=54.14 a=11.434 b=0.0311 c=1.94; fi
+    if (( $3 )); then f=56.05 a=12.930 b=0.0319 c=1.73 s=0.43; else f=54.14 a=11.434 b=0.0311 c=1.94 s=0.39; fi
   fi
+  (( rows > 512 )) && f=$(( f + (rows - 512) * (s / 1024 + 4.0 * $2 / 1073741824) ))
   REPLY=$(printf %.1f $(( f + a * $1 * $2 / 1e6 + b * $1 + c * $2 / 1e6 + 5.7 + 0.5 )))
 }
 nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_EST NC_BUDGET NC_FIT; agents / context the user set are never changed

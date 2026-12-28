@@ -13,6 +13,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Fixed
+- **`run.sh` took NemoChonk starts for smaller than they are**: by 1 GiB, on Macs with 192 GB or more by 3 to 5 (more with contexts over
+  65,536: 33 at 1M). Its estimate did not count the 2,048 or 8,192 rows that a prompt step may have since 0.8.1 and 0.8.2
+  (`NC_PF_IDLE`). Default starts stay as they were. Sizes set by hand that fitted only because of this are now refused
+  (`--over-budget` starts them anyway).
+
 ## [0.8.3] - 2026-12-28
 
 Faster NemoChonk with many agents, NemoChonk tool calls and strict schemas that work, snapshot tiers that clean up

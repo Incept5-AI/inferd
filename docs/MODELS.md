@@ -28,8 +28,9 @@ separate, lighter-tested path (see [MACHINES.md](MACHINES.md)).
 
 NemoChonk Nano runs on its own engine server (`build/nc_server`), which `run.sh start --model nemochonk` (or a checkpoint
 folder holding Mistral's `params.json`) picks. The start is sized to the Mac's Metal budget from a fit of measured
-allocations (weights 54 GiB, 12 KB of KV and indexer keys a token, 32 MB a slot, plus room for the vision tower): 64
-agents x 64k on 256 GB+ Macs, 16 x 64k on 128 GB, fewer where that does not fit; `--agents` / `--context` change them.
+allocations (weights 54 GiB, 12 KB of KV and indexer keys a token, 32 MB a slot, a prompt step's scratch, plus room for the
+vision tower): 64 agents x 64k on 256 GB+ Macs, 16 x 64k on 128 GB, fewer where that does not fit; `--agents` / `--context`
+change them.
 Presets: `exact` and `fast` are the same for NemoChonk (its 8-bit KV and indexer caches, `NC_KV8=1` / `NC_IXQ=1|2`, are
 capacity opt-ins that did not pass the formal KL gate; see docs/KNOBS.md).
 
