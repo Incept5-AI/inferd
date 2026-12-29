@@ -1053,6 +1053,80 @@ void test_arch_runtime_kv8_and_live_scheduler_spill_isolation(const std::filesys
       }
       CHECK(pool_exact);
     }
+
+    // 3. Atomic salt-mismatch check: wrong mongrel_kv_salt fails BEFORE mutating CacheView memory!
+    MultiLayerCacheModel q4_clean(q4_lay, 2, 8);
+    for (auto &buf : q4_clean.data_bufs) std::fill(buf.begin(), buf.end(), static_cast<char>(0x5A));
+    Scheduler q4_bad_sch(q4_clean, backend, 2, 256);
+    q4_bad_sch.mongrel_kv_hydrate = make_scheduler_hydrator(pol, mhsp_bf16_kv, qsa_ch, static_cast<int>(mhsp_bf16_kv.idx_kpool));
+    auto q4_bad_eng = sched_srv::engine(q4_bad_sch, 2048, mu, stop, 1 << 20, 1 << 20);
+    std::vector<Event> q4_bad_ev;
+    q4_bad_sch.emit = [&](const Event &e) { q4_bad_ev.push_back(e); };
+    const std::string bad_salt = "mongrelkv:" + std::string(64, '0');
+    const std::string q4_bad_line =
+        "{\"op\":\"gen\",\"id\":9,\"tokens\":[5,6],\"max_tokens\":1,\"no_cache\":1,"
+        "\"mongrel_kv\":1,\"mongrel_kv_prefix_tokens\":" + std::to_string(h_mhsp.n_pos) +
+        ",\"mongrel_kv_salt\":\"" + bad_salt +
+        "\",\"mongrel_kv_pages\":[{\"path\":\"" + mhsp_sp.path + "\"}]}";
+    srv::In q4_bad_in;
+    CHECK(sched_srv::prep_line(q4_bad_line, q4_bad_in));
+    CHECK(q4_bad_eng.op(q4_bad_in, dummy_tok));
+    q4_bad_sch.step();
+    CHECK(!q4_bad_ev.empty() && q4_bad_ev[0].done && q4_bad_ev[0].reason.find("isolation salt mismatch") != std::string::npos);
+    for (const auto &buf : q4_clean.data_bufs) {
+      for (char b : buf) CHECK(b == static_cast<char>(0x5A));
+    }
+
+    // 4. MHSP manifest-only base_fingerprint & system_prompt_sha256 fallback in isolation salt + CHSP geometry mismatch!
+    TempDir iso_dir;
+    const auto mhsp_raw = read_all(conf / mhsp_sp.path);
+    mk_hybrid_envelope_t iso_env{};
+    CHECK(mk_hybrid_envelope_decode(mhsp_raw.data(), mhsp_raw.size(), &iso_env) == MK_OK);
+    const std::vector<uint8_t> iso_raw = {'q', '4', 'o', 'k'};
+    write_all(iso_dir.path / "q4.mhsp", mhsp_raw);
+    write_all(iso_dir.path / "q4.raw", iso_raw);
+    uint8_t iso_rh[MK_SHA256_BYTES], iso_cb[MK_SHA256_BYTES];
+    mk_sha256(iso_raw.data(), iso_raw.size(), iso_rh);
+    CHECK(mk_combined_page_checksum(iso_raw.data(), iso_raw.size(), mhsp_raw.data(), mhsp_raw.size(), iso_cb) == MK_OK);
+    const std::string fp_hex(64, 'a');
+    const std::string sys_hex(64, 'b');
+    const std::string man_json =
+        std::string(R"({"memory_id":1,"revision_id":1,"parent_id":null,"lineage_id":1,"principal_scope":[1,1],)") +
+        R"("policy_generation":1,"transaction_generation":1,"valid_from_ts":1700000000,"valid_to_ts":1900000000,)" +
+        R"("content_hash":")" + hex32(iso_rh) + R"(","source_byte_ranges":[[0,4]],"tokenizer_fingerprint":")" +
+        hex32(iso_env.tokenizer_fingerprint) + R"(","token_ids":[1,2,3,4],"byte_token_map":[[0,0]],"embedder_fingerprint":"none",)" +
+        R"("representation_kind":"mongrel_kv","model_fingerprint":")" + hex32(iso_env.model_fingerprint) +
+        R"(","adapter_fingerprint":null,"layer_set":[0,1],"shape":[4,2,2],"dtype":"f16","quantization":"f16",)" +
+        R"("position_contract":"hybrid_state","payload_reference":"q4.mhsp","checksum":")" + hex32(iso_cb) +
+        R"(","enable_thinking":false,"captured_token_origin":0,"system_prompt_sha256":")" + sys_hex +
+        R"(","base_fingerprint":{"schema":"mindfall.base_vo_fingerprint.v1","vo_basis_sha256":")" + fp_hex + R"("}})";
+    write_all(iso_dir.path / "q4.mhsp.manifest.json", std::vector<uint8_t>(man_json.begin(), man_json.end()));
+    Policy iso_pol;
+    iso_pol.allowed_dirs.push_back(iso_dir.path);
+    PageSpec iso_sp;
+    iso_sp.path = "q4.mhsp";
+    iso_sp.raw_path = "q4.raw";
+    const auto h_iso = std::get<Qwen4MhspHydration>(load_and_hydrate(iso_pol, mhsp_fp32_st, {iso_sp}));
+    const auto exp_iso = compute_isolation_token(
+        std::nullopt, {sha256_hex(mhsp_raw.data(), mhsp_raw.size())}, sys_hex, fp_hex, 0u);
+    CHECK(h_iso.isolation.isolation_key == exp_iso.isolation_key);
+
+    // CHSP strict geometry check: mismatched hidden must fail closed even when layer_pattern matches!
+    const auto chsp_raw = read_all(conf / "positive/chsp_v2_int8_g32.chsp");
+    mk_chsp_page_t chsp_pg{};
+    CHECK(mk_chsp_decode(chsp_raw.data(), chsp_raw.size(), &chsp_pg) == MK_OK);
+    TargetSpec bad_chsp_tgt = TargetSpec::from_chsp_page(chsp_pg);
+    mk_chsp_page_free(&chsp_pg);
+    bad_chsp_tgt.hidden += 1u;
+    PageSpec chsp_sp;
+    chsp_sp.path = "positive/chsp_v2_int8_g32.chsp";
+    bool chsp_threw = false;
+    try {
+      (void)load_and_hydrate(pol, bad_chsp_tgt, {chsp_sp});
+    } catch (const Error &e) {
+      chsp_threw = (e.kind() == ErrorKind::UnsupportedArchitecture);
+    }
+    CHECK(chsp_threw);
   }
 
   // Case-sensitive canonical escape_standard_cache_salt parity!

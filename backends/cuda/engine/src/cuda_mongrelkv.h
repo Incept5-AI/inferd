@@ -411,6 +411,14 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     }
     return true;
   };
+  if (b.has_manifest && b.manifest.has_captured_token_origin && b.manifest.captured_token_origin != 0u) {
+    err = "mongrel_kv_security_error: hybrid manifest captured_token_origin must be 0 or absent";
+    return false;
+  }
+  if (b.has_manifest && b.manifest.has_prefix_token_sha256 && b.manifest.prefix_token_sha256.len > 0u) {
+    std::string mp(b.manifest.prefix_token_sha256.ptr, b.manifest.prefix_token_sha256.len);
+    if (!chk_dig(pg.envelope.prefix_token_sha256, mp, "manifest prefix_token_sha256")) return false;
+  }
   if (!chk_dig(pg.envelope.model_fingerprint, specs[0].expected_model_fingerprint, "model_fingerprint") ||
       !chk_dig(pg.envelope.tokenizer_fingerprint, specs[0].expected_tokenizer_fingerprint, "tokenizer_fingerprint") ||
       !chk_dig(pg.envelope.adapter_fingerprint, specs[0].expected_adapter_fingerprint, "adapter_fingerprint") ||
@@ -445,11 +453,18 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
       return false;
     }
   }
+  std::string eff_sys = !req_sys_sha.empty()
+                            ? req_sys_sha
+                            : (pol.expected_system_prompt_sha256 ? *pol.expected_system_prompt_sha256 : std::string());
+  if (eff_sys.empty() && b.has_manifest && b.manifest.has_system_prompt_sha256 &&
+      b.manifest.system_prompt_sha256.len > 0u) {
+    eff_sys.assign(b.manifest.system_prompt_sha256.ptr, b.manifest.system_prompt_sha256.len);
+  }
   std::string eff_fp = pol.expected_base_fingerprint ? *pol.expected_base_fingerprint : specs[0].expected_base_fingerprint;
   if (eff_fp.empty() && b.has_manifest && b.manifest.has_base_fingerprint && b.manifest.base_fingerprint.has_vo_basis_sha256) {
     eff_fp.assign(b.manifest.base_fingerprint.vo_basis_sha256.ptr, b.manifest.base_fingerprint.vo_basis_sha256.len);
   }
-  if (!verify_salt(specs[0].tenant_id, 0u, req_sys_sha, eff_fp, {b.sha256}, req_salt, err)) return false;
+  if (!verify_salt(specs[0].tenant_id, 0u, eff_sys, eff_fp, {b.sha256}, req_salt, err)) return false;
 
   const size_t page_toks = static_cast<size_t>(t.page_tokens);
   const size_t need_pages = (static_cast<size_t>(n_pos) + page_toks - 1u) / page_toks;
@@ -479,19 +494,34 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     return false;
   }
 
-  // Phase 1: pre-validate unique layer_ids, exact QSA/GDN counts, and buffer dimensions BEFORE mutating any GPU state.
+  // Phase 1: pre-validate & stage ALL host tensors BEFORE issuing any GPU copy (100% atomic on error).
+  struct StagedQsa {
+    size_t kvi = 0u;
+    std::vector<uint16_t> kh, vh, idx, cbk; // [need_pages * elems]
+  };
+  struct StagedGdn {
+    size_t gi = 0u;
+    bool has_state = false;
+    bool has_conv = false;
+    std::vector<float> state;
+    std::vector<uint16_t> conv;
+  };
+  std::vector<StagedQsa> staged_qsa;
+  std::vector<StagedGdn> staged_gdn;
   std::vector<bool> seen_layer(static_cast<size_t>(t.n_layers), false);
   int seen_qsa = 0, seen_gdn = 0;
   bool seen_mtp = false;
   for (size_t i = 0; i < pg.n_layer_rows; ++i) {
     const auto &l = pg.layers[i];
     if (l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP) {
+      if (h.has_mtp == 0u) { err = "invalid_mongrel_kv_page: MTP layer row present while has_mtp == 0"; return false; }
       if (seen_mtp) { err = "invalid_mongrel_kv_page: duplicate MTP layer row in MHSP"; return false; }
       if (l.row.presence & MK_MHSP_PRESENCE_INDEXER) {
         err = "invalid_mongrel_kv_page: MTP layer must not carry PRESENCE_INDEXER";
         return false;
       }
       seen_mtp = true;
+      if (!l.k_bytes || !l.v_bytes) { err = "invalid_mongrel_kv_page: MHSP MTP missing K/V"; return false; }
     } else if (l.row.layer_type == MK_MHSP_LAYER_TYPE_QSA) {
       if (l.row.layer_id >= static_cast<uint32_t>(t.n_layers) || qsa_idx[l.row.layer_id] < 0) {
         err = "unsupported_mongrel_kv_architecture: QSA layer_id disagrees with CUDA FN schedule";
@@ -503,6 +533,27 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
       const size_t kvi = static_cast<size_t>(qsa_idx[l.row.layer_id]);
       if (kvi >= t.kc.size() || kvi >= t.vc.size() || kvi >= t.idxk.size() || kvi >= t.cbk.size()) {
         err = "unsupported_mongrel_kv_architecture: QSA layer_id OOB";
+        return false;
+      }
+      if (!l.k_bytes || !l.v_bytes) { err = "invalid_mongrel_kv_page: MHSP QSA missing K/V"; return false; }
+      if ((n_pos > 0u || l.row.n_pool > 0u) && !l.indexer_ring) {
+        err = "invalid_mongrel_kv_page: MHSP QSA missing required indexer ring";
+        return false;
+      }
+      if (l.indexer_ring) {
+        if (l.indexer_ring_len != MK_MHSP_INDEXER_RING_ENTRIES * static_cast<size_t>(t.idx_d)) {
+          err = "invalid_mongrel_kv_page: MHSP indexer ring length disagrees with 64 * idx_hd";
+          return false;
+        }
+        if (l.row.pool_stride < 1u || l.row.pool_stride > 64u ||
+            l.row.pool_stride != static_cast<uint32_t>(t.qsa_ratio)) {
+          err = "unsupported_mongrel_kv_architecture: MHSP QSA pool_stride disagrees with CUDA FN qsa_ratio";
+          return false;
+        }
+      }
+      if (l.row.n_pool > 0u &&
+          (!l.indexer_pooled_keys || l.indexer_pooled_len != static_cast<size_t>(l.row.n_pool) * static_cast<size_t>(t.idx_d))) {
+        err = "invalid_mongrel_kv_page: MHSP indexer pooled keys length mismatch";
         return false;
       }
     } else if (l.row.layer_type == MK_MHSP_LAYER_TYPE_GDN) {
@@ -537,13 +588,13 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     return false;
   }
 
-  // Phase 2: upload validated tensors to GPU (zeroing unpopulated MTP / n_pos==0 slots so prior-tenant state never leaks).
   for (size_t i = 0; i < pg.n_layer_rows; ++i) {
     const auto &l = pg.layers[i];
     if (l.row.layer_type == MK_MHSP_LAYER_TYPE_QSA || l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP) {
       const bool is_mtp = l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP;
       if (is_mtp && !t.has_mtp) continue;
-      const size_t kvi = is_mtp ? (t.kc.size() - 1u) : static_cast<size_t>(qsa_idx[l.row.layer_id]);
+      StagedQsa sq;
+      sq.kvi = is_mtp ? (t.kc.size() - 1u) : static_cast<size_t>(qsa_idx[l.row.layer_id]);
       const size_t n = size_t{n_pos} * t.att_kvh * t.att_d;
       std::vector<float> kt(n), vt(n);
       if (n > 0u) {
@@ -553,13 +604,15 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
           return false;
         }
       }
-      std::vector<uint16_t> kh_page(kv_page_elems), vh_page(kv_page_elems);
-      std::vector<uint16_t> idx_page(idx_page_elems), cbk_page(cbk_page_elems);
+      sq.kh.assign(need_pages * kv_page_elems, 0u);
+      sq.vh.assign(need_pages * kv_page_elems, 0u);
+      sq.idx.assign(need_pages * idx_page_elems, 0u);
+      sq.cbk.assign(need_pages * cbk_page_elems, 0u);
       for (size_t pi = 0; pi < need_pages; ++pi) {
-        std::fill(kh_page.begin(), kh_page.end(), 0u);
-        std::fill(vh_page.begin(), vh_page.end(), 0u);
-        std::fill(idx_page.begin(), idx_page.end(), 0u);
-        std::fill(cbk_page.begin(), cbk_page.end(), 0u);
+        uint16_t *kh_page = sq.kh.data() + pi * kv_page_elems;
+        uint16_t *vh_page = sq.vh.data() + pi * kv_page_elems;
+        uint16_t *idx_page = sq.idx.data() + pi * idx_page_elems;
+        uint16_t *cbk_page = sq.cbk.data() + pi * cbk_page_elems;
         const uint32_t base_pos = static_cast<uint32_t>(pi * page_toks);
         for (int off = 0; off < t.page_tokens; ++off) {
           const uint32_t pos = base_pos + static_cast<uint32_t>(off);
@@ -569,8 +622,8 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
             if (!narrow_bf16_vec(kt.data() + (static_cast<size_t>(pos) * static_cast<size_t>(t.att_kvh) + static_cast<size_t>(kh)) * static_cast<size_t>(t.att_d), static_cast<size_t>(t.att_d), rk, err) ||
                 !narrow_bf16_vec(vt.data() + (static_cast<size_t>(pos) * static_cast<size_t>(t.att_kvh) + static_cast<size_t>(kh)) * static_cast<size_t>(t.att_d), static_cast<size_t>(t.att_d), rv, err)) return false;
             const size_t dst_off = (static_cast<size_t>(kh) * page_toks + static_cast<size_t>(off)) * static_cast<size_t>(t.att_d);
-            std::memcpy(kh_page.data() + dst_off, rk.data(), rk.size() * 2u);
-            std::memcpy(vh_page.data() + dst_off, rv.data(), rv.size() * 2u);
+            std::memcpy(kh_page + dst_off, rk.data(), rk.size() * 2u);
+            std::memcpy(vh_page + dst_off, rv.data(), rv.size() * 2u);
           }
         }
         if (l.indexer_ring && l.row.pool_stride > 0u) {
@@ -582,7 +635,7 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
             const size_t rslot = pos & (MK_MHSP_INDEXER_RING_ENTRIES - 1u);
             std::vector<uint16_t> ri;
             if (!narrow_bf16_vec(l.indexer_ring + rslot * static_cast<size_t>(t.idx_d), static_cast<size_t>(t.idx_d), ri, err)) return false;
-            std::memcpy(idx_page.data() + static_cast<size_t>(pos - base_pos) * static_cast<size_t>(t.idx_d), ri.data(), ri.size() * 2u);
+            std::memcpy(idx_page + static_cast<size_t>(pos - base_pos) * static_cast<size_t>(t.idx_d), ri.data(), ri.size() * 2u);
           }
         }
         if (l.indexer_pooled_keys && l.row.n_pool > 0u) {
@@ -593,66 +646,94 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
             if (gi >= l.row.n_pool) break;
             std::vector<uint16_t> rc;
             if (!narrow_bf16_vec(l.indexer_pooled_keys + static_cast<size_t>(gi) * static_cast<size_t>(t.idx_d), static_cast<size_t>(t.idx_d), rc, err)) return false;
-            std::memcpy(cbk_page.data() + static_cast<size_t>(g) * static_cast<size_t>(t.idx_d), rc.data(), rc.size() * 2u);
+            std::memcpy(cbk_page + static_cast<size_t>(g) * static_cast<size_t>(t.idx_d), rc.data(), rc.size() * 2u);
           }
         }
-        const size_t dp = static_cast<size_t>(pages[pi]);
-        if (cudaMemcpyAsync(static_cast<uint8_t *>(t.kc[kvi]) + dp * kv_page_elems * 2u, kh_page.data(),
-                            kv_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
-            cudaMemcpyAsync(static_cast<uint8_t *>(t.vc[kvi]) + dp * kv_page_elems * 2u, vh_page.data(),
-                            kv_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
-            cudaMemcpyAsync(static_cast<uint8_t *>(t.idxk[kvi]) + dp * idx_page_elems * 2u, idx_page.data(),
-                            idx_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
-            cudaMemcpyAsync(static_cast<uint8_t *>(t.cbk[kvi]) + dp * cbk_page_elems * 2u, cbk_page.data(),
-                            cbk_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
-          err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading MHSP QSA page";
-          return false;
-        }
       }
+      staged_qsa.push_back(std::move(sq));
     } else if (l.row.layer_type == MK_MHSP_LAYER_TYPE_GDN) {
-      const size_t gi = static_cast<size_t>(gdn_idx[l.row.layer_id]);
+      StagedGdn sg;
+      sg.gi = static_cast<size_t>(gdn_idx[l.row.layer_id]);
       if (l.gdn_state) {
         // Canonical MHSP stores GDN state in [NV, DV, DK]; CUDA FN kernels.cu / gdn_chunk.cu store [NS, NV, DK, DV].
         const size_t nv = static_cast<size_t>(t.gdn_nv);
         const size_t dk = static_cast<size_t>(t.gdn_dk);
         const size_t dv = static_cast<size_t>(t.gdn_dv);
-        std::vector<float> gs_t(gdn_s_elems);
+        sg.state.resize(gdn_s_elems);
         for (size_t h_i = 0; h_i < nv; ++h_i) {
           for (size_t v_i = 0; v_i < dv; ++v_i) {
             for (size_t k_i = 0; k_i < dk; ++k_i) {
               const float val = l.gdn_state[(h_i * dv + v_i) * dk + k_i];
               if (!std::isfinite(val)) { err = "invalid_mongrel_kv_page: non-finite GDN state"; return false; }
-              gs_t[(h_i * dk + k_i) * dv + v_i] = val;
+              sg.state[(h_i * dk + k_i) * dv + v_i] = val;
             }
           }
         }
-        if (cudaMemcpyAsync(static_cast<uint8_t *>(t.gstate[gi]) + static_cast<size_t>(slot) * gdn_s_elems * 4u, gs_t.data(),
-                            gdn_s_elems * 4u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
-          err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading GDN FP32 state";
-          return false;
-        }
-      } else {
-        if (cudaMemsetAsync(static_cast<uint8_t *>(t.gstate[gi]) + static_cast<size_t>(slot) * gdn_s_elems * 4u, 0,
-                            gdn_s_elems * 4u, t.st) != cudaSuccess) {
-          err = "mongrel_kv_io_error: cudaMemsetAsync failed clearing GDN FP32 state";
-          return false;
-        }
+        sg.has_state = true;
       }
       if (l.gdn_conv_state) {
-        std::vector<uint16_t> cbf;
-        if (!narrow_bf16_vec(l.gdn_conv_state, l.gdn_conv_len, cbf, err)) return false;
-        if (cudaMemcpyAsync(static_cast<uint8_t *>(t.cstate[gi]) + static_cast<size_t>(slot) * cbf.size() * 2u, cbf.data(),
-                            cbf.size() * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
-          err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading GDN conv state";
-          return false;
-        }
-      } else {
-        if (cudaMemsetAsync(static_cast<uint8_t *>(t.cstate[gi]) + static_cast<size_t>(slot) * size_t{3} * gdn_conv_dim * 2u, 0,
-                            size_t{3} * gdn_conv_dim * 2u, t.st) != cudaSuccess) {
-          err = "mongrel_kv_io_error: cudaMemsetAsync failed clearing GDN conv state";
-          return false;
-        }
+        if (!narrow_bf16_vec(l.gdn_conv_state, l.gdn_conv_len, sg.conv, err)) return false;
+        sg.has_conv = true;
       }
+      staged_gdn.push_back(std::move(sg));
+    }
+  }
+
+  std::vector<uint16_t> ple_buf;
+  if (t.ple_cs) {
+    const size_t ple_elems = static_cast<size_t>(t.ple_hist) * hcw;
+    ple_buf.assign(ple_elems, 0u);
+    if (pg.ple_conv && pg.ple_conv_len > 0u) {
+      std::vector<uint16_t> pc;
+      if (!narrow_bf16_vec(pg.ple_conv, pg.ple_conv_len, pc, err)) return false;
+      if (pc.size() > ple_elems) { err = "invalid_mongrel_kv_page: ple_conv exceeds PLE_HIST * HCW"; return false; }
+      std::memcpy(ple_buf.data(), pc.data(), pc.size() * 2u);
+    }
+  }
+  std::vector<uint16_t> staged_mtp_h;
+  if (t.has_mtp && t.mtp_prev && seen_mtp && pg.last_h_nextn && pg.last_h_nextn_len == hcw) {
+    if (!narrow_bf16_vec(pg.last_h_nextn, hcw, staged_mtp_h, err)) return false;
+  }
+
+  // Phase 2: all validation and BF16 narrowing succeeded — upload staged tensors to GPU.
+  for (const auto &sq : staged_qsa) {
+    for (size_t pi = 0; pi < need_pages; ++pi) {
+      const size_t dp = static_cast<size_t>(pages[pi]);
+      if (cudaMemcpyAsync(static_cast<uint8_t *>(t.kc[sq.kvi]) + dp * kv_page_elems * 2u,
+                          sq.kh.data() + pi * kv_page_elems, kv_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
+          cudaMemcpyAsync(static_cast<uint8_t *>(t.vc[sq.kvi]) + dp * kv_page_elems * 2u,
+                          sq.vh.data() + pi * kv_page_elems, kv_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
+          cudaMemcpyAsync(static_cast<uint8_t *>(t.idxk[sq.kvi]) + dp * idx_page_elems * 2u,
+                          sq.idx.data() + pi * idx_page_elems, idx_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
+          cudaMemcpyAsync(static_cast<uint8_t *>(t.cbk[sq.kvi]) + dp * cbk_page_elems * 2u,
+                          sq.cbk.data() + pi * cbk_page_elems, cbk_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
+        err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading MHSP QSA page";
+        return false;
+      }
+    }
+  }
+  for (const auto &sg : staged_gdn) {
+    if (sg.has_state) {
+      if (cudaMemcpyAsync(static_cast<uint8_t *>(t.gstate[sg.gi]) + static_cast<size_t>(slot) * gdn_s_elems * 4u,
+                          sg.state.data(), gdn_s_elems * 4u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
+        err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading GDN FP32 state";
+        return false;
+      }
+    } else if (cudaMemsetAsync(static_cast<uint8_t *>(t.gstate[sg.gi]) + static_cast<size_t>(slot) * gdn_s_elems * 4u,
+                               0, gdn_s_elems * 4u, t.st) != cudaSuccess) {
+      err = "mongrel_kv_io_error: cudaMemsetAsync failed clearing GDN FP32 state";
+      return false;
+    }
+    if (sg.has_conv) {
+      if (cudaMemcpyAsync(static_cast<uint8_t *>(t.cstate[sg.gi]) + static_cast<size_t>(slot) * sg.conv.size() * 2u,
+                          sg.conv.data(), sg.conv.size() * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
+        err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading GDN conv state";
+        return false;
+      }
+    } else if (cudaMemsetAsync(static_cast<uint8_t *>(t.cstate[sg.gi]) + static_cast<size_t>(slot) * size_t{3} * gdn_conv_dim * 2u,
+                               0, size_t{3} * gdn_conv_dim * 2u, t.st) != cudaSuccess) {
+      err = "mongrel_kv_io_error: cudaMemsetAsync failed clearing GDN conv state";
+      return false;
     }
   }
 
@@ -672,24 +753,15 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
   }
 
   if (t.ple_cs) {
-    const size_t ple_elems = static_cast<size_t>(t.ple_hist) * hcw;
-    std::vector<uint16_t> ple_buf(ple_elems, 0u);
-    if (pg.ple_conv && pg.ple_conv_len > 0u) {
-      std::vector<uint16_t> pc;
-      if (!narrow_bf16_vec(pg.ple_conv, pg.ple_conv_len, pc, err)) return false;
-      if (pc.size() > ple_elems) { err = "invalid_mongrel_kv_page: ple_conv exceeds PLE_HIST * HCW"; return false; }
-      std::memcpy(ple_buf.data(), pc.data(), pc.size() * 2u);
-    }
-    if (cudaMemcpyAsync(static_cast<uint8_t *>(t.ple_cs) + static_cast<size_t>(slot) * ple_elems * 2u, ple_buf.data(),
-                        ple_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
+    if (cudaMemcpyAsync(static_cast<uint8_t *>(t.ple_cs) + static_cast<size_t>(slot) * ple_buf.size() * 2u,
+                        ple_buf.data(), ple_buf.size() * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
       err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading PLE conv state";
       return false;
     }
   }
-  out_mtp_h.clear();
+  out_mtp_h = std::move(staged_mtp_h);
   if (t.has_mtp && t.mtp_prev) {
-    if (seen_mtp && pg.last_h_nextn && pg.last_h_nextn_len == hcw) {
-      if (!narrow_bf16_vec(pg.last_h_nextn, hcw, out_mtp_h, err)) return false;
+    if (!out_mtp_h.empty()) {
       if (cudaMemcpyAsync(static_cast<uint8_t *>(t.mtp_prev) + static_cast<size_t>(slot) * hcw * 2u, out_mtp_h.data(),
                           hcw * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
         err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading MTP hidden";
@@ -801,6 +873,10 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
     }
     if (i == 0u) common_lids = lids;
     else if (lids != common_lids) { err = "invalid_mongrel_kv_page: composed MKKV layer sets differ"; return false; }
+    if (pg.n_tokens > std::numeric_limits<uint32_t>::max() - cursor) {
+      err = "invalid_mongrel_kv_page: MKKV token offset overflow";
+      return false;
+    }
     cursor += pg.n_tokens;
     if (cursor > static_cast<uint32_t>(t.max_ctx)) { err = "invalid_mongrel_kv_page: MKKV exceeds max_ctx"; return false; }
     bundles.push_back(std::move(b));
@@ -808,13 +884,20 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
 
   std::vector<std::string> shas;
   for (const auto &b : bundles) shas.push_back(b.sha256);
+  std::string eff_sys = !req_sys_sha.empty()
+                            ? req_sys_sha
+                            : (pol.expected_system_prompt_sha256 ? *pol.expected_system_prompt_sha256 : std::string());
+  if (eff_sys.empty() && bundles[0].has_manifest && bundles[0].manifest.has_system_prompt_sha256 &&
+      bundles[0].manifest.system_prompt_sha256.len > 0u) {
+    eff_sys.assign(bundles[0].manifest.system_prompt_sha256.ptr, bundles[0].manifest.system_prompt_sha256.len);
+  }
   std::string eff_fp = pol.expected_base_fingerprint ? *pol.expected_base_fingerprint : specs[0].expected_base_fingerprint;
   if (eff_fp.empty() && bundles[0].has_manifest && bundles[0].manifest.has_base_fingerprint &&
       bundles[0].manifest.base_fingerprint.has_vo_basis_sha256) {
     eff_fp.assign(bundles[0].manifest.base_fingerprint.vo_basis_sha256.ptr,
                   bundles[0].manifest.base_fingerprint.vo_basis_sha256.len);
   }
-  if (!verify_salt(specs[0].tenant_id, start_pos, req_sys_sha, eff_fp, shas, req_salt, err)) return false;
+  if (!verify_salt(specs[0].tenant_id, start_pos, eff_sys, eff_fp, shas, req_salt, err)) return false;
 
   const size_t kpage_sz = static_cast<size_t>(t.kpage);
   const size_t need_pages = (static_cast<size_t>(cursor) + kpage_sz - 1u) / kpage_sz;
@@ -822,29 +905,25 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
 
   const size_t kvc = static_cast<size_t>(t.hkv) * static_cast<size_t>(t.dh);
   const size_t page_elems = kpage_sz * kvc;
-  // Zero sliding-window ring for this slot so untouched SWA layers never read prior-tenant data.
-  if (t.ringk && t.ringv) {
-    const size_t rowb = kvc * 2u;
-    const size_t ring_app = (static_cast<size_t>(t.max_slots) * static_cast<size_t>(t.ring_cap) + static_cast<size_t>(t.max_rows)) * rowb;
-    const size_t slot_off = static_cast<size_t>(slot) * static_cast<size_t>(t.ring_cap) * rowb;
-    const size_t slot_bytes = static_cast<size_t>(t.ring_cap) * rowb;
-    for (int l = 0; l < t.n_layers; ++l) {
-      if (t.sidx[l] < 0) continue;
-      const size_t loff = static_cast<size_t>(t.sidx[l]) * ring_app + slot_off;
-      if (cudaMemsetAsync(t.ringk + loff, 0, slot_bytes, t.st) != cudaSuccess ||
-          cudaMemsetAsync(t.ringv + loff, 0, slot_bytes, t.st) != cudaSuccess) {
-        err = "mongrel_kv_io_error: cudaMemsetAsync failed clearing Glimmer SWA ring";
-        return false;
-      }
-    }
-  }
-  // Upload global layers [page][KPAGE][KVC] BF16 (Muse-Glimmer global layers are NoPE) and optional full SWA rings.
   const size_t rowb_swa = kvc * 2u;
   const size_t ring_app_swa = (static_cast<size_t>(t.max_slots) * static_cast<size_t>(t.ring_cap) + static_cast<size_t>(t.max_rows)) * rowb_swa;
+
+  // Phase 1: dequantize and narrow ALL layers on host BEFORE mutating any GPU buffers (100% atomic on error).
+  struct StagedGlLayer {
+    uint16_t lid = 0u;
+    bool is_swa = false;
+    std::vector<uint16_t> k, v;
+  };
+  std::vector<StagedGlLayer> staged_layers;
+  staged_layers.reserve(common_lids.size());
   for (uint16_t lid : common_lids) {
-    if (t.sidx[lid] >= 0) {
+    StagedGlLayer sl;
+    sl.lid = lid;
+    sl.is_swa = t.sidx[lid] >= 0;
+    if (sl.is_swa) {
       if (!t.ringk || !t.ringv) continue;
-      std::vector<uint16_t> rk(static_cast<size_t>(t.ring_cap) * kvc, 0u), rv(static_cast<size_t>(t.ring_cap) * kvc, 0u);
+      sl.k.assign(static_cast<size_t>(t.ring_cap) * kvc, 0u);
+      sl.v.assign(static_cast<size_t>(t.ring_cap) * kvc, 0u);
       uint32_t wpos = start_pos;
       for (size_t pi = 0; pi < parsed.size(); ++pi) {
         const auto &pg = parsed[pi];
@@ -860,49 +939,72 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
         if (!narrow_bf16_vec(kt.data(), n, kb, err) || !narrow_bf16_vec(vt.data(), n, vb, err)) return false;
         for (uint32_t tt = 0; tt < pg.n_tokens; ++tt) {
           const size_t rslot = static_cast<size_t>((wpos + tt) % static_cast<uint32_t>(t.ring_cap));
-          std::memcpy(rk.data() + rslot * kvc, kb.data() + size_t{tt} * kvc, rowb_swa);
-          std::memcpy(rv.data() + rslot * kvc, vb.data() + size_t{tt} * kvc, rowb_swa);
+          std::memcpy(sl.k.data() + rslot * kvc, kb.data() + size_t{tt} * kvc, rowb_swa);
+          std::memcpy(sl.v.data() + rslot * kvc, vb.data() + size_t{tt} * kvc, rowb_swa);
         }
         wpos += pg.n_tokens;
       }
-      const size_t loff = static_cast<size_t>(t.sidx[lid]) * ring_app_swa + static_cast<size_t>(slot) * static_cast<size_t>(t.ring_cap) * rowb_swa;
-      if (cudaMemcpyAsync(t.ringk + loff, rk.data(), rk.size() * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
-          cudaMemcpyAsync(t.ringv + loff, rv.data(), rv.size() * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
+    } else {
+      sl.k.assign(need_pages * page_elems, 0u);
+      sl.v.assign(need_pages * page_elems, 0u);
+      uint32_t wpos = start_pos;
+      for (size_t pi = 0; pi < parsed.size(); ++pi) {
+        const auto &pg = parsed[pi];
+        size_t li = 0u;
+        while (li < pg.n_layers && pg.layers[li].layer_id != lid) ++li;
+        const size_t n = size_t{pg.n_tokens} * kvc;
+        std::vector<float> kt(n), vt(n);
+        if (mk_mkkv_dequantize_layer(&pg, li, kt.data(), vt.data(), n) != MK_OK) {
+          err = "invalid_mongrel_kv_page: MKKV dequantize failed";
+          return false;
+        }
+        std::vector<uint16_t> kb, vb;
+        if (!narrow_bf16_vec(kt.data(), n, kb, err) || !narrow_bf16_vec(vt.data(), n, vb, err)) return false;
+        for (uint32_t tt = 0; tt < pg.n_tokens; ++tt) {
+          const uint32_t pos = wpos + tt;
+          const size_t dst_off = size_t{pos} * kvc;
+          std::memcpy(sl.k.data() + dst_off, kb.data() + size_t{tt} * kvc, kvc * 2u);
+          std::memcpy(sl.v.data() + dst_off, vb.data() + size_t{tt} * kvc, kvc * 2u);
+        }
+        wpos += pg.n_tokens;
+      }
+    }
+    staged_layers.push_back(std::move(sl));
+  }
+
+  // Phase 2: zero sliding-window rings for this slot and upload all staged layers.
+  if (t.ringk && t.ringv) {
+    const size_t slot_off = static_cast<size_t>(slot) * static_cast<size_t>(t.ring_cap) * rowb_swa;
+    const size_t slot_bytes = static_cast<size_t>(t.ring_cap) * rowb_swa;
+    for (int l = 0; l < t.n_layers; ++l) {
+      if (t.sidx[l] < 0) continue;
+      const size_t loff = static_cast<size_t>(t.sidx[l]) * ring_app_swa + slot_off;
+      if (cudaMemsetAsync(t.ringk + loff, 0, slot_bytes, t.st) != cudaSuccess ||
+          cudaMemsetAsync(t.ringv + loff, 0, slot_bytes, t.st) != cudaSuccess) {
+        err = "mongrel_kv_io_error: cudaMemsetAsync failed clearing Glimmer SWA ring";
+        return false;
+      }
+    }
+  }
+  for (const auto &sl : staged_layers) {
+    if (sl.is_swa) {
+      const size_t loff = static_cast<size_t>(t.sidx[sl.lid]) * ring_app_swa +
+                          static_cast<size_t>(slot) * static_cast<size_t>(t.ring_cap) * rowb_swa;
+      if (cudaMemcpyAsync(t.ringk + loff, sl.k.data(), sl.k.size() * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
+          cudaMemcpyAsync(t.ringv + loff, sl.v.data(), sl.v.size() * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
         err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading Glimmer SWA ring";
         return false;
       }
-      continue;
-    }
-    std::vector<uint16_t> kh(need_pages * page_elems, 0u), vh(need_pages * page_elems, 0u);
-    uint32_t wpos = start_pos;
-    for (size_t pi = 0; pi < parsed.size(); ++pi) {
-      const auto &pg = parsed[pi];
-      size_t li = 0u;
-      while (li < pg.n_layers && pg.layers[li].layer_id != lid) ++li;
-      const size_t n = size_t{pg.n_tokens} * kvc;
-      std::vector<float> kt(n), vt(n);
-      if (mk_mkkv_dequantize_layer(&pg, li, kt.data(), vt.data(), n) != MK_OK) {
-        err = "invalid_mongrel_kv_page: MKKV dequantize failed";
-        return false;
-      }
-      std::vector<uint16_t> kb, vb;
-      if (!narrow_bf16_vec(kt.data(), n, kb, err) || !narrow_bf16_vec(vt.data(), n, vb, err)) return false;
-      for (uint32_t tt = 0; tt < pg.n_tokens; ++tt) {
-        const uint32_t pos = wpos + tt;
-        const size_t dst_off = size_t{pos} * kvc;
-        std::memcpy(kh.data() + dst_off, kb.data() + size_t{tt} * kvc, kvc * 2u);
-        std::memcpy(vh.data() + dst_off, vb.data() + size_t{tt} * kvc, kvc * 2u);
-      }
-      wpos += pg.n_tokens;
-    }
-    for (size_t pg_i = 0; pg_i < need_pages; ++pg_i) {
-      const size_t dp = static_cast<size_t>(pages[pg_i]);
-      if (cudaMemcpyAsync(t.kc[lid] + dp * page_elems * 2u, kh.data() + pg_i * page_elems,
-                          page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
-          cudaMemcpyAsync(t.vc[lid] + dp * page_elems * 2u, vh.data() + pg_i * page_elems,
-                          page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
-        err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading Glimmer global KV page";
-        return false;
+    } else {
+      for (size_t pg_i = 0; pg_i < need_pages; ++pg_i) {
+        const size_t dp = static_cast<size_t>(pages[pg_i]);
+        if (cudaMemcpyAsync(t.kc[sl.lid] + dp * page_elems * 2u, sl.k.data() + pg_i * page_elems,
+                            page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
+            cudaMemcpyAsync(t.vc[sl.lid] + dp * page_elems * 2u, sl.v.data() + pg_i * page_elems,
+                            page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
+          err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading Glimmer global KV page";
+          return false;
+        }
       }
     }
   }

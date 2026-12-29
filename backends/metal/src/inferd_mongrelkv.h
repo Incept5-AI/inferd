@@ -1621,13 +1621,32 @@ inline HydratedPrefix load_and_hydrate(
     plan.idx_hd = h.idx_hd;
     plan.ple_ngram = h.ple_ngram;
 
+    std::vector<bool> seen_lids(target.num_layers, false);
+    uint32_t seen_qsa = 0u, seen_gdn = 0u;
+    bool seen_mtp = false;
     for (size_t i = 0; i < g.page.n_layer_rows; ++i) {
       const auto &l = g.page.layers[i];
       if (l.row.layer_type == MK_MHSP_LAYER_TYPE_QSA || l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP) {
         const bool is_mtp = l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP;
-        if (!is_mtp && (l.row.layer_id >= target.layer_kinds.size() ||
-                        target.layer_kinds[l.row.layer_id] != LayerKind::Qsa)) {
-          throw Error(ErrorKind::UnsupportedArchitecture, "MHSP QSA layer_id disagrees with target schedule");
+        if (is_mtp) {
+          if (h.has_mtp == 0u) {
+            throw Error(ErrorKind::Validation, "MHSP MTP layer row present while has_mtp == 0");
+          }
+          if (seen_mtp) throw Error(ErrorKind::Validation, "duplicate MTP layer row in MHSP page");
+          seen_mtp = true;
+        } else {
+          if (l.row.layer_id >= target.layer_kinds.size() ||
+              target.layer_kinds[l.row.layer_id] != LayerKind::Qsa) {
+            throw Error(ErrorKind::UnsupportedArchitecture, "MHSP QSA layer_id disagrees with target schedule");
+          }
+          if (seen_lids[l.row.layer_id]) {
+            throw Error(ErrorKind::Validation, "duplicate layer_id in MHSP page");
+          }
+          seen_lids[l.row.layer_id] = true;
+          ++seen_qsa;
+          if ((l.row.presence & MK_MHSP_PRESENCE_INDEXER) != 0u && l.row.pool_stride != target.idx_kpool) {
+            throw Error(ErrorKind::UnsupportedArchitecture, "MHSP QSA pool_stride disagrees with target idx_kpool");
+          }
         }
         if (!l.k_bytes || !l.v_bytes) throw Error(ErrorKind::Validation, "MHSP QSA missing K/V");
         if (!is_mtp && (plan.n_pos > 0u || l.row.n_pool > 0u) && !l.indexer_ring) {
@@ -1667,6 +1686,11 @@ inline HydratedPrefix load_and_hydrate(
         if (l.row.layer_id >= target.layer_kinds.size() || target.layer_kinds[l.row.layer_id] != LayerKind::Gdn) {
           throw Error(ErrorKind::UnsupportedArchitecture, "MHSP GDN layer_id disagrees with target schedule");
         }
+        if (seen_lids[l.row.layer_id]) {
+          throw Error(ErrorKind::Validation, "duplicate layer_id in MHSP page");
+        }
+        seen_lids[l.row.layer_id] = true;
+        ++seen_gdn;
         if (plan.n_pos > 0u && (!l.gdn_conv_state || !l.gdn_state)) {
           throw Error(ErrorKind::Validation, "MHSP GDN missing required conv_state or recurrent_state");
         }
@@ -1679,6 +1703,10 @@ inline HydratedPrefix load_and_hydrate(
         throw Error(ErrorKind::Validation, "unknown MHSP layer_type");
       }
     }
+    if (seen_qsa != target.n_qsa || seen_gdn != target.n_gdn) {
+      throw Error(ErrorKind::UnsupportedArchitecture,
+                  "MHSP layer coverage incomplete for target QSA/GDN schedule");
+    }
     if (g.page.ple_conv && g.page.ple_conv_len > 0u) {
       plan.ple_conv.assign(g.page.ple_conv, g.page.ple_conv + g.page.ple_conv_len);
     }
@@ -1689,10 +1717,17 @@ inline HydratedPrefix load_and_hydrate(
     if (g.page.last_h_nextn && g.page.last_h_nextn_len > 0u) {
       plan.last_h_nextn.assign(g.page.last_h_nextn, g.page.last_h_nextn + g.page.last_h_nextn_len);
     }
-    plan.isolation = compute_isolation_token(
-        specs[0].tenant_id, {first.blob_sha256},
-        req_sys_sha ? req_sys_sha : policy.expected_system_prompt_sha256,
-        policy.expected_base_fingerprint ? policy.expected_base_fingerprint : specs[0].expected_base_fingerprint, 0u);
+    std::optional<std::string> eff_sys = req_sys_sha ? req_sys_sha : policy.expected_system_prompt_sha256;
+    if (!eff_sys && first.manifest.valid && first.manifest.m.has_system_prompt_sha256) {
+      eff_sys = detail::mk_str_opt(first.manifest.m.system_prompt_sha256);
+    }
+    std::optional<std::string> eff_fp =
+        policy.expected_base_fingerprint ? policy.expected_base_fingerprint : specs[0].expected_base_fingerprint;
+    if (!eff_fp && first.manifest.valid && first.manifest.m.has_base_fingerprint &&
+        first.manifest.m.base_fingerprint.has_vo_basis_sha256) {
+      eff_fp = detail::mk_str_opt(first.manifest.m.base_fingerprint.vo_basis_sha256);
+    }
+    plan.isolation = compute_isolation_token(specs[0].tenant_id, {first.blob_sha256}, eff_sys, eff_fp, 0u);
     return plan;
   }
 
@@ -1719,8 +1754,30 @@ inline HydratedPrefix load_and_hydrate(
     }
     detail::verify_hybrid_manifest_and_envelope(policy, specs[0], first, g.page.envelope);
     const auto &h = g.page.header;
+    auto eq_chsp = [](const char *name, uint32_t a, uint32_t b) {
+      if (a != b) throw Error(ErrorKind::UnsupportedArchitecture, std::string("CHSP ") + name + " mismatch");
+    };
+    eq_chsp("hidden", h.hidden, target.hidden);
+    eq_chsp("n_mamba", h.n_mamba, target.n_mamba);
+    eq_chsp("n_attn", h.n_attn, target.n_attn);
+    eq_chsp("n_heads", h.n_heads, target.n_heads);
+    eq_chsp("n_kv_heads", h.n_kv_heads, target.num_kv_heads);
+    eq_chsp("head_dim", h.head_dim, target.global_head_dim);
+    eq_chsp("rope_dim", h.rope_dim, target.rope_dim);
+    eq_chsp("ssm_conv_kernel", h.ssm_conv_kernel, target.ssm_conv_kernel);
+    eq_chsp("ssm_inner_size", h.ssm_inner_size, target.ssm_inner_size);
+    eq_chsp("ssm_n_groups", h.ssm_n_groups, target.ssm_n_groups);
+    eq_chsp("ssm_state_size", h.ssm_state_size, target.ssm_state_size);
+    eq_chsp("ssm_n_heads", h.ssm_n_heads, target.ssm_n_heads);
+    eq_chsp("ssm_head_dim", h.ssm_head_dim, target.ssm_head_dim);
     if (std::string_view(reinterpret_cast<const char *>(h.layer_pattern), h.layer_pattern_len) != target.layer_pattern) {
       throw Error(ErrorKind::UnsupportedArchitecture, "CHSP layer_pattern mismatch");
+    }
+    if (g.page.n_mamba_layers != h.n_mamba || g.page.n_attn_layers != h.n_attn) {
+      throw Error(ErrorKind::Validation, "CHSP layer counts disagree with header");
+    }
+    if (g.page.envelope.n_pos > target.max_context_tokens || g.page.envelope.n_pos > policy.max_total_tokens) {
+      throw Error(ErrorKind::Validation, "CHSP n_pos exceeds context limit");
     }
     CascadeChspHydration plan;
     plan.version = g.page.envelope.version;
@@ -1763,10 +1820,17 @@ inline HydratedPrefix load_and_hydrate(
     if (g.page.last_hidden && g.page.last_hidden_len > 0u) {
       plan.last_hidden.assign(g.page.last_hidden, g.page.last_hidden + g.page.last_hidden_len);
     }
-    plan.isolation = compute_isolation_token(
-        specs[0].tenant_id, {first.blob_sha256},
-        req_sys_sha ? req_sys_sha : policy.expected_system_prompt_sha256,
-        policy.expected_base_fingerprint ? policy.expected_base_fingerprint : specs[0].expected_base_fingerprint, 0u);
+    std::optional<std::string> eff_sys = req_sys_sha ? req_sys_sha : policy.expected_system_prompt_sha256;
+    if (!eff_sys && first.manifest.valid && first.manifest.m.has_system_prompt_sha256) {
+      eff_sys = detail::mk_str_opt(first.manifest.m.system_prompt_sha256);
+    }
+    std::optional<std::string> eff_fp =
+        policy.expected_base_fingerprint ? policy.expected_base_fingerprint : specs[0].expected_base_fingerprint;
+    if (!eff_fp && first.manifest.valid && first.manifest.m.has_base_fingerprint &&
+        first.manifest.m.base_fingerprint.has_vo_basis_sha256) {
+      eff_fp = detail::mk_str_opt(first.manifest.m.base_fingerprint.vo_basis_sha256);
+    }
+    plan.isolation = compute_isolation_token(specs[0].tenant_id, {first.blob_sha256}, eff_sys, eff_fp, 0u);
     return plan;
   }
 
@@ -2118,23 +2182,29 @@ inline auto make_scheduler_hydrator(Policy policy,
       const std::optional<std::string> sys_sha =
           seq.req.mongrel_kv_sys_sha.empty() ? std::nullopt : std::optional<std::string>(seq.req.mongrel_kv_sys_sha);
       HydratedPrefix hydrated = load_and_hydrate(policy, target, specs, sys_sha);
-      hydrate_into_cache_view(model, seq.blocks, seq.slot, target, hydrated,
-                              qsa_chunks.empty() ? nullptr : &qsa_chunks, qsa_ratio);
+      auto ct_eq_salt = [](const std::string &a, const std::string &b) {
+        return a.size() == b.size() && mk_ct_eq(a.data(), b.data(), a.size()) != 0;
+      };
+      // Validate start_pos, isolation salt, and target format BEFORE mutating CacheView memory (atomic failure).
       if (std::holds_alternative<SparseMkkvHydration>(hydrated)) {
         const auto &p = std::get<SparseMkkvHydration>(hydrated);
         if (p.start_pos != 0u) {
           return "error: invalid_mongrel_kv_page: live scheduler admission requires pos_offset == 0";
         }
-        if (p.isolation.isolation_key != seq.req.mongrel_kv_salt) {
+        if (!ct_eq_salt(p.isolation.isolation_key, seq.req.mongrel_kv_salt)) {
           return "error: mongrel_kv_security_error: isolation salt mismatch between frontend and engine";
         }
+        hydrate_into_cache_view(model, seq.blocks, seq.slot, target, hydrated,
+                                qsa_chunks.empty() ? nullptr : &qsa_chunks, qsa_ratio);
         out_end_pos = static_cast<int>(p.total_tokens);
         out_prefix_tokens.assign(static_cast<size_t>(out_end_pos), 0);
       } else if (std::holds_alternative<Qwen4MhspHydration>(hydrated)) {
         const auto &p = std::get<Qwen4MhspHydration>(hydrated);
-        if (p.isolation.isolation_key != seq.req.mongrel_kv_salt) {
+        if (!ct_eq_salt(p.isolation.isolation_key, seq.req.mongrel_kv_salt)) {
           return "error: mongrel_kv_security_error: isolation salt mismatch between frontend and engine";
         }
+        hydrate_into_cache_view(model, seq.blocks, seq.slot, target, hydrated,
+                                qsa_chunks.empty() ? nullptr : &qsa_chunks, qsa_ratio);
         out_end_pos = static_cast<int>(p.n_pos);
         out_prefix_tokens.resize(static_cast<size_t>(out_end_pos), 0);
         for (size_t i = 0; i < p.tok_hist.size() && i < out_prefix_tokens.size(); ++i) {

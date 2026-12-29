@@ -265,17 +265,30 @@ int main(int argc, char** argv) {
           r->mongrel_kv = true;
           r->snap_at.clear();
           r->gen_snap = false;
-          r->mongrel_kv_prefix_tokens = (int)v["mongrel_kv_prefix_tokens"].i(0);
+          const long pfx_raw = v["mongrel_kv_prefix_tokens"].i(0);
+          r->mongrel_kv_prefix_tokens =
+              (pfx_raw < 0 || pfx_raw > std::numeric_limits<int>::max()) ? -1 : (int)pfx_raw;
           if (v.has("mongrel_kv_salt")) r->mongrel_kv_salt = v["mongrel_kv_salt"].s;
           if (v.has("mongrel_kv_sys_sha")) r->mongrel_kv_sys_sha = v["mongrel_kv_sys_sha"].s;
+          bool mk_spec_bad = false;
           if (v.has("mongrel_kv_pages")) {
             for (const auto& pv : v["mongrel_kv_pages"].a) {
               CudaMongrelKvPageSpec ps;
               if (pv.has("path")) ps.path = pv["path"].s;
               if (pv.has("manifest_path")) ps.manifest_path = pv["manifest_path"].s;
               if (pv.has("raw_path")) ps.raw_path = pv["raw_path"].s;
-              if (pv.has("pos_offset")) { ps.has_pos_offset = true; ps.pos_offset = (uint32_t)pv["pos_offset"].i(0); }
-              if (pv.has("expected_crc32")) { ps.has_expected_crc32 = true; ps.expected_crc32 = (uint32_t)pv["expected_crc32"].i(0); }
+              if (pv.has("pos_offset")) {
+                const long po = pv["pos_offset"].i(-1);
+                if (po < 0 || po > 0xFFFFFFFFL) { mk_spec_bad = true; break; }
+                ps.has_pos_offset = true;
+                ps.pos_offset = (uint32_t)po;
+              }
+              if (pv.has("expected_crc32")) {
+                const long crc = pv["expected_crc32"].i(-1);
+                if (crc < 0 || crc > 0xFFFFFFFFL) { mk_spec_bad = true; break; }
+                ps.has_expected_crc32 = true;
+                ps.expected_crc32 = (uint32_t)crc;
+              }
               if (pv.has("expected_sha256")) ps.expected_sha256 = pv["expected_sha256"].s;
               if (pv.has("expected_system_prompt_sha256")) ps.expected_system_prompt_sha256 = pv["expected_system_prompt_sha256"].s;
               if (pv.has("expected_base_fingerprint")) ps.expected_base_fingerprint = pv["expected_base_fingerprint"].s;
@@ -287,6 +300,7 @@ int main(int argc, char** argv) {
               r->mongrel_kv_pages.push_back(std::move(ps));
             }
           }
+          if (mk_spec_bad) r->mongrel_kv_prefix_tokens = -1;
         }
         if (v.has("max_context")) {
           long mc = v["max_context"].i();

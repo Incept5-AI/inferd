@@ -255,9 +255,10 @@ class Scheduler {
       return;
 #endif
     }
-    const int eff_p = (int)r->prompt.size() + (r->mongrel_kv ? r->mongrel_kv_prefix_tokens : 0);
-    if (eff_p + r->max_tokens + block + 1 > max_ctx) {
-      sink.done(r->id, "error: prompt too long (max_context)", eff_p, 0, 0);
+    const int64_t eff_p = static_cast<int64_t>(r->prompt.size()) +
+                          (r->mongrel_kv ? static_cast<int64_t>(r->mongrel_kv_prefix_tokens) : 0);
+    if (eff_p + static_cast<int64_t>(r->max_tokens) + static_cast<int64_t>(block) + 1 > static_cast<int64_t>(max_ctx)) {
+      sink.done(r->id, "error: prompt too long (max_context)", (int)std::min<int64_t>(eff_p, max_ctx), 0, 0);
       return;
     }
     if (r->mongrel_kv) {

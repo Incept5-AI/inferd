@@ -778,6 +778,27 @@ class InferdMongrelKvTests(unittest.TestCase):
                 )
             self.assertEqual(ctx_swa.exception.code, "invalid_mongrel_kv_page")
 
+            # Concurrent puts of the same (tenant, handle, payload) must not collide on temp file or leak .tmp files!
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [
+                    pool.submit(
+                        mk_mod.put_page_request,
+                        cfg,
+                        store,
+                        mkkv_bytes,
+                        content_type="application/octet-stream",
+                        headers={"X-Tenant-Id": "tenant-c", "X-MongrelKV-Handle": "h-race"},
+                    )
+                    for _ in range(8)
+                ]
+                for f in futs:
+                    self.assertTrue(f.result()["stored"])
+            cache_dir = root / ".mongrelkv_cache"
+            self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+            store.clear()
+            self.assertEqual(list(cache_dir.glob("*.mkkv")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

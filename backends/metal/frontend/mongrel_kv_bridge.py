@@ -18,6 +18,7 @@ import importlib
 import json
 import os
 import re
+import secrets
 import stat
 import struct
 import threading
@@ -1832,13 +1833,14 @@ class MongrelKvPageStore:
     def _try_materialize(self, tenant: str, handle: str, fmt: str, sha: str, blob: bytes) -> tuple[Path | None, str | None]:
         if self._materialize_root is None:
             return None, None
+        tmp_path: Path | None = None
         try:
             cache_dir = self._materialize_root.resolve(strict=True) / ".mongrelkv_cache"
             cache_dir.mkdir(mode=0o700, exist_ok=True)
             key_hash = hashlib.sha256(f"{tenant}\0{handle}\0{sha}".encode("utf-8")).hexdigest()[:32]
             fname = f"{key_hash}.{fmt}"
             full_path = cache_dir / fname
-            tmp_path = cache_dir / f".{fname}.{os.getpid()}.tmp"
+            tmp_path = cache_dir / f".{fname}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             fd = os.open(str(tmp_path), flags, 0o600)
             try:
@@ -1852,9 +1854,17 @@ class MongrelKvPageStore:
             finally:
                 os.close(fd)
             os.replace(str(tmp_path), str(full_path))
+            tmp_path = None
             return full_path, f".mongrelkv_cache/{fname}"
-        except OSError:
-            return None, None
+        except OSError as exc:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise MongrelKvHttpError(
+                500, f"failed to materialize cached MongrelKV page: {exc}", "mongrel_kv_io_error"
+            ) from exc
 
     def put(self, tenant_id: str, handle: str, blob: bytes, *, fmt: str, n_tokens: int, n_layers: int) -> CachedPageEntry:
         tenant = _normalize_cache_label(tenant_id, "tenant_id", allow_default=True)
