@@ -206,7 +206,16 @@ int main(int argc, char** argv) {
     {
       std::unique_lock<std::mutex> lk(inbox.mu);
       if (sch.idle()) {
+#if defined(FN) || defined(DS)
+        // snapshot tier (0.8.3): an idle engine still wakes for the expiry timer (SNAP_SWEEP_S), nothing else
+        while (!inbox.cv.wait_for(lk, std::chrono::seconds(30), [&] { return !inbox.q.empty(); })) {
+          lk.unlock();
+          sch.m.tier_tick();
+          lk.lock();
+        }
+#else
         inbox.cv.wait(lk, [&] { return !inbox.q.empty(); });
+#endif
         si_t = Scheduler::now();  // STATS_IDLE: a burst starts
       }
       msgs.swap(inbox.q);
@@ -390,6 +399,9 @@ int main(int argc, char** argv) {
       }
     }
     sch.step();
+#if defined(FN) || defined(DS)
+    sch.m.tier_tick();  // between steps: cheap unless SNAP_SWEEP_S has passed
+#endif
     double t = Scheduler::now();
     if (stats_idle && sch.idle() && sch.emitted != si_emit) {
       const long de = sch.emitted - si_emit, dc = sch.seq_cycles - si_cyc, ds = sch.steps - si_steps;

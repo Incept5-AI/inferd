@@ -61,3 +61,11 @@ DeepSeek V4.1 Flash routes steps by row class by default, so a reply is the same
 runs alone or beside others. For Qwen3.8-27B and Flash-Next that routing is opt-in (it costs 17-25% throughput); by
 default a reply under heavy concurrency can differ from the same request alone in the last bits (both are the model's
 output at full precision, not an approximation).
+Qwen4-35B-A3B has no such routing on either platform: under concurrency a greedy reply can differ from the same request
+alone wherever the top two tokens are close, with drafting on or off and in either preset, because a larger batch
+rounds the same sums differently. Switching drafting off therefore does not make replies repeat under load; it only
+costs throughput. On the DGX Spark, drafting adds a second effect: up to 8 decoding sequences the draft depth adapts
+per step, above that it is fixed at 2 (`DRAFT_DEEP_N`, `DRAFT_WIDE_DEPTH`; `DRAFT_ADAPT=0` fixes the depth at any load,
+which does not make replies repeat either), and a drafted reply can differ from a plain one (above). Neither changes which answers the model considers likely; a
+choice that flips between runs was a near tie. To see how close a decision is, request `logprobs` / `top_logprobs` on
+the answer token.

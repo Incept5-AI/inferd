@@ -199,6 +199,11 @@ static int loader_cases() {
       {"moe scales E", "{}", moe({2, 4, 16}, {3, 4, 2}), "moe", 1},
       {"moe scales rank", "{}", moe({2, 4, 16}, {8, 2}), "moe", 1},
       {"moe F32 biases", "{}", moe({2, 4, 16}, {2, 4, 2}, "F32"), "moe", 1},
+      // 2-/3-bit stacks (oQ3e) widen to 4 bits, but only when config.json says that width
+      {"moe 3-bit", R"({"quantization":{"bits":3,"group_size":64}})", moe({2, 4, 6}, {2, 4, 1}), "moe", 0},
+      {"moe 2-bit", R"({"quantization":{"bits":2,"group_size":64}})", moe({2, 4, 16}, {2, 4, 4}), "moe", 0},
+      {"moe 3-bit, config 4-bit", "{}", moe({2, 4, 6}, {2, 4, 1}), "moe", 1},
+      {"moe 3-bit partial row", R"({"quantization":{"bits":3,"group_size":64}})", moe({2, 4, 5}, {2, 4, 1}), "moe", 1},
       {"ple", pleq, ple(-1, {}), "ple", 0},
       {"ple shard scales too wide", pleq, ple(2, {2, 4}), "ple", 1},
       {"ple uneven shards", pleq, ple(-1, {}, 3), "ple", 1},
@@ -236,6 +241,82 @@ static int loader_cases() {
     system(rm.c_str());
   }
   printf("weights_test loaders: %zu/%zu passed\n", cases.size() - fails, cases.size());
+  return fails;
+}
+
+// 2-/3-bit MoE stacks widened to 4 bits at load (oQ3e): every dequantised value must equal the source's. Two parts
+// stacked along N (gate + up), random codes, scales and biases; the source is decoded here independently of the loader
+// (MLX's little-endian bit stream), the loaded stack from its 4-bit nibbles, and q, scale and bias compared bit for bit
+// (so s * q + b is the same value). Also a 4-bit stack loads byte for byte as stored (the old path).
+static int moe_widen_cases() {
+  int fails = 0;
+  for (int sb : {2, 3, 4}) {
+    for (int gs : {64, 128}) {
+      const int E = 3, N0 = 4, N1 = 8, K = 256, G = K / gs, wk = K * sb / 32;
+      std::string d = tmp_dir();
+      const std::string conf = R"({"quantization":{"bits":)" + std::to_string(sb) + R"(,"group_size":)" + std::to_string(gs) + "}}";
+      write_ckpt(d, conf, {{"a.weight", "U32", {E, N0, wk}}, {"a.scales", "BF16", {E, N0, G}}, {"a.biases", "BF16", {E, N0, G}},
+                           {"b.weight", "U32", {E, N1, wk}}, {"b.scales", "BF16", {E, N1, G}}, {"b.biases", "BF16", {E, N1, G}}});
+      {  // random payload after the header
+        FILE* f = fopen((d + "/model.safetensors").c_str(), "r+b");
+        uint64_t hl = 0;
+        fread(&hl, 8, 1, f);
+        fseek(f, 0, SEEK_END);
+        const long end = ftell(f);
+        fseek(f, (long)(8 + hl), SEEK_SET);
+        uint32_t x = 0x9e3779b9u * (uint32_t)(sb * 131 + gs);
+        for (long i = 8 + (long)hl; i < end; i++) { x ^= x << 13, x ^= x >> 17, x ^= x << 5; fputc((int)(x & 0xff), f); }
+        fclose(f);
+      }
+      fflush(stdout);
+      pid_t pid = fork();
+      if (pid == 0) {
+        if (!knob::raw(KN::WEIGHTS_TEST_VERBOSE)) freopen("/dev/null", "w", stderr);
+        Checkpoint ck(d);
+        const char* lib = knob::raw(KN::WEIGHTS_TEST_METALLIB);
+        Gpu g(lib ? lib : "build/core.metallib");
+        MoeW m = load_moe(g, ck, {"a", "b"});
+        if (m.bits != 4 || m.sbits != sb || m.K != K || m.N != N0 + N1 || m.E != E) _exit(2);
+        const uint8_t* W = m.wq.ptr<uint8_t>();
+        const uint16_t *S = m.s.ptr<uint16_t>(), *B = m.b.ptr<uint16_t>();
+        size_t bad = 0;
+        const char* parts[2] = {"a", "b"};
+        const int ns[2] = {N0, N1};
+        for (int pi = 0, n0 = 0; pi < 2; n0 += ns[pi], pi++) {
+          std::vector<uint8_t> w((size_t)E * ns[pi] * wk * 4);
+          std::vector<uint16_t> s((size_t)E * ns[pi] * G), b(s.size());
+          ck.read_into(ck.info(std::string(parts[pi]) + ".weight"), w.data(), w.size());
+          ck.read_into(ck.info(std::string(parts[pi]) + ".scales"), s.data(), s.size() * 2);
+          ck.read_into(ck.info(std::string(parts[pi]) + ".biases"), b.data(), b.size() * 2);
+          for (int e = 0; e < E; e++)
+            for (int n = 0; n < ns[pi]; n++) {
+              const size_t sr = (size_t)e * ns[pi] + n, dr = (size_t)e * m.N + n0 + n;
+              const uint8_t* src = w.data() + sr * wk * 4;
+              for (int k = 0; k < K; k++) {
+                uint32_t q = 0;
+                for (int t = 0; t < sb; t++) {
+                  const size_t bit = (size_t)k * sb + t;
+                  q |= ((src[bit >> 3] >> (bit & 7)) & 1u) << t;
+                }
+                const uint32_t q4 = (W[dr * (K / 2) + k / 2] >> (4 * (k & 1))) & 15u;
+                const uint16_t s0 = s[sr * G + k / gs], b0 = b[sr * G + k / gs];
+                const uint16_t s1 = S[dr * (K / 64) + k / 64], b1 = B[dr * (K / 64) + k / 64];
+                bad += q != q4 || s0 != s1 || b0 != b1;
+              }
+              if (sb == 4 && memcmp(src, W + dr * (K / 2), K / 2)) bad++;  // the old path: rows as stored
+            }
+        }
+        _exit(bad ? 3 : 0);
+      }
+      int st = 0;
+      waitpid(pid, &st, 0);
+      const int got = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+      fails += got != 0;
+      printf("%s moe widen %d-bit g%-3d -> 4-bit g64 values equal   exit %d (want 0)\n", got ? "FAIL" : "ok  ", sb, gs, got);
+      system(("rm -rf " + d).c_str());
+    }
+  }
+  printf("weights_test moe widen: %s\n", fails ? "FAIL" : "ok");
   return fails;
 }
 
@@ -512,6 +593,7 @@ int main(int argc, char** argv) {
   }
   printf("weights_test: %zu/%zu passed\n", cases.size() - fails, cases.size());
   fails += loader_cases();
+  fails += moe_widen_cases();
   fails += direct_read_cases();
   fails += name_map_cases();
   fails += quant_cache_cases();

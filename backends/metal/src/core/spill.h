@@ -20,11 +20,18 @@
 // identity includes content_id() of the model and drafter (config bytes, safetensors headers, sizes, mtimes and sampled
 // data), so replaced weights at the same path empty the tier instead of restoring stale state. Durability contract:
 // no fsync; a crash may leave torn files, which the checksums reject at restore (the entry is dropped).
+// Clean-up (0.8.3, IDEAS #170 / #172; src/core/tier_ttl.h): the quota is capped at SPILL_FREE_PCT of the volume's free
+// space less SPILL_FREE_FLOOR_GIB at start; an entry unused for SNAP_TTL_H hours is dropped (named contexts and sessions
+// after SNAP_PIN_TTL_H, default never), at start and on the server's timer; a clean stop (SIGTERM) removes a
+// non-persistent tier's files (stop_clean; before, _exit skipped the destructor and left them); and at start, other
+// ports' stopped tiers beside this one (spill-*/inferd-spill, owner marker, lock free) idle for SNAP_FOREIGN_DAYS are
+// removed (sweep_siblings).
 #pragma once
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
@@ -37,6 +44,7 @@
 #include <thread>
 #include <unordered_map>
 #include "config.h"
+#include "tier_ttl.h"
 
 // Portability (Spark lane: core/ builds on Linux for backend/cuda). macOS: st_mtimespec and F_NOCACHE, as before.
 // Linux: st_mtim, and no per-fd uncached flag (POSIX_FADV_NOREUSE is advisory only; the tier's files are written and
@@ -105,6 +113,7 @@ struct SpillTier {
     uint64_t h;                   // prefix hash of the whole chain (the state file's name)
     uint64_t last;
     int prio = 0;  // 1: a named context or an agent session's latest turn (dropped after every prio-0 entry)
+    double last_s = 0;  // wall-clock last use (tier_ttl::now(); with SPILL_PERSIST, the token file's mtime)
   };
   std::unordered_map<uint64_t, Entry> entries;   // prefix hash -> entry
   std::unordered_map<uint64_t, int> block_refs;  // block file -> entries using it
@@ -243,8 +252,18 @@ struct SpillTier {
 
   // The tier lives in <SPILL_DIR>/inferd-spill, which it owns: only that subdirectory is ever cleared or removed, so a
   // mistaken SPILL_DIR (a home or project directory) cannot be deleted (Codex review F04, 2026-11-01).
+  // Age limits (tier_ttl.h). pol is public so a test can set it before calling expire().
+  tier_ttl::Policy pol = tier_ttl::Policy::make(knob::strictf(KN::SNAP_TTL_H), knob::strictf(KN::SNAP_PIN_TTL_H),
+                                                knob::strictf(KN::SNAP_FOREIGN_DAYS), knob::strictf(KN::SNAP_SWEEP_S), 0);
+  tier_ttl::Sweeper sweeper;
+  size_t n_expired = 0, bytes_expired = 0;
+  size_t quota_asked = 0;      // SPILL_GIB
+  double free_at_start = -1;   // the volume's free bytes when the quota was set (-1: unknown)
+  tier_ttl::ForeignSweep siblings;  // other ports' stopped tiers (sweep_siblings)
+
   SpillTier(core::CacheView& m, core::DrafterSlots* d, const std::string& base, double gib, const std::string& identity = "")
       : m(m), d(d), dir(base + "/inferd-spill"), quota((size_t)(gib * (1ull << 30))) {
+    quota_asked = quota;
     persist = knob::on(KN::SPILL_PERSIST);
     if (async) writer = std::thread([this] { writer_loop(); });
     // One engine per tier: an exclusive lock beside the directory (inside it would be deleted by a clear), held for the
@@ -265,7 +284,9 @@ struct SpillTier {
     if (mi.kv4) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " kv4 rot %d", mi.kv4_rot);  // (KV8 manifests unchanged)
     if (mi.state_bf16) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " state bf16");  // (fp32 manifests unchanged)
     const std::string manifest = identity + "\n" + geo + "\n";
+    siblings = sweep_siblings(base, pol, tier_ttl::now());
     if (persist && slurp(dir + "/MANIFEST") == manifest) {
+      cap_quota(dir_bytes(dir));
       recover();
       return;
     }
@@ -284,6 +305,109 @@ struct SpillTier {
       std::ofstream f(dir + "/MANIFEST");
       f << manifest;
     }
+    cap_quota(0);
+  }
+
+  // SPILL_FREE_PCT / SPILL_FREE_FLOOR_GIB (IDEAS #170): quota = min(SPILL_GIB, own + pct x free - floor), where own is
+  // what a persistent tier already holds (it is part of the used space, not of the free space).
+  void cap_quota(size_t own) {
+    struct statvfs sv;
+    if (statvfs(dir.c_str(), &sv) != 0) return;
+    free_at_start = (double)sv.f_bavail * (double)sv.f_frsize;
+    const double pct = knob::strictf(KN::SPILL_FREE_PCT), floor_b = knob::strictf(KN::SPILL_FREE_FLOOR_GIB) * (1ull << 30);
+    const double allow = std::max(0.0, free_at_start * pct / 100.0 - floor_b);
+    quota = (size_t)std::min<double>((double)quota_asked, (double)own + allow);
+  }
+  bool quota_capped() const { return quota < quota_asked; }
+  // Room for at least one context of `blocks` KV blocks (otherwise every spill fails: the server turns the tier off).
+  bool fits(int blocks) const { return quota >= (size_t)blocks * bfile() + sfile() + tfile(blocks); }
+  static size_t dir_bytes(const std::string& p) {
+    size_t n = 0;
+    std::error_code ec;
+    for (auto& f : std::filesystem::directory_iterator(p, ec))
+      if (f.is_regular_file(ec)) n += (size_t)f.file_size(ec);
+    return n;
+  }
+
+  // SNAP_FOREIGN_DAYS for the Mac: run.sh gives each port its own SPILL_DIR (~/Library/Caches/inferd/spill-<port>), and
+  // a server that was killed (not stopped) left its tier there. At start, each sibling spill-* directory of `base` whose
+  // inferd-spill holds the owner marker, whose lock no running inferd holds, and whose newest file is older than
+  // foreign_s is removed (its tier, its lock file, then the directory if that leaves it empty). Nothing else is touched.
+  static tier_ttl::ForeignSweep sweep_siblings(const std::string& base, const tier_ttl::Policy& p, double t) {
+    tier_ttl::ForeignSweep r;
+    std::error_code ec;
+    std::filesystem::path b = std::filesystem::path(base).lexically_normal();
+    if (!b.has_filename()) b = b.parent_path();  // a trailing slash
+    const std::filesystem::path parent = b.parent_path();
+    const std::string self = b.filename().string();
+    if (parent.empty() || p.foreign_s <= 0) return r;  // 0: other tiers are not even looked at
+    for (auto& e : std::filesystem::directory_iterator(parent, ec)) {
+      const std::string name = e.path().filename().string();
+      if (name == self || name.compare(0, 6, "spill-") != 0 || e.is_symlink(ec) || !e.is_directory(ec)) continue;
+      const std::string sib = e.path().string(), tier = sib + "/inferd-spill", lock = sib + "/inferd-spill.lock";
+      struct stat st;
+      if (lstat(tier.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || lstat((tier + "/.inferd-owner").c_str(), &st) != 0 ||
+          !S_ISREG(st.st_mode))
+        continue;
+      int fd = open(lock.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+      if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {  // a running inferd holds it
+        close(fd);
+        continue;
+      }
+      double newest = tier_ttl::mtime(tier);
+      size_t bytes = 0;
+      for (auto& f : std::filesystem::directory_iterator(tier, ec)) {
+        newest = std::max(newest, tier_ttl::mtime(f.path().string()));
+        if (f.is_regular_file(ec)) bytes += (size_t)f.file_size(ec);
+      }
+      if (p.foreign_s > 0 && t - newest > p.foreign_s) {
+        std::error_code rec;
+        std::filesystem::remove_all(tier, rec);
+        if (!rec) {
+          unlink(lock.c_str());
+          rmdir(sib.c_str());  // only if that left it empty
+          r.removed++, r.removed_bytes += bytes;
+        }
+      } else {
+        r.kept++, r.kept_bytes += bytes;
+      }
+      if (fd >= 0) close(fd);
+    }
+    return r;
+  }
+
+  // SNAP_TTL_H / SNAP_PIN_TTL_H: drop entries not used within the limit. owned(h): a named context or session still
+  // refers to the entry (the scheduler's ssd_shared); such entries and prio-1 ones are pinned. The entry being
+  // restored (pinned) is never dropped. Returns the number dropped.
+  size_t expire(double t, const std::function<bool(uint64_t)>& owned = nullptr) {
+    if (!pol.any()) return 0;
+    std::vector<uint64_t> ids;
+    for (auto& [h, e] : entries)
+      if (h != pinned && pol.expired(e.prio > 0 || (owned && owned(h)), e.last_s, t)) ids.push_back(h);
+    const size_t before = used;
+    for (uint64_t h : ids)
+      if (entries.count(h)) drop(h);
+    n_expired += ids.size(), bytes_expired += before - used;
+    if (!ids.empty())
+      fprintf(stderr, "spill: %zu entries expired (%.2f GiB freed; %s); %zu left (%.2f GiB)\n", ids.size(),
+              (before - used) / 1073741824.0, pol.describe().c_str(), entries.size(), used / 1073741824.0);
+    return ids.size();
+  }
+  // a hit: last use now (and, with SPILL_PERSIST, the token file's mtime, which the next start reads)
+  void used_now(Entry& e) {
+    e.last_s = tier_ttl::now();
+    if (persist) tier_ttl::touch(path('t', e.h), e.last_s);
+  }
+  // A clean stop (SIGTERM, server.mm): every queued write finished, then a non-persistent tier's files removed (the
+  // destructor does the same, but the shutdown path ends in _exit). Returns the bytes removed.
+  size_t stop_clean() {
+    wait_all();
+    if (persist) return 0;
+    const size_t b = dir_bytes(dir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    entries.clear(), block_refs.clear(), used = 0;
+    return ec ? 0 : b;
   }
   ~SpillTier() {
     if (writer.joinable()) {
@@ -364,6 +488,7 @@ struct SpillTier {
       for (uint64_t b : e.bh)
         if (block_refs[b]++ == 0) used += bfile();
       e.last = ++clock;  // shortest first: the deepest chains are the most recently useful guess
+      e.last_s = tier_ttl::mtime(path('t', h));
       entries[h] = std::move(e);
     }
     for (auto& f : std::filesystem::directory_iterator(dir, ec)) {
@@ -374,6 +499,7 @@ struct SpillTier {
       if ((n[0] == 'b' && !block_refs.count(h)) || ((n[0] == 's' || n[0] == 't') && !entries.count(h)))
         unlink(f.path().c_str());
     }
+    expire(tier_ttl::now());
     n_recovered = entries.size();
     while (used > quota && drop_oldest()) {}
   }
@@ -519,7 +645,12 @@ struct SpillTier {
 
   // Save a chain: tokens of blocks.size() blocks, their KV (blocks[i], in memory now), the state in `slot`.
   bool spill(uint64_t h, const std::vector<int>& tokens, const std::vector<int>& blocks, int slot, int prio = 0) {
-    if (has(h)) { entries[h].last = ++clock; entries[h].prio = std::max(entries[h].prio, prio); return true; }
+    if (has(h)) {
+      entries[h].last = ++clock;
+      entries[h].prio = std::max(entries[h].prio, prio);
+      used_now(entries[h]);
+      return true;
+    }
     auto t0 = std::chrono::steady_clock::now();
     Entry e{(int)blocks.size(), tokens, {}, h, 0};
     uint64_t bh = kSeed;
@@ -590,6 +721,7 @@ struct SpillTier {
       for (uint64_t b : e.bh) block_refs[b]++;
       e.last = ++clock;
       e.prio = prio;
+      e.last_s = tier_ttl::now();
       entries[h] = std::move(e);
       n_spilled++;
       bytes_w += written;
@@ -622,6 +754,7 @@ struct SpillTier {
     for (uint64_t b : e.bh) block_refs[b]++;
     e.last = ++clock;
     e.prio = prio;
+    e.last_s = tier_ttl::now();
     entries[h] = std::move(e);
     n_spilled++;
     bytes_w += written;
@@ -666,6 +799,7 @@ struct SpillTier {
     }
     read_bytes += sfile();
     entries.at(eh).last = ++clock;
+    used_now(entries.at(eh));
     n_restored++;
     bytes_r += read_bytes;
     restore_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

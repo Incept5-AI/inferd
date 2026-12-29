@@ -123,6 +123,7 @@ clang++ -std=c++20 -O2 -Isrc tools/json_test.cc -o build/json_test
 clang++ -std=c++20 -O2 -Isrc tools/lproc_test.cc -o build/lproc_test  # host-only: src/core/logits_proc.h (sampling lane)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework IOSurface tools/weights_test.mm -o build/weights_test
 clang++ -std=c++20 -O2 -Isrc tools/spill_test.cc -o build/spill_test
+clang++ -std=c++20 -O2 -Isrc tools/tier_ttl_test.cc -o build/tier_ttl_test  # host-only: src/core/tier_ttl.h, the snapshot tiers' age limits and other-build clean-up, fake clock (0.8.3)
 clang++ -std=c++20 -O2 -Isrc tools/quant_test.cc -o build/quant_test  # host-only: src/formats/affine.h vs mx.quantize (tools/quant_test.py drives it)
 clang++ -std=c++20 -O2 -Isrc tools/convert_check.cc -o build/convert_check  # host-only: a bf16 checkpoint quantised here vs a published MLX conversion, byte for byte
 clang++ -std=c++20 -O2 -Isrc tools/basalt_check.cc -o build/basalt_check  # host-only: a Basalt pack through the reader vs Qwen bf16 (lane basalt)

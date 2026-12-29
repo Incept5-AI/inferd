@@ -783,6 +783,14 @@ struct Scheduler {
     return ok;
   }
 
+  // SNAP_TTL_H on the SSD tier (0.8.3): entries a named context or session still refers to count as pinned. Call under
+  // the scheduler lock, between steps (server.mm's timer thread).
+  size_t spill_expire(double t) {
+    if (!spill) return 0;
+    if (spill->async && async_pinned) async_unpin(true);  // drop() waits for the writer anyway; unpin what it finished
+    return spill->expire(t, [&](uint64_t h) { return ssd_shared(h, -1, nullptr, nullptr); });
+  }
+
   // Write every cached snapshot chain the SSD tier lacks (shutdown with SPILL_PERSIST). Returns how many it wrote.
   size_t spill_all() {
     if (!spill) return 0;

@@ -21,6 +21,7 @@
 #include "safetensors.h"
 #include "step.h"
 #include "tier_io.h"
+#include "tier_env.h"  // SNAP_TTL_H / SNAP_FOREIGN_DAYS (0.8.3; the rules: backends/metal/src/core/tier_ttl.h)
 #include <nvtx3/nvToolsExt.h>
 
 // NVTX range for nsys timelines (no cost without a profiler attached)
@@ -153,10 +154,14 @@ class Model {
   // SNAP_DIR or HOST_SNAP_GB is set. Entries carry a signature of the checkpoint (config + index + shard sizes), the
   // numerics knobs and the binary: a different model, preset or build never restores them (they are left on disk).
   // Not under EP=2 (refused at start with a log line). Disk I/O streams through tier_io (bounded host memory).
+  // 0.8.3 (tier_ttl.h): entries not used for SNAP_TTL_H hours are removed (pinned ones, >= SNAP_PIN_MIN tokens, after
+  // SNAP_PIN_TTL_H, default never), at start and every SNAP_SWEEP_S while running; other builds' files idle for
+  // SNAP_FOREIGN_DAYS are removed at start. A hit touches the file, so its mtime is the entry's last use.
   struct TierEnt {
     std::vector<int> toks;
     int L = 0, npages = 0;
     long used = 0;
+    double last = 0;  // wall-clock last use (tier_ttl::now(); the file's mtime across restarts)
     std::vector<uint8_t> host;
     bool disk = false;
     size_t bytes = 0;
@@ -172,6 +177,14 @@ class Model {
   void tier_put(uint64_t id, int sslot, const std::vector<int>& pages, const std::vector<int>& toks);
   bool tier_get(uint64_t id, int slot, const std::vector<int>& pages);
   void tier_trim();
+  tier_ttl::Policy tier_pol;
+  tier_ttl::Sweeper tier_sw;
+  long tier_expired = 0;
+  size_t tier_expired_bytes = 0;
+  void tier_drop(uint64_t id);                     // the whole entry: host copy and file, with the accounting
+  void tier_used(uint64_t id, TierEnt& e);         // a hit: last use now (and the file's mtime)
+  size_t tier_expire(double t, const char* when);  // SNAP_TTL_H / SNAP_PIN_TTL_H; returns the number removed
+  void tier_tick();                                // the running engine's timer (server loop, between steps)
   std::string tier_path(uint64_t id) const;
   void tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, bool save);
   size_t tier_walk(int slot, const std::vector<int>& pages, const std::function<void(void*, size_t)>& mv,

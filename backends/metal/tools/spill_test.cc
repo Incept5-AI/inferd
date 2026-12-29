@@ -4,6 +4,8 @@
 // leave no entry, files or quota behind, so callers that acknowledge persistence can trust the status (2026-11-03, R05).
 //   clang++ -std=c++20 -g -O1 -fsanitize=address,undefined -Isrc tools/spill_test.cc -o build/spill_test && build/spill_test
 #include <sys/resource.h>
+#include <sys/statvfs.h>
+#include <cmath>
 #include <sys/wait.h>
 #include <csignal>
 #include <cstdint>
@@ -163,7 +165,15 @@ static bool do_spill(SpillTier& st, uint64_t h, const std::vector<int>& t, const
   return st.entries.count(h) != 0;
 }
 
+static double g_fake_now = 1.0e9;  // tier_ttl's clock in section 8
+static double fake_now() { return g_fake_now; }
+
 int main() {
+  // 0.8.3 clean-up knobs: the quota as given (no free-space cap) and no sibling sweep, except where a case sets them;
+  // the sibling sweep must never look beyond this test's own directory.
+  setenv("SPILL_FREE_PCT", "100", 1);
+  setenv("SPILL_FREE_FLOOR_GIB", "0", 1);
+  setenv("SNAP_FOREIGN_DAYS", "0", 1);
   char tmpl[] = "/tmp/spill_test.XXXXXX";
   std::string base = mkdtemp(tmpl);
   StubModel m, ref;
@@ -348,6 +358,150 @@ int main() {
       CHECK(!ok && st.entries.empty() && st.used == 0 && st.block_refs.empty(), "short write: spill fails, no entry");
       CHECK(data_files(st.dir) == 0, "short write: partial files removed");
     }
+  }
+  {  // 8. 0.8.3 clean-up (IDEAS #170 / #172) with a fake clock: TTL, pins, owners, the entry being restored, persistence
+     // (mtime = last use across a restart), the free-space quota cap, the clean stop and the sibling sweep
+    unsetenv("SPILL_PERSIST");
+    tier_ttl::clock_fn = fake_now;
+    const double H = 3600;
+    m.fill(3);
+    const auto ta = toks(2, 11), tb = toks(2, 12), tc = toks(2, 13), td = toks(2, 14);
+    const uint64_t ha = chain_hash(ta), hb = chain_hash(tb), hc = chain_hash(tc), hd = chain_hash(td);
+    {
+      SpillTier st(m, nullptr, base, 1.0, "ttl");
+      CHECK(st.pol.ttl_s == 24 * H && st.pol.pin_ttl_s == 0 && st.pol.sweep_s == 300, "registry defaults: 24 h, pins never, 300 s");
+      CHECK(tier_ttl::DEFAULT_TTL_H == 24 && tier_ttl::DEFAULT_FOREIGN_DAYS == 7, "tier_ttl.h defaults match the registry rows");
+      g_fake_now = 1.0e9;
+      CHECK(do_spill(st, ha, ta, {0, 1}, 1), "spill a (t0)");
+      CHECK(st.spill(hb, tb, {2, 3}, 1, 1) && (st.take_pins(), st.wait_all(), st.poll(), st.has(hb)), "spill b, prio 1 (t0)");
+      CHECK(do_spill(st, hc, tc, {4, 5}, 1), "spill c (t0)");
+      g_fake_now += 20 * H;
+      CHECK(do_spill(st, hd, td, {6, 7}, 1), "spill d (t0 + 20 h)");
+      CHECK(st.load(st.entries.at(hc), {-1, -1}, 2), "restore c at t0 + 20 h (a hit refreshes its last use)");
+      g_fake_now += 5 * H;  // t0 + 25 h: a is 25 h idle, b is pinned, c / d 5 h
+      const size_t before = st.used;
+      st.pinned = 0;
+      CHECK(st.expire(g_fake_now) == 1 && !st.has(ha) && st.has(hb) && st.has(hc) && st.has(hd), "only a expired");
+      CHECK(st.used == before - (2 * st.bfile() + st.sfile()) && st.n_expired == 1, "expiry releases a's quota");
+      CHECK(!std::filesystem::exists(st.path('s', ha)), "a's files removed");
+      // owned (a context or session refers to it) = pinned; the entry being restored is never dropped
+      g_fake_now += 30 * H;
+      st.pinned = hd;
+      CHECK(st.expire(g_fake_now, [&](uint64_t h) { return h == hc; }) == 0 && st.has(hc) && st.has(hd),
+            "owned c and restoring d kept");
+      st.pinned = 0;
+      CHECK(st.expire(g_fake_now) == 2 && st.entries.size() == 1 && st.has(hb), "c and d expire once free");
+      st.pol.pin_ttl_s = 72 * H;  // b is 55 h idle
+      CHECK(st.expire(g_fake_now) == 0, "pinned b inside SNAP_PIN_TTL_H");
+      g_fake_now += 24 * H;
+      CHECK(st.expire(g_fake_now) == 1 && st.entries.empty() && st.used == 0 && st.block_refs.empty(),
+            "pinned b past SNAP_PIN_TTL_H; tier empty, nothing counted");
+      // ttl 0 = no age limit
+      CHECK(do_spill(st, ha, ta, {0, 1}, 1), "spill a again");
+      st.pol.ttl_s = 0, st.pol.pin_ttl_s = 0;
+      g_fake_now += 1000 * H;
+      CHECK(st.expire(g_fake_now) == 0 && st.has(ha), "SNAP_TTL_H=0: kept");
+      // the timer
+      st.pol = tier_ttl::Policy();
+      tier_ttl::Sweeper sw;
+      CHECK(!sw.due(st.pol, g_fake_now) && !sw.due(st.pol, g_fake_now + 299) && sw.due(st.pol, g_fake_now + 300) &&
+            !sw.due(st.pol, g_fake_now + 301), "sweep every SNAP_SWEEP_S");
+      // the cap still evicts inside the TTL: a quota of two chains takes a third by dropping the oldest
+    }
+    {
+      SpillTier probe(m, nullptr, base, 1.0, "cap");
+      const double gib = 2 * (2 * probe.bfile() + probe.sfile()) / (double)(1ull << 30);
+      probe.~SpillTier();
+      new (&probe) SpillTier(m, nullptr, base, gib, "cap");
+      g_fake_now += H;
+      CHECK(do_spill(probe, ha, ta, {0, 1}, 1) && do_spill(probe, hb, tb, {2, 3}, 1), "two chains fill the quota");
+      CHECK(do_spill(probe, hc, tc, {4, 5}, 1) && !probe.has(ha) && probe.has(hb) && probe.has(hc), "cap drops the oldest inside the TTL");
+      CHECK(probe.expire(g_fake_now) == 0, "and the TTL drops nothing then");
+    }
+    {  // persistence: the token file's mtime is the last use; a restart drops what is past the TTL
+      setenv("SPILL_PERSIST", "1", 1);
+      g_fake_now = 2.0e9;
+      {
+        SpillTier st(m, nullptr, base, 1.0, "persist ttl");
+        CHECK(do_spill(st, ha, ta, {0, 1}, 1) && do_spill(st, hb, tb, {2, 3}, 1), "two persistent chains (t1)");
+        tier_ttl::touch(st.path('t', ha), g_fake_now);
+        tier_ttl::touch(st.path('t', hb), g_fake_now);
+        g_fake_now += 23 * H;
+        CHECK(st.load(st.entries.at(hb), {-1, -1}, 2), "restore b at t1 + 23 h");
+        CHECK(std::fabs(tier_ttl::mtime(st.path('t', hb)) - g_fake_now) < 1e-3, "a hit touches b's token file");
+      }
+      g_fake_now += 2 * H;  // t1 + 25 h: a 25 h idle, b 2 h
+      {
+        SpillTier st(m, nullptr, base, 1.0, "persist ttl");
+        CHECK(st.n_recovered == 1 && st.has(hb) && !st.has(ha) && st.n_expired == 1, "restart: a expired, b recovered");
+        CHECK(!std::filesystem::exists(st.path('t', ha)) && st.used == 2 * st.bfile() + st.sfile() + st.tfile(2),
+              "a's files gone, b alone counted");
+        CHECK(st.stop_clean() == 0 && std::filesystem::exists(st.path('t', hb)), "clean stop keeps a persistent tier");
+      }
+      unsetenv("SPILL_PERSIST");
+    }
+    {  // clean stop of a non-persistent tier removes its files (IDEAS #170: _exit skipped the destructor)
+      SpillTier st(m, nullptr, base, 1.0, "stop");
+      CHECK(do_spill(st, ha, ta, {0, 1}, 1), "spill before stop");
+      const size_t b = st.stop_clean();
+      CHECK(b >= 2 * st.bfile() + st.sfile() && !std::filesystem::exists(st.dir) && st.entries.empty() && st.used == 0,
+            "clean stop removed the tier's files");
+    }
+    {  // free-space cap: quota = min(SPILL_GIB, pct x free - floor)
+      setenv("SPILL_FREE_PCT", "50", 1);
+      setenv("SPILL_FREE_FLOOR_GIB", "1", 1);
+      SpillTier st(m, nullptr, base, 1e6, "cap free");
+      struct statvfs sv;
+      statvfs(st.dir.c_str(), &sv);
+      const double fr = (double)sv.f_bavail * sv.f_frsize, want = std::max(0.0, fr * 0.5 - (1ull << 30));
+      CHECK(st.quota_capped() && std::fabs((double)st.quota - want) < 64.0 * (1 << 20), "quota capped at 50% of free less 1 GiB");
+      setenv("SPILL_FREE_PCT", "0", 1);
+      SpillTier* z = nullptr;
+      st.~SpillTier();
+      new (&st) SpillTier(m, nullptr, base, 1.0, "cap free");
+      z = &st;
+      CHECK(z->quota == 0 && !z->fits(1), "no free share: quota 0, the server turns the tier off");
+      setenv("SPILL_FREE_PCT", "100", 1);
+      setenv("SPILL_FREE_FLOOR_GIB", "0", 1);
+    }
+    {  // sibling sweep: other ports' stopped tiers beside SPILL_DIR, idle over SNAP_FOREIGN_DAYS, owner marker, lock free
+      const std::string root = base + "/caches";
+      auto mk = [&](const std::string& n, bool owner, double age_d) {
+        const std::string t = root + "/" + n + "/inferd-spill";
+        std::filesystem::create_directories(t);
+        if (owner) std::ofstream(t + "/.inferd-owner") << "inferd SSD tier\n";
+        std::ofstream(t + "/b0000000000000001") << std::string(1000, 'x');
+        std::ofstream(root + "/" + n + "/inferd-spill.lock");
+        for (auto& f : std::filesystem::directory_iterator(t)) tier_ttl::touch(f.path().string(), g_fake_now - age_d * 86400);
+        tier_ttl::touch(t, g_fake_now - age_d * 86400);
+      };
+      g_fake_now = tier_ttl::real_now();  // directory mtimes are set by creating files below: use the real clock here
+      mk("spill-9001", true, 10);   // idle 10 days: removed
+      mk("spill-9002", true, 2);    // idle 2 days: kept
+      mk("spill-9003", false, 30);  // no owner marker: never touched
+      mk("spill-9004", true, 30);   // a running server holds its lock: kept
+      mk("other-9005", true, 30);   // not a spill-* name: never touched
+      int held = open((root + "/spill-9004/inferd-spill.lock").c_str(), O_RDWR);
+      CHECK(held >= 0 && flock(held, LOCK_EX | LOCK_NB) == 0, "hold spill-9004's lock");
+      setenv("SNAP_FOREIGN_DAYS", "7", 1);
+      {
+        SpillTier st(m, nullptr, root + "/spill-9000", 1.0, "siblings");
+        CHECK(st.siblings.removed == 1 && st.siblings.removed_bytes >= 1000 && st.siblings.kept == 1, "one removed, one kept");
+        CHECK(!std::filesystem::exists(root + "/spill-9001"), "spill-9001 removed (tier, lock, directory)");
+        CHECK(std::filesystem::exists(root + "/spill-9002/inferd-spill/b0000000000000001"), "spill-9002 kept (2 days)");
+        CHECK(std::filesystem::exists(root + "/spill-9003/inferd-spill/b0000000000000001"), "no owner marker: untouched");
+        CHECK(std::filesystem::exists(root + "/spill-9004/inferd-spill/b0000000000000001"), "held lock: untouched");
+        CHECK(std::filesystem::exists(root + "/other-9005/inferd-spill/b0000000000000001"), "other names: untouched");
+      }
+      setenv("SNAP_FOREIGN_DAYS", "0", 1);
+      mk("spill-9006", true, 100);
+      {
+        SpillTier st(m, nullptr, root + "/spill-9000", 1.0, "siblings");
+        CHECK(st.siblings.removed == 0 && std::filesystem::exists(root + "/spill-9006/inferd-spill"), "SNAP_FOREIGN_DAYS=0: left alone");
+      }
+      close(held);
+    }
+    tier_ttl::clock_fn = tier_ttl::real_now;
   }
   std::filesystem::remove_all(base);
   {  // P9: the layout walk gives the pre-P9 file order and sizes for every uniform Qwen layout (bf16 / KV8 / KV4, any

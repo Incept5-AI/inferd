@@ -31,6 +31,7 @@
 #include "ds_exl3.h"
 #include "ds_kernels.h"
 #include "step.h"
+#include "tier_env.h"  // SNAP_TTL_H / SNAP_FOREIGN_DAYS (0.8.3; the rules: backends/metal/src/core/tier_ttl.h)
 
 namespace ds {
 constexpr int D = 5120, NL = 40, H = 64, HD = 512, RD = 64, QL = 1280, OL = 1024, OG = 8, WIN = 128, NE = 384,
@@ -138,10 +139,15 @@ class DsModel {
   // restored into a live slot's fresh pages on a hit. Host: HOST_SNAP_GB of host memory (LRU). Disk: DS_SNAP_DIR
   // (write-through, DISK_SNAP_GB LRU; files survive a restart, one per rank). Both ranks keep their own copy; rank 0
   // keeps the token index the scheduler matches against. TIER_MIN (4096): shorter snapshots are not kept.
+  // 0.8.3 (tier_ttl.h): entries not used for SNAP_TTL_H hours are removed (pinned ones, >= SNAP_PIN_MIN tokens, after
+  // SNAP_PIN_TTL_H, default never): at start on each rank (the agreement below then keeps only what both still hold)
+  // and every SNAP_SWEEP_S by rank 0, mirrored like every other drop. This rank's files that fail the layout check, and
+  // leftover .tmp files, idle for SNAP_FOREIGN_DAYS are removed at start.
   struct TierEnt {
     std::vector<int> toks;  // rank 0 only
     int L = 0, npages = 0;
     long used = 0;           // logical clock (same order on both ranks)
+    double last = 0;         // wall-clock last use (tier_ttl::now(); the file's mtime across restarts)
     std::vector<uint8_t> host;  // empty: not in host memory
     bool disk = false;
     size_t bytes = 0;
@@ -214,6 +220,16 @@ class DsModel {
   void tp_init();
   void tier_init();
   void tier_trim();
+  tier_ttl::Policy tier_pol;
+  tier_ttl::Sweeper tier_sw;
+  long tier_expired = 0;
+  size_t tier_expired_bytes = 0;
+  void tier_drop(uint64_t id, bool host_only, bool mirror);  // accounting, then unlink; mirror: rank 0 tells rank 1
+  void tier_used(uint64_t id, TierEnt& e);                   // a hit: last use now (and the file's mtime)
+  size_t tier_expire(double t, const char* when, bool mirror);
+ public:
+  void tier_tick();  // rank 0's timer (server loop, between steps)
+ private:
   std::string tier_path(uint64_t id) const;
   void tier_state(int slot, const std::vector<int>& pages, uint8_t* buf, bool save);
   // The same walk over a slot's state + pages, one segment at a time: dev(ptr, n) for device memory, hostseg(ptr, n)

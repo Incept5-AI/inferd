@@ -21,6 +21,7 @@
 #include <mutex>
 #include <thread>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 #include "ds_kernels.h"
@@ -833,17 +834,7 @@ void DsModel::follow() {
     if (hdr[0] == CTL_TIER_PUT || hdr[0] == CTL_TIER_GET || hdr[0] == CTL_TIER_DROP) {
       const uint64_t id = (uint64_t)(uint32_t)b[0] | (uint64_t)(uint32_t)b[1] << 32;
       if (hdr[0] == CTL_TIER_DROP) {
-        auto it = tier.find(id);
-        if (it == tier.end()) continue;
-        if (b[2] == 0) {  // host copy only
-          tier_host_used -= it->second.host.empty() ? 0 : it->second.bytes;
-          std::vector<uint8_t>().swap(it->second.host);
-          if (!it->second.disk) tier.erase(it);
-        } else {
-          if (!it->second.host.empty()) tier_host_used -= it->second.bytes;
-          if (it->second.disk) unlink(tier_path(id).c_str()), tier_disk_used -= it->second.bytes;
-          tier.erase(it);
-        }
+        tier_drop(id, b[2] == 0, false);  // b[2] == 0: the host copy only
         continue;
       }
       const int a = b[2], L = b[3], np = b[4];
@@ -1136,9 +1127,13 @@ void DsModel::tier_init() {
   tier_disk_cap = (size_t)env_int("DISK_SNAP_GB", 200) << 30;
   tier_min = env_int("TIER_MIN", 4096);
   tier_dir = getenv("DS_SNAP_DIR") ? getenv("DS_SNAP_DIR") : "";
+  tier_pol = tier_ttl::policy_from_env();
+  tier_ttl::ForeignSweep foreign;
+  const double t_start = tier_ttl::now();
   if (!tier_dir.empty()) {
     mkdir(tier_dir.c_str(), 0700);
     std::vector<std::pair<double, uint64_t>> order;
+    std::set<std::string> bad;  // this rank's files that fail the layout check (another build's or configuration's)
     if (DIR* d = opendir(tier_dir.c_str())) {
       const std::string suf = ".r" + std::to_string(rank) + ".dstier";
       while (dirent* e = readdir(d)) {
@@ -1158,17 +1153,24 @@ void DsModel::tier_init() {
         if (fp) fstat(fileno(fp), &sb), fclose(fp);
         if (!ok || (rank == 0 && hd.ntoks != hd.L)) {
           fprintf(stderr, "ds: tier: ignoring %s (layout differs)\n", path.c_str());
+          bad.insert(f);
           continue;
         }
         en.L = hd.L, en.npages = hd.npages, en.bytes = hd.blob_bytes, en.disk = true;
+        const double mt = (double)sb.st_mtim.tv_sec + 1e-9 * sb.st_mtim.tv_nsec;
+        en.last = mt;  // its last use (a hit touches the file)
         tier[hd.id] = std::move(en);
         tier_disk_used += hd.blob_bytes;
-        order.push_back({(double)sb.st_mtim.tv_sec + 1e-9 * sb.st_mtim.tv_nsec, hd.id});
+        order.push_back({mt, hd.id});
       }
       closedir(d);
     }
     std::sort(order.begin(), order.end());
     for (auto& [t, id] : order) tier[id].used = ++tier_clock;
+    // SNAP_FOREIGN_DAYS (0.8.3): this rank's unreadable files and its leftover .tmp files, once idle for that long
+    foreign = tier_ttl::sweep_foreign(tier_dir, tier_pol, t_start,
+                                      [&](const std::string& f) { return tier_ttl::ds_foreign(f, rank, bad); });
+    tier_expire(t_start, "at start", false);  // each rank on its own clock; the agreement below settles any difference
   }
   if (world > 1) {  // keep only entries both ranks hold
     std::vector<uint64_t> ids;
@@ -1195,15 +1197,53 @@ void DsModel::tier_init() {
     std::sort(ids.begin(), ids.end());
     for (auto it = tier.begin(); it != tier.end();)
       if (!std::binary_search(ids.begin(), ids.end(), it->first)) {
-        unlink(tier_path(it->first).c_str());
         tier_disk_used -= it->second.bytes;
+        const uint64_t id = it->first;
         it = tier.erase(it);
+        unlink(tier_path(id).c_str());
       } else ++it;
   }
   if (tier_on())
-    fprintf(stderr, "ds: snapshot tier: host %.1f GiB, disk %s (cap %.0f GiB), %zu entries on disk (%.2f GiB), min %d\n",
+    fprintf(stderr, "ds: snapshot tier: host %.1f GiB, disk %s (cap %.0f GiB), %zu entries on disk (%.2f GiB), min %d; "
+                    "%zu unreadable / leftover files left alone (%.2f GiB), %zu removed (%.2f GiB, idle over "
+                    "SNAP_FOREIGN_DAYS); %s\n",
             tier_host_cap / 1073741824.0, tier_dir.empty() ? "off" : tier_dir.c_str(), tier_disk_cap / 1073741824.0,
-            tier.size(), tier_disk_used / 1073741824.0, tier_min);
+            tier.size(), tier_disk_used / 1073741824.0, tier_min, foreign.kept, foreign.kept_bytes / 1073741824.0,
+            foreign.removed, foreign.removed_bytes / 1073741824.0, tier_pol.describe().c_str());
+}
+void DsModel::tier_drop(uint64_t id, bool host_only, bool mirror) {
+  auto it = tier.find(id);
+  if (it == tier.end()) return;
+  if (mirror && world > 1 && rank == 0) ctl_send(CTL_TIER_DROP, {(int)(uint32_t)id, (int)(uint32_t)(id >> 32), host_only ? 0 : 1});
+  if (!it->second.host.empty()) tier_host_used -= it->second.bytes;
+  std::vector<uint8_t>().swap(it->second.host);
+  if (host_only && it->second.disk) return;
+  const bool disk = it->second.disk;
+  if (disk) tier_disk_used -= it->second.bytes;  // the accounting first, then the file
+  tier.erase(it);
+  if (disk) unlink(tier_path(id).c_str());
+}
+void DsModel::tier_used(uint64_t id, TierEnt& e) {
+  e.used = ++tier_clock;
+  e.last = tier_ttl::now();
+  if (e.disk) tier_ttl::touch(tier_path(id), e.last);
+}
+size_t DsModel::tier_expire(double t, const char* when, bool mirror) {
+  size_t freed = 0;
+  const size_t n = tier_ttl::expire(
+      tier, tier_pol, t, [&](uint64_t, const TierEnt& e) { return std::make_pair(tier_pol.pinned_len(e.L), e.last); },
+      [](const TierEnt& e) { return e.bytes; }, [&](uint64_t id) { tier_drop(id, false, mirror); }, &freed);
+  if (n) {
+    tier_expired += (long)n, tier_expired_bytes += freed;
+    fprintf(stderr, "ds: rank %d: tier: %zu entries expired %s (%.2f GiB; %s); %zu left (%.2f GiB on disk)\n", rank, n,
+            when, freed / 1073741824.0, tier_pol.describe().c_str(), tier.size(), tier_disk_used / 1073741824.0);
+  }
+  return n;
+}
+void DsModel::tier_tick() {  // rank 0 decides (as in tier_trim) and mirrors each drop
+  if (rank != 0 || !tier_on() || tier.empty()) return;
+  const double t = tier_ttl::now();
+  if (tier_sw.due(tier_pol, t)) tier_expire(t, "(timer)", true);
 }
 // rank 0 decides what leaves (least recently used first) and mirrors each drop, so both ranks hold the same entries
 void DsModel::tier_trim() {
@@ -1215,16 +1255,7 @@ void DsModel::tier_trim() {
         v = it;
     return v;
   };
-  auto drop = [&](std::map<uint64_t, TierEnt>::iterator it, bool host_only) {
-    const uint64_t id = it->first;
-    if (world > 1) ctl_send(CTL_TIER_DROP, {(int)(uint32_t)id, (int)(uint32_t)(id >> 32), host_only ? 0 : 1});
-    if (!it->second.host.empty()) tier_host_used -= it->second.bytes;
-    std::vector<uint8_t>().swap(it->second.host);
-    if (!host_only || !it->second.disk) {
-      if (it->second.disk) unlink(tier_path(id).c_str()), tier_disk_used -= it->second.bytes;
-      tier.erase(it);
-    }
-  };
+  auto drop = [&](std::map<uint64_t, TierEnt>::iterator it, bool host_only) { tier_drop(it->first, host_only, true); };
   for (auto v = lru(true); tier_host_used > tier_host_cap && v != tier.end(); v = lru(true)) drop(v, true);
   for (auto v = lru(false); !tier_dir.empty() && tier_disk_used > tier_disk_cap && v != tier.end(); v = lru(false))
     drop(v, false);
@@ -1238,13 +1269,14 @@ void DsModel::tier_put(uint64_t id, int sslot, const std::vector<int>& pages, co
   }
   auto it = tier.find(id);
   if (it != tier.end()) {
-    it->second.used = ++tier_clock;
+    tier_used(id, it->second);
     return;
   }
   if (cslot[sslot].stale) DIE("tier: snapshot slot %d is stale", sslot);
   const double t0 = now_s();
   TierEnt e;
   e.L = L, e.npages = (int)pages.size(), e.bytes = tier_blob_bytes(page_bytes, e.npages), e.used = ++tier_clock;
+  e.last = tier_ttl::now();
   if (rank == 0) e.toks = toks;
   if (tier_stream && !tier_dir.empty() && !tier_host_cap) {  // disk only: stream, no whole-snapshot host buffer
     const std::string path = tier_path(id), tmp = path + ".tmp";
@@ -1253,7 +1285,7 @@ void DsModel::tier_put(uint64_t id, int sslot, const std::vector<int>& pages, co
     hd.L = L, hd.npages = e.npages, hd.rank = rank, hd.ntoks = rank == 0 ? L : 0, hd.pg = PG;
     hd.id = id, hd.page_bytes = page_bytes, hd.blob_bytes = e.bytes;
     const bool ok = tier_write_stream(tmp, &hd, sizeof hd, rank == 0 ? toks : std::vector<int>(), sslot, pages);
-    if (ok && rename(tmp.c_str(), path.c_str()) == 0) e.disk = true, tier_disk_used += e.bytes;
+    if (ok && rename(tmp.c_str(), path.c_str()) == 0) e.disk = true, tier_disk_used += e.bytes, tier_ttl::touch(path, e.last);
     else unlink(tmp.c_str()), fprintf(stderr, "ds: tier: rank %d could not write %s\n", rank, path.c_str());
     if (!e.disk) return;
     tier[id] = std::move(e);
@@ -1277,7 +1309,7 @@ void DsModel::tier_put(uint64_t id, int sslot, const std::vector<int>& pages, co
     bool ok = fp && fwrite(&hd, sizeof hd, 1, fp) == 1 && (!hd.ntoks || fwrite(toks.data(), 4, L, fp) == (size_t)L) &&
               fwrite(buf.data(), 1, buf.size(), fp) == buf.size() && fflush(fp) == 0 && fdatasync(fileno(fp)) == 0;
     if (fp) posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_DONTNEED), fclose(fp);
-    if (ok && rename(tmp.c_str(), path.c_str()) == 0) e.disk = true, tier_disk_used += e.bytes;
+    if (ok && rename(tmp.c_str(), path.c_str()) == 0) e.disk = true, tier_disk_used += e.bytes, tier_ttl::touch(path, e.last);
     else unlink(tmp.c_str()), fprintf(stderr, "ds: tier: rank %d could not write %s\n", rank, path.c_str());
   }
   if (tier_host_cap) e.host = std::move(buf), tier_host_used += e.bytes;
@@ -1340,17 +1372,13 @@ bool DsModel::tier_get(uint64_t id, int slot, const std::vector<int>& pages) {
   if (!all_ok) {
     fprintf(stderr, "ds: rank %d: tier get %016llx: %s (%s); entry dropped, the prompt is prefilled instead\n", rank,
             (unsigned long long)id, ok ? "the other rank could not restore it" : why, tier_path(id).c_str());
-    if (it != tier.end()) {
-      if (!it->second.host.empty()) tier_host_used -= it->second.bytes;
-      if (it->second.disk) unlink(tier_path(id).c_str()), tier_disk_used -= it->second.bytes;
-      tier.erase(it);
-    }
+    if (it != tier.end()) tier_drop(id, false, false);  // both ranks reach this together: no mirror
     tier_misses++;
     return false;
   }
   TierEnt& e = it->second;
   if (from_disk) tier_disk_gets++;
-  e.used = ++tier_clock;
+  tier_used(id, e);
   tier_gets++;
   if (rank == 0)
     fprintf(stderr, "ds: tier get %016llx: %d tokens into slot %d from %s, %.0f ms\n", (unsigned long long)id, e.L, slot,

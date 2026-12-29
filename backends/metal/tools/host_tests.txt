@@ -13,6 +13,7 @@ grammar_test      cc    -     -
 json_test         cc    -     -
 lproc_test        cc    -     -
 spill_test        cc    -     -
+tier_ttl_test     cc    -     -
 snapgap_test      cc    -     -
 mtp_table_test    cc    -     -
 route_test        cc    -     -

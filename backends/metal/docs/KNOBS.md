@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 703 knobs: 53 same-bits, 119 bit-changing, 282 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 159 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 709 knobs: 59 same-bits, 119 bit-changing, 282 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 159 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -443,7 +443,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_PF_FLOOR` | bit-changing? | all | 128 | 128 | 128 | 128 | nc_server (NemoChonk), NC_PF_SHORT: the oldest longer prefill still gets this many rows a round while short ones go first (no starvation) |
 | `NC_KEEPALIVE_S` | bit-changing? | all | 30 | 30 | 30 | 30 | nc_server (NemoChonk): a request still prefilling gets a keepalive event every N s, so the front end's INFERD_EVENT_TIMEOUT never abandons a long cold prompt; 0 = none (0.8.0) |
 
-## ops (44)
+## ops (50)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -483,6 +483,12 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SPILL_DIR` | same-bits | all | - | - | - | - | SSD tier directory (off unless set) |
 | `SPILL_GIB` | same-bits | all | 64 | 64 | 64 | 64 | SSD tier quota (GiB) |
 | `SPILL_PERSIST` | same-bits | all | 0 | 0 | 0 | 0 | SSD tier survives restarts |
+| `SPILL_FREE_PCT` | same-bits | all | 50 | 50 | 50 | 50 | SSD tier quota cap (0.8.3, IDEAS #170): the quota is at most this share of the volume's free space at start, less SPILL_FREE_FLOOR_GIB (plus what a persistent tier already holds), and never above SPILL_GIB; logged when it lowers the quota. 100 with floor 0 = SPILL_GIB as given |
+| `SPILL_FREE_FLOOR_GIB` | same-bits | all | 4 | 4 | 4 | 4 | SSD tier quota cap: GiB of the free space it never counts (with SPILL_FREE_PCT); a quota under one context's files turns the tier off, logged |
+| `SNAP_TTL_H` | same-bits | all | 24 | 24 | 24 | 24 | snapshot tiers (0.8.3, IDEAS #172; Mac SSD tier, and the DGX Spark SNAP_DIR / DS_SNAP_DIR tiers): an entry not used for this many hours is removed, at start and every SNAP_SWEEP_S while running, through the tier's own accounting. 0 = no age limit (before 0.8.3). Pinned entries follow SNAP_PIN_TTL_H |
+| `SNAP_PIN_TTL_H` | same-bits | all | 0 | 0 | 0 | 0 | snapshot tiers: the same age limit for pinned entries (Mac: named contexts and sessions; DGX Spark: at least SNAP_PIN_MIN tokens). 0 = never by age (the size cap still applies) |
+| `SNAP_FOREIGN_DAYS` | same-bits | all | 7 | 7 | 7 | 7 | snapshot tiers: at start, files of another build or configuration idle for this many days are removed and logged with their count and bytes (Mac: other ports' stopped SSD tiers beside SPILL_DIR, spill-*/inferd-spill with an owner marker and a free lock; DGX Spark: other signatures' .fntier files, un... |
+| `SNAP_SWEEP_S` | same-bits | all | 300 | 300 | 300 | 300 | snapshot tiers: seconds between a running engine's expiry passes (0 = at start only) |
 | `WARMUP` | same-bits | all | 1 | 1 | 1 | 1 | warm-up requests before the socket listens |
 | `SPEC_ROWS` | bit-changing? | qwen dense (dflash2) | 0* | 0* | 0* | 0* | verify rows the drafter scratch, logits and GDN tapes are sized for (0: the old sizing) [default: Scheduler::spec_rows_cap(max_running, drafter block)] |
 | `DS_DEC_PER_PF` | bit-changing? | deepseek | 0 | 0 | 0 | 0 | DeepSeek server with DS_CLASS (0, ds-mac 15 Dec: every waiting prompt chunk runs before the next decode step): decode steps between two prompt-chunk steps while both kinds wait (1 = alternate; more favours the decoding requests over the prefilling ones). Scheduling only: replies do not change |

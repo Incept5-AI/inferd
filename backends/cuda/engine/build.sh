@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build on the Spark: ./build.sh [target...]   (targets: fp8pc_check (host only) sampler_test gemm_test check inferd fn_check fn_inferd fn_gemm_test ink_check ink_inferd gl_check gl_inferd ds_exl3_test ds_check ds_inferd ds_mtp_check q36_check q36_inferd; default: gemm_test check)
+# Build on the Spark: ./build.sh [target...]   (targets: fp8pc_check tier_ttl_test (host only) sampler_test gemm_test check inferd fn_check fn_inferd fn_gemm_test ink_check ink_inferd gl_check gl_inferd ds_exl3_test ds_check ds_inferd ds_mtp_check q36_check q36_inferd; default: gemm_test check)
 set -e
 cd "$(dirname "$0")"
 export PATH=/usr/local/cuda/bin:$PATH
@@ -58,6 +58,7 @@ for t in $targets; do
     fn_gemm_test) T=$(obj tools/fn_gemm_test.cu | tail -1); SK=$(obj src/skinny.cu | tail -1); nvcc $NVFLAGS $GEMM $SK $T -o build/fn_gemm_test -lcuda ;;
     check) K=$(obj src/kernels.cu | tail -1); M=$(obj src/model.cu | tail -1); A=$(obj src/attn.cu | tail -1); GC=$(obj src/gdn_chunk.cu | tail -1); DR=$(obj src/drafter.cu | tail -1); T=$(obj tools/check.cu | tail -1)
            nvcc $NVFLAGS $GEMM $K $M $A $GC $DR $T $(vck) -o build/check -lcuda -lpthread ;;
+    tier_ttl_test) g++ -std=c++17 -O2 -Wall -DTIER_TTL_NO_REGISTRY -I../../metal/src ../../metal/tools/tier_ttl_test.cc -o build/tier_ttl_test ;;  # host only: the snapshot tiers' age limits (0.8.3; the header fn_model / ds_model include, at their C++17)
     fp8pc_check) g++ -O3 -std=c++17 -ffp-contract=off -fno-fast-math -pthread -Isrc tools/fp8pc_check.cpp $(vck) -o build/fp8pc_check ;;
     inferd) K=$(obj src/kernels.cu | tail -1); M=$(obj src/model.cu | tail -1); A=$(obj src/attn.cu | tail -1); GC=$(obj src/gdn_chunk.cu | tail -1); DR=$(obj src/drafter.cu | tail -1); SM=$(obj src/sampler.cu | tail -1); T=$(obj tools/server.cu | tail -1)
            nvcc $NVFLAGS $GEMM $K $M $A $GC $DR $SM $T $(vck) -o build/inferd -lcuda -lpthread ;;

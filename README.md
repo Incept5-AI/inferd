@@ -21,7 +21,7 @@ decoding for every agent, a paged KV cache, a prefix cache that hands one agent'
 contexts that do not fit in memory, and an API that lets the agent framework decide what the cache keeps. Apache 2.0.
 
 **Website: [inferd.incept5.ai](https://inferd.incept5.ai)** · [Get started](#getting-started) ·
-[Benchmarks](#benchmarks) · [Release 0.8.2](https://github.com/Incept5-AI/inferd/releases/tag/v0.8.2)
+[Benchmarks](#benchmarks) · [Release 0.8.3](https://github.com/Incept5-AI/inferd/releases/tag/v0.8.3)
 
 ## What each machine runs
 
@@ -98,6 +98,26 @@ What exact costs, and you choose per server (Qwen4-35B-A3B, `bench/quick64.py`, 
 checkpoint with its MTP drafts, snapshots sized to the agents), 128 agents on 4k wrote 1,109 against 1,387 (20% less),
 and exact's full-precision cache holds fewer agents: the Spark was sized for 128 under exact against 256 under fast. The quality data: [docs/BENCHMARKS.md §4](docs/BENCHMARKS.md#4-quality); what
 each preset promises: [docs/PRESETS.md](docs/PRESETS.md).
+
+## What's new in 0.8.3
+
+28 December 2026 ([CHANGELOG](CHANGELOG.md)). **NemoChonk faster with many agents, NemoChonk tool calls that complete,
+and snapshot tiers that clean up after themselves.** Every default stays exact; served replies at B = 1 are
+byte-identical to 0.8.2 on the tier-1 models.
+
+- **NemoChonk-Nano, many agents:** tokens are picked without a scalar loop or a sort (PR #60), same tokens and seeds.
+  Served on a 512 GB Mac Studio (`bench/quick64.py` 4k, exact, 3 runs per arm): 64 agents 529 -> 674 tok/s (+27.5%),
+  128 agents 644 -> 884 (+37.2%).
+- **NemoChonk, front end:** tool calls complete (they all came back incomplete), `tool_choice` opens Mistral's call
+  markup, strict JSON schemas are validated and retried instead of refused, conversations with many images fit in a
+  request, and only a conversation's new turns are encoded.
+- **Snapshot tiers:** entries unused for 24 hours (`SNAP_TTL_H`) and other builds' files idle for 7 days
+  (`SNAP_FOREIGN_DAYS`) are removed, on the DGX Spark disk tiers and the Mac SSD tier; the Mac SSD tier's quota is
+  capped by the free disk, and a stopped server removes its own spill files.
+- **Mac, new checkpoints:** MLX checkpoints with 2- or 3-bit experts (e.g. Qwen4-35B-A3B oQ3e) load, widened to 4 bits
+  exactly; Inkling 2 Mini reads the FV51MAC1 (Neutrino-2) pack format (PR #50).
+- **Fixed:** optional string tool arguments no longer become numbers (Mac and DGX Spark front ends); a Mac release
+  refuses a macOS older than the one it was built for; an `nc_server` start-up race.
 
 ## What's new in 0.8.2
 
@@ -637,23 +657,23 @@ download stays `inferd-0.6.0-spark-cuda13-arm64.tar.gz` from the v0.6.0 release.
 ## Getting started
 
 You need a Mac with Apple Silicon on macOS 27 or 26 and Python 3.12, or an NVIDIA DGX Spark. The steps are for release
-0.8.2. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
+0.8.3. **On a DGX Spark:** see [docs/SPARK.md](docs/SPARK.md). **On a Mac**, four steps (click one to open it); the same
 steps, with a client example in 14 languages, are on **[inferd.incept5.ai](https://inferd.incept5.ai/start.html)**.
 
-<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.8.2 release</summary>
+<details><summary><b>1. Download and check</b>: the macOS 27 file from the v0.8.3 release</summary>
 
-Download [inferd-0.8.2-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.8.2/inferd-0.8.2-macos27-arm64.tar.gz)
-and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.8.2/inferd-0.8.2-macos27-arm64.tar.gz.sha256)
-from the [v0.8.2 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.8.2). No Xcode needed. The release gate
+Download [inferd-0.8.3-macos27-arm64.tar.gz](https://github.com/Incept5-AI/inferd/releases/download/v0.8.3/inferd-0.8.3-macos27-arm64.tar.gz)
+and its [.sha256](https://github.com/Incept5-AI/inferd/releases/download/v0.8.3/inferd-0.8.3-macos27-arm64.tar.gz.sha256)
+from the [v0.8.3 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.8.3). No Xcode needed. The release gate
 passed from this file on a Mac Studio M5 Ultra and Mac minis M5 Pro, M6 and M4 Pro. (DGX Spark: the
-`inferd-0.8.2-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
+`inferd-0.8.3-spark-cuda13-arm64.tar.gz` file from the same release, see [docs/SPARK.md](docs/SPARK.md).)
 
 ```bash
-cd ~/Downloads && shasum -a 256 -c inferd-0.8.2-macos27-arm64.tar.gz.sha256   # prints OK
-tar xzf inferd-0.8.2-macos27-arm64.tar.gz && cd inferd-0.8.2
+cd ~/Downloads && shasum -a 256 -c inferd-0.8.3-macos27-arm64.tar.gz.sha256   # prints OK
+tar xzf inferd-0.8.3-macos27-arm64.tar.gz && cd inferd-0.8.3
 ```
 
-**macOS 26 (beta): build from source.** 0.8.2 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
+**macOS 26 (beta): build from source.** 0.8.3 has no macOS 26 download, and it is not tested on macOS 26. Why: our GPU
 kernels are built and checked with macOS 27's Metal tools, and in our tests a build made for macOS 26 gave wrong answers
 when run on macOS 27 (MLX's neural-accelerator matrix kernels, on long prompts), so each build only runs on the macOS it
 was made for. Building on your macOS 26 Mac compiles it for that system, and it should work: release 0.4.0 passed the
@@ -663,7 +683,7 @@ It needs Xcode (not just the Command Line Tools) and its Metal compiler, once: `
 MetalToolchain` (see [Building from source](#building-from-source)). Then carry on from step 2 in `backends/metal/` (the Mac engine's directory since 0.7.3; it was `engine/` up to v0.7.2):
 
 ```bash
-git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.8.2 && cd backends/metal
+git clone https://github.com/Incept5-AI/inferd && cd inferd && git checkout v0.8.3 && cd backends/metal
 ./build.sh                                   # under a minute
 ```
 

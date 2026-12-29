@@ -204,6 +204,16 @@ MODEL=q4n Q4_DENSE8=1 LM8=1 HC8=1 STATE=bf16 KV8=1 KV_GB=22 MAX_SEQS=64 SNAPSHOT
   pinned buffer of `TIER_BUF_MB` (32), flushed and dropped from the page cache chunk by chunk, so the host memory a
   snapshot needs does not grow with its size. A file that is missing or cannot be read when it is needed is a cache
   miss (logged; the entry is dropped and the prompt prefilled), for DeepSeek on both ranks at once.
+  **Clean-up of the disk tiers (0.8.3):** an entry not used for `SNAP_TTL_H` hours (24; 0 = no age limit) is removed
+  at start and every `SNAP_SWEEP_S` seconds (300) while the server runs, through the tier's own accounting (DeepSeek:
+  rank 0 decides and the other rank follows, as for the size cap). Entries of at least `SNAP_PIN_MIN` tokens are
+  pinned and follow `SNAP_PIN_TTL_H` instead (0, the default: never by age; the size cap still applies). A hit
+  touches the entry's file, so its mtime is its last use and survives a restart. At start, files the engine cannot
+  use (another signature's `.fntier` files; this rank's `.dstier` files that fail the layout check; leftover `.tmp`
+  files) are removed once idle for `SNAP_FOREIGN_DAYS` days (7), and the start-up line logs how many were removed
+  and how many left alone, with their sizes; `SNAP_FOREIGN_DAYS=0` leaves them all alone as before. Before 0.8.3
+  another build's files were never removed (a rollback could still use them); with the default, a rollback within a
+  week still finds them.
   **Many agents (0.7.7):** `MAX_SEQS` is how many conversations decode at once, and every conversation needs a snapshot
   slot to resume from, or its next turn re-prefills its whole context. Set `SNAPSHOTS` to at least the number of agents
   plus a few, and size the KV pool for all of their contexts: a page holds 256 positions of every KV-source layer

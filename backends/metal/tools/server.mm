@@ -427,10 +427,30 @@ int main(int argc, char** argv) {
                        "\ncontent " + SpillTier::content_id(argv[1]) + " " +  // replaced weights: a new identity (S07)
                        (drafter ? SpillTier::content_id(knob::raw(KN::DRAFT)) : "none");
       sch.spill = new SpillTier(m, drafter, knob::raw(KN::SPILL_DIR), gib, id);
+      if (sch.spill->siblings.removed || sch.spill->siblings.kept)
+        printf("inferd: SSD tier: %zu stopped tiers of other ports removed (%.2f GiB, idle over SNAP_FOREIGN_DAYS), %zu left "
+               "alone (%.2f GiB)\n", sch.spill->siblings.removed, sch.spill->siblings.removed_bytes / 1073741824.0,
+               sch.spill->siblings.kept, sch.spill->siblings.kept_bytes / 1073741824.0);
+      if (sch.spill->quota_capped())
+        printf("inferd: SSD tier quota %.1f GiB instead of SPILL_GIB %.0f: %.1f GiB free on its volume (SPILL_FREE_PCT %g, "
+               "SPILL_FREE_FLOOR_GIB %g)\n", sch.spill->quota / 1073741824.0, gib, sch.spill->free_at_start / 1073741824.0,
+               knob::strictf(KN::SPILL_FREE_PCT), knob::strictf(KN::SPILL_FREE_FLOOR_GIB));
+      if (!sch.spill->fits(64)) {  // not even one 2k-token context: every spill would fail
+        printf("inferd: SSD tier off: its quota (%.2f GiB) does not hold one 2k-token context\n", sch.spill->quota / 1073741824.0);
+        delete sch.spill;  // a non-persistent tier removes its directory; a persistent one keeps its files
+        sch.spill = nullptr;
+      }
+    }
+    if (sch.spill) {
+      if (sch.spill->n_expired)
+        printf("inferd: SSD tier: %zu recovered contexts expired at start (%.2f GiB)\n", sch.spill->n_expired,
+               sch.spill->bytes_expired / 1073741824.0);
+      printf("inferd: SSD tier clean-up: %s\n", sch.spill->pol.describe().c_str());
       if (sch.spill->persist)
         printf("inferd: SSD tier is persistent: %zu contexts recovered (%.1f GiB)\n", sch.spill->n_recovered,
                sch.spill->used / 1073741824.0);
-      printf("inferd: SSD tier in %s (%.0f GiB, %.1f MiB per block + %.0f MiB state per context)\n", sch.spill->dir.c_str(), gib,
+      printf("inferd: SSD tier in %s (%.0f GiB, %.1f MiB per block + %.0f MiB state per context)\n", sch.spill->dir.c_str(),
+             sch.spill->quota / 1073741824.0,
              sch.spill->block_bytes() / 1048576.0, sch.spill->state_bytes() / 1048576.0);
     }
 
@@ -494,12 +514,28 @@ int main(int argc, char** argv) {
         printf("inferd: flushed %zu contexts to the SSD tier in %.1f s (%zu on disk, %.1f GiB)\n", n,
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), sch.spill->entries.size(),
                sch.spill->used / 1073741824.0);
+      } else if (sch.spill) {  // IDEAS #170: _exit skips the destructor, so a stopped server used to leave its files
+        const size_t n = sch.spill->entries.size(), b = sch.spill->stop_clean();
+        printf("inferd: SSD tier removed on stop: %zu contexts, %.2f GiB (%s)\n", n, b / 1073741824.0, sch.spill->dir.c_str());
       }
       if (sch.ek) sch.ek->leave();  // elastic KV: our lease goes back to the shared budget
       fflush(stdout);
       fflush(stderr);
       _exit(0);
     }).detach();
+    // SSD tier expiry (SNAP_TTL_H, 0.8.3): every SNAP_SWEEP_S, between steps (the scheduler lock), idle or busy.
+    if (sch.spill && sch.spill->pol.any() && sch.spill->pol.sweep_s > 0)
+      std::thread([&sch] {
+        const double tick = std::min(30.0, sch.spill->pol.sweep_s);
+        for (;;) {
+          std::this_thread::sleep_for(std::chrono::milliseconds((long long)(tick * 1000)));
+          if (stopping) return;
+          std::lock_guard<std::mutex> l(sch_mu);
+          if (stopping) return;
+          const double t = tier_ttl::now();
+          if (sch.spill && sch.spill->sweeper.due(sch.spill->pol, t)) sch.spill_expire(t);
+        }
+      }).detach();
     // Elastic KV: while the engine is idle (blocked waiting for input, so step() does not run), this thread publishes its
     // holdings and gives back what other engines want, under the scheduler lock. A busy engine does it in step().
     if (elastic)

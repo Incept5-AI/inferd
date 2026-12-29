@@ -311,6 +311,12 @@ constexpr double kBig = 1e18;
   X(SPILL_DIR, Ops, None, Str, 0, "", -kBig, kBig, "SSD tier directory (off unless set)") \
   X(SPILL_GIB, Ops, None, Num, 64, "", 0, 1 << 20, "SSD tier quota (GiB)") \
   X(SPILL_PERSIST, Ops, None, Flag, 0, "", 0, 1, "SSD tier survives restarts") \
+  X(SPILL_FREE_PCT, Ops, None, Num, 50, "", 0, 100, "SSD tier quota cap (0.8.3, IDEAS #170): the quota is at most this share of the volume's free space at start, less SPILL_FREE_FLOOR_GIB (plus what a persistent tier already holds), and never above SPILL_GIB; logged when it lowers the quota. 100 with floor 0 = SPILL_GIB as given") \
+  X(SPILL_FREE_FLOOR_GIB, Ops, None, Num, 4, "", 0, 1 << 20, "SSD tier quota cap: GiB of the free space it never counts (with SPILL_FREE_PCT); a quota under one context's files turns the tier off, logged") \
+  X(SNAP_TTL_H, Ops, None, Num, 24, "", 0, 1e6, "snapshot tiers (0.8.3, IDEAS #172; Mac SSD tier, and the DGX Spark SNAP_DIR / DS_SNAP_DIR tiers): an entry not used for this many hours is removed, at start and every SNAP_SWEEP_S while running, through the tier's own accounting. 0 = no age limit (before 0.8.3). Pinned entries follow SNAP_PIN_TTL_H") \
+  X(SNAP_PIN_TTL_H, Ops, None, Num, 0, "", 0, 1e6, "snapshot tiers: the same age limit for pinned entries (Mac: named contexts and sessions; DGX Spark: at least SNAP_PIN_MIN tokens). 0 = never by age (the size cap still applies)") \
+  X(SNAP_FOREIGN_DAYS, Ops, None, Num, 7, "", 0, 1e6, "snapshot tiers: at start, files of another build or configuration idle for this many days are removed and logged with their count and bytes (Mac: other ports' stopped SSD tiers beside SPILL_DIR, spill-*/inferd-spill with an owner marker and a free lock; DGX Spark: other signatures' .fntier files, unreadable .dstier files, leftover .tmp files). 0 = left alone (before 0.8.3)") \
+  X(SNAP_SWEEP_S, Ops, None, Num, 300, "", 0, 1e6, "snapshot tiers: seconds between a running engine's expiry passes (0 = at start only)") \
   X(WARMUP, Ops, None, Int, 1, "", 0, 1, "warm-up requests before the socket listens") \
   X(SPEC_ROWS, Ops, None, Int, 0, "Scheduler::spec_rows_cap(max_running, drafter block)", 0, kBig, "verify rows the drafter scratch, logits and GDN tapes are sized for (0: the old sizing)") \
   X(DS_CLASS, Correctness, Exact, Flag, 1, "", 0, 1, "DeepSeek server (IDEAS #76): no mixed steps. A step holds either every decode row or ONE request's prompt chunk (requests take turns), cut where it is cut when the request is alone, so a reply does not depend on who else is being served; 0 = decode rows and prompt chunks share a step (the old rule: kernels route by a step's rows, so a decode row beside a chunk got other bits)") \
@@ -1069,7 +1075,8 @@ inline const std::set<std::string>& same_bits_set() {
       // host knobs that touch no arithmetic: install, wire limits, the preset / table switches, loader and residency
       "INFERD_HOME", "INFERD_PRESET", "INFERD_KNOBS", "INFERD_MAX_LINE_MIB", "INFERD_INBOX_MIB", "INFERD_OUT_MIB",
       "INFERD_OUT_STALL_S", "INFERD_NOCACHE", "RESIDENCY", "WARMUP", "PRETOUCH", "SPILL_DIR", "SPILL_GIB",
-      "SPILL_PERSIST", "DS_ENGRAM_MMAP", "DS_ENGRAM_RESIDENT", "DS_NO_PREFETCH"};
+      "SPILL_PERSIST", "SPILL_FREE_PCT", "SPILL_FREE_FLOOR_GIB", "SNAP_TTL_H", "SNAP_PIN_TTL_H", "SNAP_FOREIGN_DAYS",
+      "SNAP_SWEEP_S", "DS_ENGRAM_MMAP", "DS_ENGRAM_RESIDENT", "DS_NO_PREFETCH"};
   return s;
 }
 inline Bits bits_of(size_t j) {

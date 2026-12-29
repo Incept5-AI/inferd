@@ -145,6 +145,9 @@ the mlx-community 4-bit, 8-bit and bf16 builds of the same model *(study log: "W
   equals Metal's `uint4b_format`, so these weights can feed tensor ops without repacking *(study log: "4-bit GEMM, day 1
   (2026-10-29)")*.
 - **bf16:** `bits = 16`, `wq` holds `[N, K]` bf16 rows; `s`/`b` unused.
+- **Other widths are widened at load, exactly:** 5- and 6-bit linears to 8 bits (`load_qlinear_any`, Qwen4 family);
+  2- and 3-bit routed-expert stacks (e.g. oQ3e checkpoints; 0.8.3, `moe.h` `moe_widen_row4`) to 4 bits. Each group
+  keeps its scale and bias, so every weight value is the checkpoint's own; only memory grows.
 
 ### Fusion at load
 
@@ -495,7 +498,15 @@ SPILL_DIR/
 - **Persistence** (`SPILL_PERSIST=1`): start-up rebuilds the index from token files whose state and blocks are present
   at the right sizes and deletes the rest; any MANIFEST difference empties the directory. On SIGTERM/SIGINT inferd
   first writes every cached snapshot chain the tier lacks *(study log: "Persistent SSD tier")*. Without it the directory
-  is emptied at start-up and on exit.
+  is emptied at start-up and on exit, including a stop by SIGTERM/SIGINT (since 0.8.3; before, the shutdown path's
+  `_exit` skipped the clean-up and a stopped server left its files behind).
+- **Clean-up** (0.8.3, `src/core/tier_ttl.h`): the quota is capped at start at `SPILL_FREE_PCT` (50) of the volume's
+  free space less `SPILL_FREE_FLOOR_GIB` (4), never above `SPILL_GIB`, and a quota too small for one 2k-token context
+  turns the tier off (both logged). An entry not used for `SNAP_TTL_H` hours (24) is dropped, at start and every
+  `SNAP_SWEEP_S` (300 s) while the server runs, through the tier's own drop (accounting, then files); named contexts
+  and sessions follow `SNAP_PIN_TTL_H` (0: never by age). With `SPILL_PERSIST` the token file's mtime is the last use
+  (a hit touches it). At start, other ports' stopped tiers beside `SPILL_DIR` (`spill-*/inferd-spill` with the owner
+  marker and a lock no server holds) idle for `SNAP_FOREIGN_DAYS` (7) are removed and logged; 0 leaves them alone.
 
 ## 12. Speculative decoding with DFlash2
 
@@ -818,6 +829,11 @@ Defaults are taken from the code. "Timing only" knobs produce wrong output and e
 | `SPILL_DIR` | unset | enables the SSD tier in this directory |
 | `SPILL_GIB` | 64 | SSD tier quota |
 | `SPILL_PERSIST` | 0 | keep the tier across restarts; flush on SIGTERM/SIGINT |
+| `SPILL_FREE_PCT` / `SPILL_FREE_FLOOR_GIB` | 50 / 4 | the quota is at most this share of the volume's free space, less the floor (0.8.3) |
+| `SNAP_TTL_H` | 24 | drop tier entries unused for this many hours (0: no age limit); also the DGX Spark tiers (0.8.3) |
+| `SNAP_PIN_TTL_H` | 0 | the same for named contexts and sessions (0: never by age) |
+| `SNAP_FOREIGN_DAYS` | 7 | at start, remove other ports' stopped tiers idle this long (0: left alone) |
+| `SNAP_SWEEP_S` | 300 | seconds between expiry passes while running |
 | `SPILL_DEBUG` | unset | log admissions, restores, misses, preemptions |
 | `RESIDENCY` | 0 (1 when `ANE_UNITS` > 0 or the GPU has no neural accelerators) | one `MTLResidencySet` over every buffer |
 | `CB_SPLIT` | 16 in the server, 0 in tools | layers per committed command buffer |

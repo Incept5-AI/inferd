@@ -2414,6 +2414,7 @@ void Model::tier_init(const std::string& model_dir) {
   tier_min = env_int("TIER_MIN", 4096);
   tier_wt = env_int("TIER_WT", 1);
   tier_dir = getenv("SNAP_DIR") ? getenv("SNAP_DIR") : "";
+  tier_pol = tier_ttl::policy_from_env();
   if (!tier_on()) return;
   if (ep > 1) {
     fprintf(stderr, "fn: snapshot tier refused: not supported with EP=%d (SNAP_DIR / HOST_SNAP_GB ignored)\n", ep);
@@ -2463,21 +2464,23 @@ void Model::tier_init(const std::string& model_dir) {
   }
   tier_sig = h;
   if (!tier_dir.empty()) tier_io.init(st);
-  size_t foreign = 0;
+  tier_ttl::ForeignSweep foreign;
+  const double t_start = tier_ttl::now();
   if (!tier_dir.empty()) {
     for (size_t i = 1; i <= tier_dir.size(); i++)  // mkdir -p (the parent may not exist yet: every write failed, 17 Dec)
       if (i == tier_dir.size() || tier_dir[i] == '/') mkdir(tier_dir.substr(0, i).c_str(), 0700);
     std::vector<std::pair<double, uint64_t>> order;
     char pre[24];
     snprintf(pre, sizeof pre, "%016llx-", (unsigned long long)tier_sig);
+    // SNAP_FOREIGN_DAYS (0.8.3): another signature's files (another build, preset or checkpoint), and .tmp files a
+    // stopped writer left, once idle for that long; younger ones stay for a rollback and are counted as left alone
+    foreign = tier_ttl::sweep_foreign(tier_dir, tier_pol, t_start,
+                                      [&](const std::string& f) { return tier_ttl::fn_foreign(f, tier_sig); });
     if (DIR* d = opendir(tier_dir.c_str())) {
       while (dirent* e = readdir(d)) {
         const std::string f = e->d_name;
         if (f.size() < 7 || f.compare(f.size() - 7, 7, ".fntier")) continue;
-        if (f.compare(0, 17, pre)) {
-          foreign++;
-          continue;
-        }
+        if (f.compare(0, 17, pre)) continue;  // another signature's (counted by the sweep above)
         const std::string path = tier_dir + "/" + f;
         FILE* fp = fopen(path.c_str(), "rb");
         FnTierHdr hd{};
@@ -2496,20 +2499,60 @@ void Model::tier_init(const std::string& model_dir) {
           continue;
         }
         en.L = hd.L, en.npages = hd.npages, en.bytes = hd.blob_bytes, en.disk = true;
+        const double mt = (double)sb.st_mtim.tv_sec + 1e-9 * sb.st_mtim.tv_nsec;
+        en.last = mt;  // its last use (a hit touches the file)
         tier[hd.id] = std::move(en);
         tier_disk_used += hd.blob_bytes;
-        order.push_back({(double)sb.st_mtim.tv_sec + 1e-9 * sb.st_mtim.tv_nsec, hd.id});
+        order.push_back({mt, hd.id});
       }
       closedir(d);
     }
     std::sort(order.begin(), order.end());
     for (auto& [t, id] : order) tier[id].used = ++tier_clock;
+    tier_expire(t_start, "at start");
   }
   fprintf(stderr, "fn: snapshot tier: host %.1f GiB, disk %s (cap %.0f GiB), %zu entries on disk (%.2f GiB), %zu of other "
-                  "builds/configs left alone, min %d, write-through %d, sig %016llx, %.1f MiB per 1k tokens, staging buffer %zu MiB\n",
+                  "builds/configs left alone (%.2f GiB), %zu removed (%.2f GiB, idle over SNAP_FOREIGN_DAYS), min %d, "
+                  "write-through %d, sig %016llx, %.1f MiB per 1k tokens, staging buffer %zu MiB; %s\n",
           tier_host_cap / 1073741824.0, tier_dir.empty() ? "off" : tier_dir.c_str(), tier_disk_cap / 1073741824.0, tier.size(),
-          tier_disk_used / 1073741824.0, foreign, tier_min, tier_wt, (unsigned long long)tier_sig,
-          tier_page_bytes * (1000.0 / PAGE) / 1048576.0, tier_io.cap >> 20);
+          tier_disk_used / 1073741824.0, foreign.kept, foreign.kept_bytes / 1073741824.0, foreign.removed,
+          foreign.removed_bytes / 1073741824.0, tier_min, tier_wt, (unsigned long long)tier_sig,
+          tier_page_bytes * (1000.0 / PAGE) / 1048576.0, tier_io.cap >> 20, tier_pol.describe().c_str());
+}
+
+void Model::tier_drop(uint64_t id) {
+  auto it = tier.find(id);
+  if (it == tier.end()) return;
+  if (!it->second.host.empty()) tier_host_used -= it->second.bytes;
+  if (it->second.disk) tier_disk_used -= it->second.bytes;  // the accounting first, then the file
+  const bool disk = it->second.disk;
+  tier.erase(it);
+  if (disk) unlink(tier_path(id).c_str());
+}
+
+void Model::tier_used(uint64_t id, TierEnt& e) {
+  e.used = ++tier_clock;
+  e.last = tier_ttl::now();
+  if (e.disk) tier_ttl::touch(tier_path(id), e.last);
+}
+
+size_t Model::tier_expire(double t, const char* when) {
+  size_t freed = 0;
+  const size_t n = tier_ttl::expire(
+      tier, tier_pol, t, [&](uint64_t, const TierEnt& e) { return std::make_pair(tier_pol.pinned_len(e.L), e.last); },
+      [](const TierEnt& e) { return e.bytes; }, [&](uint64_t id) { tier_drop(id); }, &freed);
+  if (n) {
+    tier_expired += (long)n, tier_expired_bytes += freed;
+    fprintf(stderr, "fn: tier: %zu entries expired %s (%.2f GiB; %s); %zu left (%.2f GiB on disk)\n", n, when,
+            freed / 1073741824.0, tier_pol.describe().c_str(), tier.size(), tier_disk_used / 1073741824.0);
+  }
+  return n;
+}
+
+void Model::tier_tick() {
+  if (!tier_on() || tier.empty()) return;
+  const double t = tier_ttl::now();
+  if (tier_sw.due(tier_pol, t)) tier_expire(t, "(timer)");
 }
 
 void Model::tier_trim() {
@@ -2522,10 +2565,7 @@ void Model::tier_trim() {
   auto drop = [&](std::map<uint64_t, TierEnt>::iterator it, bool host_only) {
     if (!it->second.host.empty()) tier_host_used -= it->second.bytes;
     std::vector<uint8_t>().swap(it->second.host);
-    if (!host_only || !it->second.disk) {
-      if (it->second.disk) unlink(tier_path(it->first).c_str()), tier_disk_used -= it->second.bytes;
-      tier.erase(it);
-    }
+    if (!host_only || !it->second.disk) tier_drop(it->first);
   };
   for (auto v = lru(true); tier_host_used > tier_host_cap && v != tier.end(); v = lru(true)) drop(v, true);
   for (auto v = lru(false); !tier_dir.empty() && tier_disk_used > tier_disk_cap && v != tier.end(); v = lru(false)) drop(v, false);
@@ -2535,12 +2575,13 @@ void Model::tier_put(uint64_t id, int sslot, const std::vector<int>& pages, cons
   const int L = (int)toks.size();
   auto it = tier.find(id);
   if (it != tier.end()) {
-    it->second.used = ++tier_clock;
+    tier_used(id, it->second);
     return;
   }
   const double t0 = fn_now_s();
   TierEnt e;
   e.L = L, e.npages = (int)pages.size(), e.bytes = tier_slot_bytes + pages.size() * tier_page_bytes, e.used = ++tier_clock;
+  e.last = tier_ttl::now();
   e.toks = toks;
   if (tier_host_cap) {
     e.host.resize(e.bytes);
@@ -2559,7 +2600,7 @@ void Model::tier_put(uint64_t id, int sslot, const std::vector<int>& pages, cons
     tier_walk(sslot, pages, [&](void* dev, size_t n) { tier_io.dev_out(dev, n); },
               [&](int* meta) { tier_io.host_out(meta, 16); });
     ok = tier_io.close_write() && ok;
-    if (ok && rename(tmp.c_str(), path.c_str()) == 0) e.disk = true, tier_disk_used += e.bytes;
+    if (ok && rename(tmp.c_str(), path.c_str()) == 0) e.disk = true, tier_disk_used += e.bytes, tier_ttl::touch(path, e.last);
     else unlink(tmp.c_str()), fprintf(stderr, "fn: tier: could not write %s (%s)\n", path.c_str(), strerror(errno));
   }
   if (!e.host.empty()) tier_host_used += e.bytes;
@@ -2582,9 +2623,7 @@ bool Model::tier_get(uint64_t id, int slot, const std::vector<int>& pages) {
   auto miss = [&](const char* why) {
     fprintf(stderr, "fn: tier get %016llx: %s (%s); entry dropped, the prompt is prefilled instead\n",
             (unsigned long long)id, why, tier_path(id).c_str());
-    if (!e.host.empty()) tier_host_used -= e.bytes;
-    if (e.disk) unlink(tier_path(id).c_str()), tier_disk_used -= e.bytes;
-    tier.erase(it);
+    tier_drop(id);
     tier_misses++;
     return false;
   };
@@ -2603,7 +2642,7 @@ bool Model::tier_get(uint64_t id, int slot, const std::vector<int>& pages) {
     from_disk = true;
     tier_disk_gets++;
   }
-  e.used = ++tier_clock;
+  tier_used(id, e);
   tier_gets++;
   fprintf(stderr, "fn: tier get %016llx: %d tokens into slot %d from %s, %.0f ms\n", (unsigned long long)id, e.L, slot,
           from_disk ? "disk" : "host", 1e3 * (fn_now_s() - t0));

@@ -97,7 +97,10 @@ distribution with state the GPU's speculative sampler cannot see inside a block,
 (with a value that changes something) decodes one token per step on the engine's host sampler, never speculated: for
 one stream that is roughly the plain-decode speed (no drafter gain). Other requests are unaffected (`src/core/scheduler.h`,
 `Request::processed`). `logprobs` keeps speculation on the core engine; it switches off token-tree verification for
-that request (chains only) and costs a host pass over the vocabulary per token. On the DeepSeek and
+that request (chains only) and costs a host pass over the vocabulary per token. **DGX Spark engine:** these fields do
+not switch drafting off there: such a request is scheduled as a sampled one and keeps speculating, with its drafts
+verified like any other (`backends/cuda/engine/src/scheduler.h`, `Req::sampled()`), so it keeps the drafter gain and
+its reply can differ from undrafted decoding as described in [PRESETS.md](PRESETS.md). On the DeepSeek and
 Inkling servers a `logprobs` request also takes the host path (no GPU picks, pipelining or drafts for it).
 
 ## Thinking budget
