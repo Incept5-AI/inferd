@@ -22,6 +22,7 @@ import secrets
 import stat
 import struct
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1158,6 +1159,17 @@ def _reject_thinking_and_policy_fields(body: dict[str, Any], inferd_block: dict[
             raise MongrelKvHttpError(400, "chat_template_kwargs must be an object", "invalid_mongrel_kv_request")
         _validate_scope_thinking_fields(ctk, "chat_template_kwargs.")
 
+    extra = body.get("extra_body")
+    if extra is not None:
+        if not isinstance(extra, dict):
+            raise MongrelKvHttpError(400, "extra_body must be an object", "invalid_mongrel_kv_request")
+        _validate_scope_thinking_fields(extra, "extra_body.")
+        extra_ctk = extra.get("chat_template_kwargs")
+        if extra_ctk is not None:
+            if not isinstance(extra_ctk, dict):
+                raise MongrelKvHttpError(400, "extra_body.chat_template_kwargs must be an object", "invalid_mongrel_kv_request")
+            _validate_scope_thinking_fields(extra_ctk, "extra_body.chat_template_kwargs.")
+
 
 def _verify_hybrid_envelope_and_manifest(
     mk, config: MongrelKvConfig, sp: PageSpec, page: Any, manifest: dict[str, Any] | None
@@ -1266,6 +1278,10 @@ def _load_and_verify_single(
                     raw_sidecar_bytes = _read_confined_leaf(
                         parent_fd, f"{stem}.raw", mk.MAX_MONGREL_KV_BLOB_BYTES, f"{stem}.raw", optional=True
                     )
+                    if raw_sidecar_bytes is None:
+                        raw_sidecar_bytes = _read_confined_leaf(
+                            parent_fd, f"{leaf}.raw", mk.MAX_MONGREL_KV_BLOB_BYTES, f"{leaf}.raw", optional=True
+                        )
                 break
             finally:
                 os.close(parent_fd)
@@ -1314,6 +1330,7 @@ def _load_and_verify_single(
             expected_system_prompt_sha256=config.expected_system_prompt_sha256 or sp.expected_system_prompt_sha256,
             expected_base_fingerprint=config.expected_base_fingerprint or sp.expected_base_fingerprint,
             hmac_key=config.hmac_key,
+            current_unix_ts=int(time.time()) if manifest is not None else None,
         )
     except mk.MongrelKVError as exc:
         raise _map_sdk_error(mk, exc) from exc
@@ -2001,7 +2018,7 @@ def put_page_request(
     mk = _load_sdk()
     max_blob = int(mk.MAX_MONGREL_KV_BLOB_BYTES)
     hdr_tenant = _header_ci(headers, "x-tenant-id")
-    hdr_handle = _header_ci(headers, "x-mongrelkv-handle", "x-tripi-mkkv-handle", "x-mongrelkv-page-id")
+    hdr_handle = _header_ci(headers, "x-mongrelkv-handle", "x-mongrelkv-page-id")
     ct = (content_type or "").split(";", 1)[0].strip().lower()
 
     if ct == "application/octet-stream":

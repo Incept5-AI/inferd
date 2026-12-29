@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -1116,11 +1117,17 @@ inline Bundle load_bundle(const Policy &policy, const PageSpec &spec) {
     auto r = read_confined_multi(policy.allowed_dirs, *spec.raw_path, MK_MAX_PAGE_BYTES, false);
     b.raw_sidecar = std::move(r.bytes);
   } else if (b.manifest_bytes) {
+    const std::string r1 = page.rel + ".raw";
     std::filesystem::path alt(page.rel);
     alt.replace_extension(".raw");
-    bool ok = false;
-    auto r = read_confined_multi(single, alt.string(), MK_MAX_PAGE_BYTES, true, &ok);
-    if (ok) b.raw_sidecar = std::move(r.bytes);
+    for (const auto &cand : {r1, alt.string()}) {
+      bool ok = false;
+      auto r = read_confined_multi(single, cand, MK_MAX_PAGE_BYTES, true, &ok);
+      if (ok) {
+        b.raw_sidecar = std::move(r.bytes);
+        break;
+      }
+    }
   }
   return b;
 }
@@ -1186,6 +1193,10 @@ inline void verify_bundle_security(
   if (policy.expected_is_oscar_rv_folded) {
     bp.check_is_oscar_rv_folded = 1;
     bp.expected_is_oscar_rv_folded = *policy.expected_is_oscar_rv_folded ? 1 : 0;
+  }
+  if (b.manifest_bytes) {
+    bp.check_valid_ts = 1;
+    bp.current_unix_ts = static_cast<int64_t>(std::time(nullptr));
   }
   bp.is_hybrid_page = is_hybrid ? 1 : 0;
 

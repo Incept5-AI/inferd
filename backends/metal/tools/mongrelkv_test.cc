@@ -1111,6 +1111,44 @@ void test_arch_runtime_kv8_and_live_scheduler_spill_isolation(const std::filesys
         std::nullopt, {sha256_hex(mhsp_raw.data(), mhsp_raw.size())}, sys_hex, fp_hex, 0u);
     CHECK(h_iso.isolation.isolation_key == exp_iso.isolation_key);
 
+    // Pass 2: expired & future manifests fail closed by default; <path>.raw sidecar auto-discovered cleanly!
+    {
+      TempDir win_dir;
+      write_all(win_dir.path / "q4.mhsp", mhsp_raw);
+      write_all(win_dir.path / "q4.mhsp.raw", iso_raw);
+      auto make_win_man = [&](const char *vf, const char *vt) {
+        return std::string(R"({"memory_id":1,"revision_id":1,"parent_id":null,"lineage_id":1,"principal_scope":[1,1],)") +
+               R"("policy_generation":1,"transaction_generation":1,"valid_from_ts":)" + vf + R"(,"valid_to_ts":)" + vt +
+               R"(,"content_hash":")" + hex32(iso_rh) + R"(","source_byte_ranges":[[0,4]],"tokenizer_fingerprint":")" +
+               hex32(iso_env.tokenizer_fingerprint) + R"(","token_ids":[1,2,3,4],"byte_token_map":[[0,0]],"embedder_fingerprint":"none",)" +
+               R"("representation_kind":"mongrel_kv","model_fingerprint":")" + hex32(iso_env.model_fingerprint) +
+               R"(","adapter_fingerprint":null,"layer_set":[0,1],"shape":[4,2,2],"dtype":"f16","quantization":"f16",)" +
+               R"("position_contract":"hybrid_state","payload_reference":"q4.mhsp","checksum":")" + hex32(iso_cb) +
+               R"(","enable_thinking":false,"captured_token_origin":0})";
+      };
+      Policy win_pol;
+      win_pol.allowed_dirs.push_back(win_dir.path);
+      PageSpec win_sp;
+      win_sp.path = "q4.mhsp";
+
+      const std::string exp_man = make_win_man("1", "2");
+      write_all(win_dir.path / "q4.mhsp.manifest.json", std::vector<uint8_t>(exp_man.begin(), exp_man.end()));
+      bool exp_threw = false;
+      try { (void)load_and_hydrate(win_pol, mhsp_fp32_st, {win_sp}); } catch (const Error &e) { exp_threw = (e.kind() == ErrorKind::Security); }
+      CHECK(exp_threw);
+
+      const std::string fut_man = make_win_man("9999999999", "0");
+      write_all(win_dir.path / "q4.mhsp.manifest.json", std::vector<uint8_t>(fut_man.begin(), fut_man.end()));
+      bool fut_threw = false;
+      try { (void)load_and_hydrate(win_pol, mhsp_fp32_st, {win_sp}); } catch (const Error &e) { fut_threw = (e.kind() == ErrorKind::Security); }
+      CHECK(fut_threw);
+
+      const std::string unb_man = make_win_man("1", "0");
+      write_all(win_dir.path / "q4.mhsp.manifest.json", std::vector<uint8_t>(unb_man.begin(), unb_man.end()));
+      const auto h_unb = std::get<Qwen4MhspHydration>(load_and_hydrate(win_pol, mhsp_fp32_st, {win_sp}));
+      CHECK(h_unb.n_pos == h_iso.n_pos);
+    }
+
     // CHSP strict geometry check: mismatched hidden must fail closed even when layer_pattern matches!
     const auto chsp_raw = read_all(conf / "positive/chsp_v2_int8_g32.chsp");
     mk_chsp_page_t chsp_pg{};

@@ -444,6 +444,66 @@ int main(int argc, char **argv) {
     CHECK(cudaMemcpy(h_r0.data(), gt.ringk, h_r0.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
     for (uint8_t b : h_r0) CHECK(b == 0u);
 
+    // Pass 2: expired manifest fails closed by default & conflicting request expected_base_fingerprint fails closed!
+    {
+      const auto tmp_dir = std::filesystem::temp_directory_path() / ("inferd_cuda_mk_p2_" + std::to_string(::getpid()));
+      std::filesystem::remove_all(tmp_dir);
+      std::filesystem::create_directories(tmp_dir);
+      const std::string p_name = "win.mkkv";
+      {
+        std::ofstream ofs(tmp_dir / p_name, std::ios::binary);
+        ofs.write(reinterpret_cast<const char *>(raw.data()), static_cast<std::streamsize>(raw.size()));
+      }
+      const std::string raw_txt = "cuda-pass2-raw";
+      {
+        std::ofstream ofs(tmp_dir / (p_name + ".raw"), std::ios::binary);
+        ofs.write(raw_txt.data(), static_cast<std::streamsize>(raw_txt.size()));
+      }
+      uint8_t rdig[MK_SHA256_BYTES], cdig[MK_SHA256_BYTES];
+      mk_sha256(reinterpret_cast<const uint8_t *>(raw_txt.data()), raw_txt.size(), rdig);
+      CHECK(mk_combined_page_checksum(reinterpret_cast<const uint8_t *>(raw_txt.data()), raw_txt.size(),
+                                      raw.data(), raw.size(), cdig) == MK_OK);
+      char rhex[MK_SHA256_HEX_LEN + 1u], chex[MK_SHA256_HEX_LEN + 1u];
+      mk_hex_encode(rdig, MK_SHA256_BYTES, rhex);
+      mk_hex_encode(cdig, MK_SHA256_BYTES, chex);
+      const std::string fp_a(64, 'a'), fp_b(64, 'b');
+      auto write_man = [&](const char *vf, const char *vt) {
+        const std::string js =
+            std::string(R"({"memory_id":1,"revision_id":1,"parent_id":null,"lineage_id":1,"principal_scope":[1,1],)") +
+            R"("policy_generation":1,"transaction_generation":1,"valid_from_ts":)" + vf + R"(,"valid_to_ts":)" + vt +
+            R"(,"content_hash":")" + rhex + R"(","source_byte_ranges":[[0,)" + std::to_string(raw_txt.size()) +
+            R"(]],"tokenizer_fingerprint":"tok","token_ids":[1,2,3,4],"byte_token_map":[[0,0]],"embedder_fingerprint":"none",)" +
+            R"("representation_kind":"mongrel_kv","model_fingerprint":"mod","adapter_fingerprint":null,"layer_set":[5,11,17,23],)" +
+            R"("shape":[4,4,2],"dtype":"mixed_v2","quantization":"mixed_v2","position_contract":"rope_delta",)" +
+            R"("payload_reference":"win.mkkv","checksum":")" + chex +
+            R"(","enable_thinking":false,"captured_token_origin":0,"base_fingerprint":{"schema":"mindfall.base_vo_fingerprint.v1","vo_basis_sha256":")" +
+            fp_a + R"("}})";
+        std::ofstream ofs(tmp_dir / (p_name + ".manifest.json"), std::ios::binary);
+        ofs.write(js.data(), static_cast<std::streamsize>(js.size()));
+      };
+
+      inferd::cuda_mk::Policy p2_pol;
+      p2_pol.allowed_dirs.push_back(tmp_dir);
+      p2_pol.expected_base_fingerprint = fp_a;
+      CudaMongrelKvPageSpec p2_sp;
+      p2_sp.path = p_name;
+      inferd::cuda_mk::VerifiedBundle vb;
+
+      // Expired manifest rejected by default!
+      write_man("1", "2");
+      CHECK(!inferd::cuda_mk::load_and_verify_bundle(p2_pol, p2_sp, false, "", vb, err));
+      CHECK(err.find("mongrel_kv_security_error") != std::string::npos);
+
+      // Unbounded valid_to_ts=0 passes with auto-discovered win.mkkv.raw, unless request base_fp conflicts!
+      write_man("1", "0");
+      CHECK(inferd::cuda_mk::load_and_verify_bundle(p2_pol, p2_sp, false, "", vb, err));
+      p2_sp.expected_base_fingerprint = fp_b;
+      CHECK(!inferd::cuda_mk::load_and_verify_bundle(p2_pol, p2_sp, false, "", vb, err));
+      CHECK(err.find("disagrees") != std::string::npos);
+
+      std::filesystem::remove_all(tmp_dir);
+    }
+
     for (int l = 0; l < 24; ++l) {
       if (gt.sidx[l] < 0) { cudaFree(gt.kc[l]); cudaFree(gt.vc[l]); }
     }

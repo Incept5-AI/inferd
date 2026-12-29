@@ -799,6 +799,82 @@ class InferdMongrelKvTests(unittest.TestCase):
             store.clear()
             self.assertEqual(list(cache_dir.glob("*.mkkv")), [])
 
+            # Pass 2: expired & future manifests fail closed by default; valid_to_ts=0 passes; <leaf>.raw accepted; extra_body thinking rejected!
+            import mongrelkv as _mk_sdk
+            raw_bytes = b"pass2-raw-sidecar"
+            (root / "win.mkkv").write_bytes(mkkv_bytes)
+            (root / "win.mkkv.raw").write_bytes(raw_bytes)
+            content_hash = hashlib.sha256(raw_bytes).hexdigest()
+            checksum = _mk_sdk.compute_combined_page_checksum(raw_bytes, mkkv_bytes)
+            base_man = {
+                "memory_id": 1,
+                "revision_id": 1,
+                "parent_id": None,
+                "lineage_id": 1,
+                "principal_scope": [1, 1],
+                "policy_generation": 1,
+                "transaction_generation": 1,
+                "valid_from_ts": 1,
+                "valid_to_ts": 2,
+                "content_hash": content_hash,
+                "source_byte_ranges": [[0, len(raw_bytes)]],
+                "tokenizer_fingerprint": "tok",
+                "token_ids": [1, 2, 3, 4],
+                "byte_token_map": [[0, 0]],
+                "embedder_fingerprint": "none",
+                "representation_kind": "mongrel_kv",
+                "model_fingerprint": "mod",
+                "adapter_fingerprint": None,
+                "layer_set": [5, 11, 17, 23],
+                "shape": [4, 4, 2],
+                "dtype": "mixed_v2",
+                "quantization": "mixed_v2",
+                "position_contract": "rope_delta",
+                "payload_reference": "win.mkkv",
+                "checksum": checksum,
+                "enable_thinking": False,
+                "captured_token_origin": 0,
+            }
+            (root / "win.mkkv.manifest.json").write_text(json.dumps(base_man), encoding="utf-8")
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_exp:
+                mk_mod.validate_chat_request(
+                    cfg,
+                    {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": "win.mkkv"},
+                    max_model_len=131072,
+                )
+            self.assertEqual(ctx_exp.exception.code, "mongrel_kv_security_error")
+
+            future_man = {**base_man, "valid_from_ts": 9_999_999_999, "valid_to_ts": 0}
+            (root / "win.mkkv.manifest.json").write_text(json.dumps(future_man), encoding="utf-8")
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_fut:
+                mk_mod.validate_chat_request(
+                    cfg,
+                    {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": "win.mkkv"},
+                    max_model_len=131072,
+                )
+            self.assertEqual(ctx_fut.exception.code, "mongrel_kv_security_error")
+
+            ok_man = {**base_man, "valid_from_ts": 1, "valid_to_ts": 0}
+            (root / "win.mkkv.manifest.json").write_text(json.dumps(ok_man), encoding="utf-8")
+            ok_prep = mk_mod.validate_chat_request(
+                cfg,
+                {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": "win.mkkv"},
+                max_model_len=131072,
+            )
+            self.assertEqual(ok_prep.total_tokens, 4)
+
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_eb:
+                mk_mod.validate_chat_request(
+                    cfg,
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv_page": "win.mkkv",
+                        "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
+                    },
+                    max_model_len=131072,
+                )
+            self.assertEqual(ctx_eb.exception.code, "invalid_mongrel_kv_request")
+
 
 if __name__ == "__main__":
     unittest.main()

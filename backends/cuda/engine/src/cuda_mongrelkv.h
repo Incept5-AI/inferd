@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -278,7 +279,34 @@ inline bool load_and_verify_bundle(const Policy &pol, const CudaMongrelKvPageSpe
   } else if (has_m) {
     std::filesystem::path alt(sp.path);
     alt.replace_extension(".raw");
-    if (!read_confined_multi(single, alt.string(), MK_MAX_PAGE_BYTES, true, rbytes, dummy_root, has_r, err)) return false;
+    for (const std::string &cand : {sp.path + ".raw", alt.string()}) {
+      if (!read_confined_multi(single, cand, MK_MAX_PAGE_BYTES, true, rbytes, dummy_root, has_r, err)) return false;
+      if (has_r) break;
+    }
+  }
+
+  if (!sp.expected_system_prompt_sha256.empty()) {
+    uint8_t tmp[MK_SHA256_BYTES];
+    if (mk_hex_decode_32(sp.expected_system_prompt_sha256.c_str(), tmp) != MK_OK) {
+      err = "mongrel_kv_security_error: invalid request expected_system_prompt_sha256";
+      return false;
+    }
+    if (!req_sys_sha.empty() && !mk_ct_eq_hex32(sp.expected_system_prompt_sha256.c_str(), req_sys_sha.c_str())) {
+      err = "mongrel_kv_security_error: request expected_system_prompt_sha256 disagrees with system prompt";
+      return false;
+    }
+  }
+  if (!sp.expected_base_fingerprint.empty()) {
+    uint8_t tmp[MK_SHA256_BYTES];
+    if (mk_hex_decode_32(sp.expected_base_fingerprint.c_str(), tmp) != MK_OK) {
+      err = "mongrel_kv_security_error: invalid request expected_base_fingerprint";
+      return false;
+    }
+    if (pol.expected_base_fingerprint &&
+        !mk_ct_eq_hex32(sp.expected_base_fingerprint.c_str(), pol.expected_base_fingerprint->c_str())) {
+      err = "mongrel_kv_security_error: request expected_base_fingerprint disagrees with server policy";
+      return false;
+    }
   }
 
   mk_bundle_policy_t bp{};
@@ -298,6 +326,10 @@ inline bool load_and_verify_bundle(const Policy &pol, const CudaMongrelKvPageSpe
     bp.check_is_oscar_rv_folded = 1;
     bp.expected_is_oscar_rv_folded = *pol.expected_is_oscar_rv_folded ? 1 : 0;
   }
+  if (has_m) {
+    bp.check_valid_ts = 1;
+    bp.current_unix_ts = static_cast<int64_t>(std::time(nullptr));
+  }
   bp.is_hybrid_page = is_hybrid ? 1 : 0;
 
   const mk_status_t st = mk_verify_manifest_bundle(
@@ -315,6 +347,18 @@ inline bool load_and_verify_bundle(const Policy &pol, const CudaMongrelKvPageSpe
     }
     if (!sp.expected_system_prompt_sha256.empty() && !mk_ct_eq_hex32(msys.c_str(), sp.expected_system_prompt_sha256.c_str())) {
       err = "mongrel_kv_security_error: request expected_system_prompt_sha256 disagrees with manifest";
+      return false;
+    }
+  }
+  if (has_m && !sp.expected_base_fingerprint.empty()) {
+    if (!out.manifest.has_base_fingerprint || !out.manifest.base_fingerprint.has_vo_basis_sha256 ||
+        out.manifest.base_fingerprint.vo_basis_sha256.len == 0u) {
+      err = "mongrel_kv_security_error: manifest missing base_fingerprint.vo_basis_sha256";
+      return false;
+    }
+    std::string mvo(out.manifest.base_fingerprint.vo_basis_sha256.ptr, out.manifest.base_fingerprint.vo_basis_sha256.len);
+    if (!mk_ct_eq_hex32(mvo.c_str(), sp.expected_base_fingerprint.c_str())) {
+      err = "mongrel_kv_security_error: request expected_base_fingerprint disagrees with manifest";
       return false;
     }
   }

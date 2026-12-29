@@ -41,9 +41,16 @@ ap.add_argument("--port", type=int, default=8300)
 ap.add_argument("--name", default="qwen3.8-27b")
 ap.add_argument("--max-model-len", type=int, default=0,
                 help="context window reported by /v1/models and /tokenize (run.sh passes MAX_CTX); 0 = not reported")
-_METAL_FRONTEND_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "metal", "frontend"))
-if _METAL_FRONTEND_DIR not in sys.path:
-    sys.path.insert(0, _METAL_FRONTEND_DIR)
+_FRONTEND_DIR = os.path.dirname(os.path.abspath(__file__))
+for _mk_dir in (
+    _FRONTEND_DIR,
+    os.path.normpath(os.path.join(_FRONTEND_DIR, "..", "frontend_nc")),
+    os.path.normpath(os.path.join(_FRONTEND_DIR, "..", "..", "..", "metal", "frontend")),
+):
+    if os.path.isfile(os.path.join(_mk_dir, "mongrel_kv_bridge.py")):
+        if _mk_dir not in sys.path:
+            sys.path.insert(0, _mk_dir)
+        break
 import mongrel_kv_bridge as _mongrelkv  # noqa: E402
 _mongrelkv.add_cli_args(ap)
 args = ap.parse_args()
