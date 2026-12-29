@@ -18,6 +18,10 @@
 #include <mutex>
 #include <thread>
 
+#if defined(__has_include) && __has_include(<mongrelkv.h>)
+#define MONGRELKV_STATIC
+#define MONGRELKV_IMPLEMENTATION
+#endif
 #include "../src/json.h"
 #include "../src/scheduler.h"
 
@@ -110,6 +114,19 @@ int main(int argc, char** argv) {
               ",\"c\":" + std::to_string(c) + ",\"cached\":" + std::to_string(cached) + "}");
   };
   Scheduler sch(m, dr, sink);
+#ifdef INFERD_CUDA_HAS_MONGRELKV
+  {
+    std::string mk_err;
+    if (!inferd::cuda_mk::init_policy_from_env(argv[1], inferd::cuda_mk::global_policy(), mk_err)) {
+      fprintf(stderr, "inferd: MongrelKV configuration error: %s\n", mk_err.c_str());
+      return 1;
+    }
+    if (inferd::cuda_mk::global_policy().enabled()) {
+      fprintf(stderr, "inferd: MongrelKV opt-in CUDA hydration enabled (%zu allowed dir(s))\n",
+              inferd::cuda_mk::global_policy().allowed_dirs.size());
+    }
+  }
+#endif
 
   // socket; image embeds files are read from its directory (the front end's run dir)
   const std::string sock_path = argv[2];
@@ -235,9 +252,37 @@ int main(int argc, char** argv) {
         }
         for (auto& t : v["snap_at"].a) r->snap_at.push_back((int)t.i());
         r->gen_snap = v.has("gen_snap");
+        if (v.has("mongrel_kv") && v["mongrel_kv"].i() != 0) {
+          r->mongrel_kv = true;
+          r->snap_at.clear();
+          r->gen_snap = false;
+          r->mongrel_kv_prefix_tokens = (int)v["mongrel_kv_prefix_tokens"].i(0);
+          if (v.has("mongrel_kv_salt")) r->mongrel_kv_salt = v["mongrel_kv_salt"].s;
+          if (v.has("mongrel_kv_sys_sha")) r->mongrel_kv_sys_sha = v["mongrel_kv_sys_sha"].s;
+          if (v.has("mongrel_kv_pages")) {
+            for (const auto& pv : v["mongrel_kv_pages"].a) {
+              CudaMongrelKvPageSpec ps;
+              if (pv.has("path")) ps.path = pv["path"].s;
+              if (pv.has("manifest_path")) ps.manifest_path = pv["manifest_path"].s;
+              if (pv.has("raw_path")) ps.raw_path = pv["raw_path"].s;
+              if (pv.has("pos_offset")) { ps.has_pos_offset = true; ps.pos_offset = (uint32_t)pv["pos_offset"].i(0); }
+              if (pv.has("expected_crc32")) { ps.has_expected_crc32 = true; ps.expected_crc32 = (uint32_t)pv["expected_crc32"].i(0); }
+              if (pv.has("expected_sha256")) ps.expected_sha256 = pv["expected_sha256"].s;
+              if (pv.has("expected_system_prompt_sha256")) ps.expected_system_prompt_sha256 = pv["expected_system_prompt_sha256"].s;
+              if (pv.has("expected_base_fingerprint")) ps.expected_base_fingerprint = pv["expected_base_fingerprint"].s;
+              if (pv.has("expected_model_fingerprint")) ps.expected_model_fingerprint = pv["expected_model_fingerprint"].s;
+              if (pv.has("expected_tokenizer_fingerprint")) ps.expected_tokenizer_fingerprint = pv["expected_tokenizer_fingerprint"].s;
+              if (pv.has("expected_adapter_fingerprint")) ps.expected_adapter_fingerprint = pv["expected_adapter_fingerprint"].s;
+              if (pv.has("expected_prefix_token_sha256")) ps.expected_prefix_token_sha256 = pv["expected_prefix_token_sha256"].s;
+              if (pv.has("tenant_id")) ps.tenant_id = pv["tenant_id"].s;
+              r->mongrel_kv_pages.push_back(std::move(ps));
+            }
+          }
+        }
         if (v.has("max_context")) {
           long mc = v["max_context"].i();
-          if (mc > 0 && (long)r->prompt.size() + r->max_tokens > mc) r->max_tokens = std::max(1L, mc - (long)r->prompt.size());
+          long eff_p = (long)r->prompt.size() + (r->mongrel_kv ? r->mongrel_kv_prefix_tokens : 0L);
+          if (mc > 0 && eff_p + r->max_tokens > mc) r->max_tokens = std::max(1L, mc - eff_p);
         }
 #ifdef GL
         if (v.has("ctx")) {  // Glimmer takes inline embeds (the shared Mac front end sends them; see below)

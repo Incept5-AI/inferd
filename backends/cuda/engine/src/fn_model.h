@@ -134,6 +134,17 @@ class Model {
   void copy_page(int src, int dst);
   void enable_capture(const std::vector<int>&) {}
   void reset_slot(int slot);
+  // Opt-in MongrelKV hydration hook: updates PLE n-gram token history & optional MTP hidden pointer for a slot.
+  void set_mongrel_kv_ple_tokens(int slot, int t0, int t1) {
+    if (slot >= 0 && (size_t)(slot * 2 + 1) < h_ple_tok.size()) {
+      h_ple_tok[slot * 2] = t0;
+      h_ple_tok[slot * 2 + 1] = t1;
+      h_recent[slot * 2] = t0;
+      h_recent[slot * 2 + 1] = t1;
+    }
+  }
+  void* mtp_prev_ptr() const { return mtp_prev; }
+  int eos_id() const { return eos; }
   // Snapshot tier (fn-tier, 17 Dec 2026; DeepSeek's DsModel tier ported): a snapshot's state (its pages' K/V + index /
   // block keys of every attention layer incl. the MTP layer, and the slot state copy_slot moves: GDN state, conv state,
   // PLE history, MTP hidden, the n-gram tokens) saved off the GPU, keyed by the scheduler's prefix hash, and restored

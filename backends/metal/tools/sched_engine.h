@@ -174,6 +174,47 @@ inline srv::Engine engine(Scheduler& sch, int vocab, std::mutex& sch_mu, const s
       }
       if (v.has("session")) r.session = str_field(v, "session");
       if (v.has("no_cache")) r.no_cache = v["no_cache"].i() != 0;
+      if (v.has("mongrel_kv") && v["mongrel_kv"].i() != 0) {
+        r.mongrel_kv = true;
+        r.no_cache = true;
+        if (v.has("mongrel_kv_prefix_tokens")) r.mongrel_kv_prefix_tokens = v["mongrel_kv_prefix_tokens"].i();
+        if (v.has("mongrel_kv_salt")) r.mongrel_kv_salt = str_field(v, "mongrel_kv_salt");
+        if (v.has("mongrel_kv_sys_sha")) r.mongrel_kv_sys_sha = str_field(v, "mongrel_kv_sys_sha");
+        for (const auto& pv : arr_field(v, "mongrel_kv_pages")) {
+          if (pv.type != json::Value::Obj) throw std::runtime_error("mongrel_kv_pages entries must be objects");
+          MongrelKvPageSpec ps;
+          ps.path = str_field(pv, "path");
+          if (pv.has("manifest_path") && pv["manifest_path"].type == json::Value::Str) ps.manifest_path = pv["manifest_path"].s;
+          if (pv.has("raw_path") && pv["raw_path"].type == json::Value::Str) ps.raw_path = pv["raw_path"].s;
+          if (pv.has("pos_offset") && pv["pos_offset"].type == json::Value::Num) {
+            const int64_t po = pv["pos_offset"].i64();
+            if (po < 0 || po > INT64_C(0xFFFFFFFF)) throw std::runtime_error("mongrel_kv_pages.pos_offset out of range");
+            ps.has_pos_offset = true;
+            ps.pos_offset = static_cast<uint32_t>(po);
+          }
+          if (pv.has("expected_crc32") && pv["expected_crc32"].type == json::Value::Num) {
+            const int64_t crc = pv["expected_crc32"].i64();
+            if (crc < 0 || crc > INT64_C(0xFFFFFFFF)) throw std::runtime_error("mongrel_kv_pages.expected_crc32 out of range");
+            ps.has_expected_crc32 = true;
+            ps.expected_crc32 = static_cast<uint32_t>(crc);
+          }
+          if (pv.has("expected_sha256") && pv["expected_sha256"].type == json::Value::Str) ps.expected_sha256 = pv["expected_sha256"].s;
+          if (pv.has("expected_system_prompt_sha256") && pv["expected_system_prompt_sha256"].type == json::Value::Str)
+            ps.expected_system_prompt_sha256 = pv["expected_system_prompt_sha256"].s;
+          if (pv.has("expected_base_fingerprint") && pv["expected_base_fingerprint"].type == json::Value::Str)
+            ps.expected_base_fingerprint = pv["expected_base_fingerprint"].s;
+          if (pv.has("expected_model_fingerprint") && pv["expected_model_fingerprint"].type == json::Value::Str)
+            ps.expected_model_fingerprint = pv["expected_model_fingerprint"].s;
+          if (pv.has("expected_tokenizer_fingerprint") && pv["expected_tokenizer_fingerprint"].type == json::Value::Str)
+            ps.expected_tokenizer_fingerprint = pv["expected_tokenizer_fingerprint"].s;
+          if (pv.has("expected_adapter_fingerprint") && pv["expected_adapter_fingerprint"].type == json::Value::Str)
+            ps.expected_adapter_fingerprint = pv["expected_adapter_fingerprint"].s;
+          if (pv.has("expected_prefix_token_sha256") && pv["expected_prefix_token_sha256"].type == json::Value::Str)
+            ps.expected_prefix_token_sha256 = pv["expected_prefix_token_sha256"].s;
+          if (pv.has("tenant_id") && pv["tenant_id"].type == json::Value::Str) ps.tenant_id = pv["tenant_id"].s;
+          r.mongrel_kv_pages.push_back(std::move(ps));
+        }
+      }
       for (auto& t : arr_field(v, "mrope")) r.mrope.push_back(t.i());
       if (v.has("rope_delta")) r.rope_delta = v["rope_delta"].i();
       if (v.has("embeds")) r.embeds = base64_u16(str_field(v, "embeds", SIZE_MAX));
@@ -243,7 +284,13 @@ inline srv::Engine engine(Scheduler& sch, int vocab, std::mutex& sch_mu, const s
     };
   };
   eng.busy = [&sch] { return !sch.idle(); };
-  eng.round = [&sch](std::vector<srv::Stream*>&, const srv::Tok&) { @autoreleasepool { sch.step(); } };
+  eng.round = [&sch](std::vector<srv::Stream*>&, const srv::Tok&) {
+#ifdef __OBJC__
+    @autoreleasepool { sch.step(); }
+#else
+    sch.step();
+#endif
+  };
   eng.round_idle = true;
   eng.gather_ms = (double)knob::strict(KN::ADMIT_GATHER_MS);  // 0: off (srv::Conn::gather)
   eng.gather_max_ms = (double)knob::strict(KN::ADMIT_GATHER_MAX_MS);

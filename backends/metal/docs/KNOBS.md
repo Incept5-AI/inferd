@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 692 knobs: 53 same-bits, 119 bit-changing, 282 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 703 knobs: 53 same-bits, 119 bit-changing, 282 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 159 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -592,7 +592,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `HY_NO_QMV` | experimental | all | 0 | 0 | 0 | 0 | Hy4: no qmv (MLX's qmm at every row count) |
 | `NC_MOE_GROUP_ALL` | experimental | all | 0 | 0 | 0 | 0 | NemoChonk (Spark, test): also group prefill-row experts by expert on the GEMV path (no gain on CUDA) |
 
-## tool (79)
+## tool (80)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -675,8 +675,9 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `PFPROF_DUMP` | tooling | all | - | - | - | - | nc_test pfprof (lane pf082m): file for every step's last-row logits (fp32) of the last rep |
 | `NC_STRIDE` | tooling | all | 1 | 1 | 1 | 1 | nc_test / nc_check logits: write every Nth position's logits |
 | `NC_DECODE_TAIL` | tooling | all | 0 | 0 | 0 | 0 | nc_test / nc_check logits: run the last N positions as one-row decode steps |
+| `MONGRELKV_CONFORMANCE_DIR` | tooling | all | - | - | - | - | path to canonical MongrelKV conformance directory for host tests |
 
-## frontend (69)
+## frontend (79)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -749,3 +750,13 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `INFERD_OVER_BUDGET` | tooling | front end | - | - | - | - | run.sh: start a model over this Mac's budget anyway (= --over-budget) |
 | `INFERD_ANY_PYTHON` | tooling | front end | - | - | - | - | install.sh: accept a Python other than 3.12 |
 | `INFERD_UNPINNED` | tooling | front end | - | - | - | - | install.sh: the repository's current main instead of the pinned release |
+| `INFERD_MONGREL_KV_DIR` | tooling | front end | - | - | - | - | opt-in MongrelKV allowed directories (colon-separated; empty = disabled) |
+| `INFERD_MONGREL_KV_EXPECTED_BASE_FP` | tooling | front end | - | - | - | - | required 64-hex base_fingerprint vo_basis_sha256 for MongrelKV manifests |
+| `INFERD_MONGREL_KV_EXPECTED_SYS_SHA` | tooling | front end | - | - | - | - | required 64-hex system_prompt_sha256 for MongrelKV manifests |
+| `INFERD_MONGREL_KV_HMAC_KEY_ENV` | tooling | front end | - | - | - | - | env var holding HMAC-SHA256 key for MongrelKV manifests |
+| `INFERD_MONGREL_KV_HMAC_KEY_FILE` | tooling | front end | - | - | - | - | path to 0600 file holding HMAC-SHA256 key for MongrelKV manifests |
+| `INFERD_MONGREL_KV_REQUIRE_MANIFEST` | tooling | front end | 0 | 0 | 0 | 0 | require a verified .manifest.json sidecar on every MongrelKV page |
+| `INFERD_MONGREL_KV_REQUIRE_CHECKSUM` | tooling | front end | 0 | 0 | 0 | 0 | require a verified combined .raw plus page checksum on every MongrelKV manifest |
+| `INFERD_MONGREL_KV_REQUIRE_SYS_SHA` | tooling | front end | 0 | 0 | 0 | 0 | require manifest system_prompt_sha256 binding on every MongrelKV request |
+| `INFERD_MONGREL_KV_REQUIRE_BASE_FP` | tooling | front end | 0 | 0 | 0 | 0 | require manifest base_fingerprint binding on every MongrelKV request |
+| `INFERD_MONGREL_KV_STRICT_BOLT` | tooling | front end | 0 | 0 | 0 | 0 | enforce strict Bolt E4B sparse geometry on MKKV pages |
