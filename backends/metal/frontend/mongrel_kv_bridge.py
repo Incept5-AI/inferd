@@ -23,6 +23,7 @@ import stat
 import struct
 import threading
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -253,15 +254,21 @@ def _read_fd_bounded_regular(fd: int, max_bytes: int, label: str, *, require_mod
             raise MongrelKvHttpError(
                 400, f"MongrelKV file exceeds maximum size ({max_bytes}): {label}", "invalid_mongrel_kv_page"
             )
+        read_chunk = 4 * 1024 * 1024
+        max_single_read = 64 * 1024 * 1024
         chunks: list[bytes] = []
         rem = max_bytes + 1
         while rem > 0:
-            data = os.read(fd, min(65536, rem))
+            if not chunks and st.st_size > 0:
+                want = min(rem, min(max_single_read, max(read_chunk, st.st_size + 1)))
+            else:
+                want = min(read_chunk, rem)
+            data = os.read(fd, want)
             if not data:
                 break
             chunks.append(data)
             rem -= len(data)
-        blob = b"".join(chunks)
+        blob = chunks[0] if len(chunks) == 1 else b"".join(chunks)
         if len(blob) > max_bytes:
             raise MongrelKvHttpError(
                 400, f"MongrelKV file exceeded maximum size ({max_bytes}): {label}", "invalid_mongrel_kv_page"
@@ -1169,8 +1176,280 @@ def _reject_thinking_and_policy_fields(body: dict[str, Any], inferd_block: dict[
             _validate_scope_thinking_fields(extra_ctk, "extra_body.chat_template_kwargs.")
 
 
+_MKKV_HEADER_STRUCT = struct.Struct("<4sHBBHHIHH")
+_MKKV_V1_DESC_STRUCT = struct.Struct("<HHBBIIII")
+_MKKV_V2_DESC_STRUCT = struct.Struct("<HHBBBBIIII")
+_BF16_SCAN_CHUNK_ELEMS = 1 << 20  # 2 MiB L2-friendly scan window
+_EMPTY_F32_CACHE: Any = None
+
+
+def _empty_f32_array():
+    global _EMPTY_F32_CACHE
+    if _EMPTY_F32_CACHE is None:
+        import numpy as np
+
+        arr = np.empty((0,), dtype=np.float32)
+        arr.flags.writeable = False
+        _EMPTY_F32_CACHE = arr
+    return _EMPTY_F32_CACHE
+
+
+def _validate_mkkv_tensor_wire(
+    data: bytes,
+    mv: memoryview,
+    d_start: int,
+    d_len: int,
+    s_start: int,
+    s_len: int,
+    lq: Any,
+    mk: Any,
+    np: Any,
+) -> None:
+    """Validate MKKV tensor finiteness and canonicality directly on wire bytes (zero FP32 unpack)."""
+    if lq == mk.KvQuantKind.BF16:
+        u16 = np.frombuffer(mv[d_start : d_start + d_len], dtype="<u2")
+        mask = np.uint16(0x7F80)
+        n = u16.size
+        for off in range(0, n, _BF16_SCAN_CHUNK_ELEMS):
+            chunk = u16[off : off + _BF16_SCAN_CHUNK_ELEMS]
+            if np.any((chunk & mask) == mask):
+                raise mk.MongrelKVValidationError("BF16 payload contains non-finite value")
+        return
+
+    scales_u16 = np.frombuffer(mv[s_start : s_start + s_len], dtype="<u2")
+    if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+        raise mk.MongrelKVValidationError("MKKV scales contain non-finite FP16 value")
+    if lq == mk.KvQuantKind.INT8_G32:
+        if np.any((scales_u16 & np.uint16(0x8000)) != 0):
+            raise mk.MongrelKVValidationError("MKKV int8_g32 contains negative FP16 scale")
+        if data.find(b"\x80", d_start, d_start + d_len) != -1:
+            raise mk.MongrelKVValidationError("MKKV int8_g32 contains non-canonical quantized value -128")
+        if not np.all(scales_u16):
+            zero_idx = np.flatnonzero(scales_u16 == 0)
+            q_i8 = np.frombuffer(mv[d_start : d_start + d_len], dtype=np.int8).reshape(-1, 32)
+            if np.any(q_i8[zero_idx]):
+                raise mk.MongrelKVValidationError(
+                    "MKKV int8_g32 has zero scale with non-zero quantized element"
+                )
+
+
+def _validate_mkkv_no_f32_decode(blob: bytes, mk: Any, *, strict_bolt_geometry: bool = False) -> Any:
+    """Parse and validate MKKV v1/v2 wire bytes with full v1.0.0 parity and zero FP32 tensor unpack."""
+    import numpy as np
+
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise mk.MongrelKVValidationError("MKKV payload must be bytes")
+    data = blob if isinstance(blob, bytes) else bytes(blob)
+    if len(data) > mk.MAX_MONGREL_KV_BLOB_BYTES:
+        raise mk.MongrelKVValidationError(
+            f"MKKV blob length {len(data)} exceeds {mk.MAX_MONGREL_KV_BLOB_BYTES} bytes"
+        )
+    if len(data) < mk.MKKV_HEADER_BYTES:
+        raise mk.MongrelKVValidationError(
+            f"MKKV blob truncated: {len(data)} < {mk.MKKV_HEADER_BYTES}-byte header"
+        )
+    (
+        magic,
+        version,
+        scope_id,
+        quant_byte,
+        group_size,
+        n_kv_heads,
+        n_tokens,
+        n_layers,
+        flags,
+    ) = _MKKV_HEADER_STRUCT.unpack_from(data, 0)
+    if magic != mk.MKKV_MAGIC:
+        raise mk.MongrelKVValidationError(f"MKKV magic mismatch: got {magic!r}, expected {mk.MKKV_MAGIC!r}")
+    if flags != 0:
+        raise mk.MongrelKVValidationError(f"Unsupported non-zero MKKV flags 0x{flags:04x}")
+    if scope_id not in mk.WIRE_ID_TO_SCOPE:
+        raise mk.MongrelKVValidationError(f"Unknown MKKV scope_id {scope_id}")
+    scope = mk.WIRE_ID_TO_SCOPE[scope_id]
+    exp_layers = mk.SCOPE_LAYERS[scope]
+    if n_layers != len(exp_layers):
+        raise mk.MongrelKVValidationError(
+            f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}"
+        )
+    if n_tokens == 0 or n_kv_heads == 0:
+        raise mk.MongrelKVValidationError(f"MKKV invalid geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads}")
+    if strict_bolt_geometry and n_kv_heads != mk.BOLT_KV_HEADS:
+        raise mk.MongrelKVValidationError(
+            f"MKKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({mk.BOLT_KV_HEADS})"
+        )
+
+    if version == mk.MKKV_VERSION_V1:
+        is_mixed_v2 = False
+        page_quant = mk.KvQuantKind.from_v1_u8(quant_byte)
+        if group_size != page_quant.group_size:
+            raise mk.MongrelKVValidationError(
+                f"MKKV v1 group_size ({group_size}) != expected {page_quant.group_size}"
+            )
+        desc_size = mk.MKKV_V1_LAYER_DESC_BYTES
+    elif version == mk.MKKV_VERSION_V2:
+        is_mixed_v2 = True
+        page_quant = mk.KvQuantKind.BF16
+        if quant_byte != mk.MKKV_QUANT_MIXED_V2:
+            raise mk.MongrelKVValidationError(f"MKKV v2 header quant_id (0x{quant_byte:02x}) must be 0xFF")
+        if group_size != 0:
+            raise mk.MongrelKVValidationError(f"MKKV v2 header group_size ({group_size}) must be 0")
+        desc_size = mk.MKKV_V2_LAYER_DESC_BYTES
+    else:
+        raise mk.MongrelKVValidationError(f"Unsupported MKKV version {version} (expected 1 or 2)")
+
+    pos = mk.MKKV_HEADER_BYTES
+    specs: list[tuple[int, int, bool, Any, int, int, int, int, int, int, int, int]] = []
+    total_decoded_bytes = 0
+    data_len = len(data)
+    for idx, exp_lid in enumerate(exp_layers):
+        if pos + desc_size > data_len:
+            raise mk.MongrelKVValidationError(f"MKKV truncated layer descriptor at index {idx}")
+        exp_glob = mk.is_global_layer(exp_lid)
+        if not is_mixed_v2:
+            lid, hd, is_glob_b, res, k_len, v_len, ks_len, vs_len = _MKKV_V1_DESC_STRUCT.unpack_from(data, pos)
+            if is_glob_b > 1:
+                raise mk.MongrelKVValidationError(f"MKKV v1 invalid is_global byte {is_glob_b}")
+            if res != 0:
+                raise mk.MongrelKVValidationError(f"MKKV v1 layer {lid} non-zero reserved byte 0x{res:02x}")
+            if (is_glob_b == 1) != exp_glob:
+                raise mk.MongrelKVValidationError(
+                    f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}"
+                )
+            lq = page_quant
+        else:
+            lid, hd, lq_byte, lgs, res0, res1, k_len, v_len, ks_len, vs_len = _MKKV_V2_DESC_STRUCT.unpack_from(
+                data, pos
+            )
+            lq = mk.KvQuantKind.from_v2_u8(lq_byte)
+            if lgs != lq.group_size:
+                raise mk.MongrelKVValidationError(
+                    f"MKKV v2 layer {lid} layer_group_size ({lgs}) != expected {lq.group_size}"
+                )
+            if res0 != 0 or res1 != 0:
+                raise mk.MongrelKVValidationError(f"MKKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})")
+        pos += desc_size
+
+        if lid != exp_lid:
+            raise mk.MongrelKVValidationError(
+                f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}"
+            )
+        if strict_bolt_geometry:
+            exp_hd = mk.BOLT_GLOBAL_HEAD_DIM if exp_glob else mk.BOLT_LOCAL_HEAD_DIM
+            if hd != exp_hd:
+                raise mk.MongrelKVValidationError(
+                    f"MKKV layer {lid} head_dim ({hd}) != expected Bolt E4B {exp_hd}"
+                )
+        if hd == 0 or hd > mk.MAX_HEAD_DIM:
+            raise mk.MongrelKVValidationError(f"Invalid MKKV head_dim {hd} (must be in 1..={mk.MAX_HEAD_DIM})")
+        n_el = n_tokens * n_kv_heads * hd
+        if lq == mk.KvQuantKind.BF16:
+            exp_data_len, exp_scales_len = n_el * 2, 0
+        else:
+            if hd % 32 != 0:
+                raise mk.MongrelKVValidationError(f"MKKV {lq.label} head_dim ({hd}) must be a multiple of 32")
+            exp_scales_len = (n_el // 32) * 2
+            if lq == mk.KvQuantKind.INT8_G32:
+                exp_data_len = n_el
+            elif lq == mk.KvQuantKind.INT4_G32:
+                if n_el % 2 != 0:
+                    raise mk.MongrelKVValidationError("MKKV int4_g32 element count must be even")
+                exp_data_len = n_el // 2
+            else:
+                raise mk.MongrelKVValidationError(f"Unsupported MKKV quant kind {lq!r}")
+        if k_len != exp_data_len or v_len != exp_data_len:
+            raise mk.MongrelKVValidationError(
+                f"MKKV layer {lid} k/v byte lengths ({k_len}/{v_len}) != expected {exp_data_len}"
+            )
+        if ks_len != exp_scales_len or vs_len != exp_scales_len:
+            raise mk.MongrelKVValidationError(
+                f"MKKV layer {lid} scale byte lengths ({ks_len}/{vs_len}) != expected {exp_scales_len}"
+            )
+        need = k_len + v_len + ks_len + vs_len
+        if pos + need > data_len:
+            raise mk.MongrelKVValidationError(
+                f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
+            )
+        total_decoded_bytes += n_el * 8
+        if total_decoded_bytes > mk.MAX_DECODED_BYTES:
+            raise mk.MongrelKVValidationError(
+                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {mk.MAX_DECODED_BYTES} bytes"
+            )
+        k_start = pos
+        v_start = k_start + k_len
+        ks_start = v_start + v_len
+        vs_start = ks_start + ks_len
+        pos = vs_start + vs_len
+        specs.append((lid, hd, exp_glob, lq, k_start, k_len, v_start, v_len, ks_start, ks_len, vs_start, vs_len))
+
+    if pos != data_len:
+        raise mk.MongrelKVValidationError(
+            f"MKKV trailing bytes after payload: {data_len - pos} unexpected byte(s)"
+        )
+
+    mv = memoryview(data)
+    empty_f32 = _empty_f32_array()
+    layers: list[Any] = []
+    for lid, hd, is_glob, lq, ks, kl, vs, vl, kss, ksl, vss, vsl in specs:
+        _validate_mkkv_tensor_wire(data, mv, ks, kl, kss, ksl, lq, mk, np)
+        _validate_mkkv_tensor_wire(data, mv, vs, vl, vss, vsl, lq, mk, np)
+        layers.append(
+            mk.MongrelKVLayer(
+                layer_id=lid,
+                head_dim=hd,
+                is_global=is_glob,
+                quant=lq,
+                k=empty_f32,
+                v=empty_f32,
+            )
+        )
+
+    return mk.MongrelKVPage(
+        version=version,
+        is_mixed_v2=is_mixed_v2,
+        scope=scope,
+        page_quant=page_quant,
+        group_size=group_size,
+        n_kv_heads=n_kv_heads,
+        n_tokens=n_tokens,
+        layers=tuple(layers),
+    )
+
+
+def _parse_mongrelkv_page_fast(blob: bytes, mk: Any, *, strict_bolt_geometry: bool = False) -> Any:
+    """Fast path for MKKV (wire-only validation, zero FP32 unpack); delegates MHSP/CHSP/errors to SDK."""
+    if isinstance(blob, (bytes, bytearray, memoryview)) and len(blob) >= 4 and bytes(blob[:4]) == mk.MKKV_MAGIC:
+        return _validate_mkkv_no_f32_decode(blob, mk, strict_bolt_geometry=strict_bolt_geometry)
+    return mk.parse_mongrelkv_page(blob, strict_bolt_geometry=strict_bolt_geometry)
+
+
+def _validate_strict_bolt_geometry_on_page(page: Any, mk: Any) -> None:
+    """Check strict Bolt E4B geometry on an already-parsed cached page in O(n_layers)."""
+    if not isinstance(page, mk.MongrelKVPage):
+        return
+    if page.n_kv_heads != mk.BOLT_KV_HEADS:
+        raise MongrelKvHttpError(
+            400,
+            f"MKKV n_kv_heads ({page.n_kv_heads}) does not match Bolt E4B ({mk.BOLT_KV_HEADS})",
+            "invalid_mongrel_kv_page",
+        )
+    for layer in page.layers:
+        exp_hd = mk.BOLT_GLOBAL_HEAD_DIM if layer.is_global else mk.BOLT_LOCAL_HEAD_DIM
+        if layer.head_dim != exp_hd:
+            raise MongrelKvHttpError(
+                400,
+                f"MKKV layer {layer.layer_id} head_dim ({layer.head_dim}) != expected Bolt E4B {exp_hd}",
+                "invalid_mongrel_kv_page",
+            )
+
+
 def _verify_hybrid_envelope_and_manifest(
-    mk, config: MongrelKvConfig, sp: PageSpec, page: Any, manifest: dict[str, Any] | None
+    mk,
+    config: MongrelKvConfig,
+    sp: PageSpec,
+    page: Any,
+    manifest: dict[str, Any] | None,
+    *,
+    tok_hist_verified: bool = False,
 ) -> None:
     if manifest is not None and manifest.get("captured_token_origin") not in (None, 0):
         raise MongrelKvHttpError(
@@ -1199,8 +1478,10 @@ def _verify_hybrid_envelope_and_manifest(
             raise MongrelKvHttpError(
                 400, "hybrid manifest prefix_token_sha256 disagrees with envelope", "mongrel_kv_security_error"
             )
-    if isinstance(page, mk.Qwen4StatePage) and env.n_pos > 0:
-        tok_bytes = struct.pack(f"<{len(page.tok_hist)}i", *[int(t) for t in page.tok_hist])
+    if not tok_hist_verified and isinstance(page, mk.Qwen4StatePage) and env.n_pos > 0:
+        import numpy as np
+
+        tok_bytes = np.ascontiguousarray(page.tok_hist, dtype="<i4").tobytes()
         if not hmac.compare_digest(hashlib.sha256(tok_bytes).hexdigest(), env.prefix_token_sha256.hex()):
             raise MongrelKvHttpError(
                 400, "MHSP prefix_token_sha256 disagrees with SHA256(le32(tok_hist))", "invalid_mongrel_kv_page"
@@ -1224,20 +1505,21 @@ def _load_and_verify_single(
     raw_sidecar_bytes: bytes | None = None
     manifest_label = ""
     resolved_sp = sp
+    cached_entry: CachedPageEntry | None = None
 
     if sp.page_handle is not None:
         if page_store is None:
             raise MongrelKvHttpError(
                 400, "MongrelKV page cache is not enabled on this server", "mongrel_kv_disabled"
             )
-        entry = page_store.get(sp.tenant_id or "", sp.page_handle)
-        raw_blob = entry.blob
+        cached_entry = page_store.get(sp.tenant_id or "", sp.page_handle)
+        raw_blob = cached_entry.blob
         resolved_sp = PageSpec(
-            path=entry.materialized_relpath or f"cached:{sp.page_handle}",
+            path=cached_entry.materialized_relpath or f"cached:{sp.page_handle}",
             page_handle=sp.page_handle,
             pos_offset=sp.pos_offset,
             expected_crc32=sp.expected_crc32,
-            expected_sha256=sp.expected_sha256 or entry.sha256,
+            expected_sha256=sp.expected_sha256 or cached_entry.sha256,
             expected_system_prompt_sha256=sp.expected_system_prompt_sha256,
             expected_base_fingerprint=sp.expected_base_fingerprint,
             expected_model_fingerprint=sp.expected_model_fingerprint,
@@ -1302,10 +1584,15 @@ def _load_and_verify_single(
         except mk.MongrelKVError as exc:
             raise _map_sdk_error(mk, exc) from exc
 
-    try:
-        page = mk.parse_mongrelkv_page(raw_blob, strict_bolt_geometry=config.strict_bolt_geometry)
-    except mk.MongrelKVError as exc:
-        raise _map_sdk_error(mk, exc) from exc
+    if cached_entry is not None and cached_entry.parsed_page is not None:
+        page = cached_entry.parsed_page
+        if config.strict_bolt_geometry and not cached_entry.strict_bolt_geometry:
+            _validate_strict_bolt_geometry_on_page(page, mk)
+    else:
+        try:
+            page = _parse_mongrelkv_page_fast(raw_blob, mk, strict_bolt_geometry=config.strict_bolt_geometry)
+        except mk.MongrelKVError as exc:
+            raise _map_sdk_error(mk, exc) from exc
 
     need_man = (
         config.manifest_required
@@ -1317,21 +1604,44 @@ def _load_and_verify_single(
             400, "MongrelKV policy requires a verified .manifest.json sidecar", "mongrel_kv_security_error"
         )
 
-    try:
-        blob_sha256, blob_crc32 = mk.verify_page_security(
-            raw_blob,
-            page,
-            manifest=manifest,
-            raw_sidecar_bytes=raw_sidecar_bytes,
-            expected_crc32=sp.expected_crc32,
-            expected_sha256=sp.expected_sha256,
-            expected_system_prompt_sha256=config.expected_system_prompt_sha256 or sp.expected_system_prompt_sha256,
-            expected_base_fingerprint=config.expected_base_fingerprint or sp.expected_base_fingerprint,
-            hmac_key=config.hmac_key,
-            current_unix_ts=int(time.time()) if manifest is not None else None,
+    if manifest is None:
+        # Fast fail-closed integrity path: reuse cached SHA-256 on warm page_handle hits and
+        # skip CRC32 entirely unless expected_crc32 is explicitly requested.
+        blob_sha256 = (
+            cached_entry.sha256 if cached_entry is not None else hashlib.sha256(raw_blob).hexdigest()
         )
-    except mk.MongrelKVError as exc:
-        raise _map_sdk_error(mk, exc) from exc
+        if sp.expected_sha256 is not None and not hmac.compare_digest(blob_sha256, sp.expected_sha256):
+            raise MongrelKvHttpError(400, "MongrelKV payload SHA-256 mismatch", "mongrel_kv_security_error")
+        if sp.expected_crc32 is not None:
+            if cached_entry is not None and page_store is not None and sp.page_handle is not None:
+                blob_crc32 = page_store.get_crc32(sp.tenant_id or "", sp.page_handle, cached_entry)
+            else:
+                blob_crc32 = zlib.crc32(raw_blob) & 0xFFFFFFFF
+            if blob_crc32 != sp.expected_crc32:
+                raise MongrelKvHttpError(400, "MongrelKV payload CRC32 mismatch", "mongrel_kv_security_error")
+        else:
+            blob_crc32 = cached_entry.crc32 if (cached_entry is not None and cached_entry.crc32 is not None) else 0
+    else:
+        # Verify expected_crc32 once (v1.0.0 verify_page_security would otherwise compute CRC32 twice).
+        if sp.expected_crc32 is not None:
+            got_crc = zlib.crc32(raw_blob) & 0xFFFFFFFF
+            if got_crc != sp.expected_crc32:
+                raise MongrelKvHttpError(400, "MongrelKV payload CRC32 mismatch", "mongrel_kv_security_error")
+        try:
+            blob_sha256, blob_crc32 = mk.verify_page_security(
+                raw_blob,
+                page,
+                manifest=manifest,
+                raw_sidecar_bytes=raw_sidecar_bytes,
+                expected_crc32=None,
+                expected_sha256=sp.expected_sha256,
+                expected_system_prompt_sha256=config.expected_system_prompt_sha256 or sp.expected_system_prompt_sha256,
+                expected_base_fingerprint=config.expected_base_fingerprint or sp.expected_base_fingerprint,
+                hmac_key=config.hmac_key,
+                current_unix_ts=int(time.time()),
+            )
+        except mk.MongrelKVError as exc:
+            raise _map_sdk_error(mk, exc) from exc
 
     if manifest is not None:
         if "enable_thinking" in manifest and manifest["enable_thinking"] not in (None, False):
@@ -1394,7 +1704,8 @@ def _load_and_verify_single(
                 )
 
     if isinstance(page, (mk.Qwen4StatePage, mk.CascadeStatePage)):
-        _verify_hybrid_envelope_and_manifest(mk, config, sp, page, manifest)
+        # parse_mhsp() already verified SHA256(le32(tok_hist)) == prefix_token_sha256.
+        _verify_hybrid_envelope_and_manifest(mk, config, sp, page, manifest, tok_hist_verified=True)
 
     return (
         mk.LoadedMongrelKVPage(
@@ -1691,8 +2002,9 @@ def validate_chat_request(
         if n_pos > ctx_cap:
             raise MongrelKvHttpError(400, "MHSP n_pos exceeds context window", "invalid_mongrel_kv_page")
         vocab = first.header.vocab
-        if vocab > 0 and any(int(t) < 0 or int(t) >= vocab for t in first.tok_hist):
-            raise MongrelKvHttpError(400, "MHSP tok_hist token id out of [0, vocab) bounds", "invalid_mongrel_kv_page")
+        if vocab > 0 and len(first.tok_hist) > 0:
+            if int(first.tok_hist.min()) < 0 or int(first.tok_hist.max()) >= vocab:
+                raise MongrelKvHttpError(400, "MHSP tok_hist token id out of [0, vocab) bounds", "invalid_mongrel_kv_page")
         seen_mhsp_lids: set[int] = set()
         seen_qsa = 0
         seen_gdn = 0
@@ -1843,6 +2155,9 @@ class CachedPageEntry:
     materialized_path: Path | None = None
     materialized_relpath: str | None = None
     handle: str = ""
+    parsed_page: Any = None
+    strict_bolt_geometry: bool = False
+    crc32: int | None = None
 
 
 class MongrelKvPageStore:
@@ -1927,6 +2242,8 @@ class MongrelKvPageStore:
         n_tokens: int,
         n_layers: int,
         auto_handle: bool = False,
+        parsed_page: Any = None,
+        strict_bolt_geometry: bool = False,
     ) -> CachedPageEntry:
         tenant = _normalize_cache_label(tenant_id, "tenant_id", allow_default=True)
         nbytes = len(blob)
@@ -1956,12 +2273,48 @@ class MongrelKvPageStore:
                     if key not in self._explicit_keys and existing.sha256 == sha:
                         self._order = [k for k in self._order if k != key]
                         self._order.append(key)
+                        if (existing.parsed_page is None and parsed_page is not None) or (
+                            strict_bolt_geometry and not existing.strict_bolt_geometry
+                        ):
+                            existing = CachedPageEntry(
+                                blob=existing.blob,
+                                sha256=existing.sha256,
+                                fmt=existing.fmt,
+                                n_tokens=existing.n_tokens,
+                                n_layers=existing.n_layers,
+                                materialized_path=existing.materialized_path,
+                                materialized_relpath=existing.materialized_relpath,
+                                handle=existing.handle,
+                                parsed_page=parsed_page if parsed_page is not None else existing.parsed_page,
+                                strict_bolt_geometry=existing.strict_bolt_geometry or strict_bolt_geometry,
+                                crc32=existing.crc32,
+                            )
+                            self._entries[key] = existing
                         return existing
                     suffix += 1
             else:
                 key = (tenant, clean_handle)
 
-            mat_path, mat_rel = self._try_materialize(tenant, clean_handle, fmt, sha, blob)
+            prev_existing = self._entries.get(key)
+            reuse_mat = False
+            if (
+                prev_existing is not None
+                and prev_existing.sha256 == sha
+                and prev_existing.fmt == fmt
+                and prev_existing.materialized_path is not None
+            ):
+                try:
+                    st_prev = os.lstat(prev_existing.materialized_path)
+                    reuse_mat = stat.S_ISREG(st_prev.st_mode) and st_prev.st_size == nbytes
+                except OSError:
+                    reuse_mat = False
+            if reuse_mat:
+                assert prev_existing is not None
+                mat_path, mat_rel = prev_existing.materialized_path, prev_existing.materialized_relpath
+                prev_crc = prev_existing.crc32
+            else:
+                mat_path, mat_rel = self._try_materialize(tenant, clean_handle, fmt, sha, blob)
+                prev_crc = None
             entry = CachedPageEntry(
                 blob=blob,
                 sha256=sha,
@@ -1971,6 +2324,9 @@ class MongrelKvPageStore:
                 materialized_path=mat_path,
                 materialized_relpath=mat_rel,
                 handle=clean_handle,
+                parsed_page=parsed_page,
+                strict_bolt_geometry=strict_bolt_geometry,
+                crc32=prev_crc,
             )
             prev = self._entries.pop(key, None)
             if prev is not None:
@@ -2008,6 +2364,31 @@ class MongrelKvPageStore:
                 400, f"MongrelKV page_handle {clean_handle!r} not found in tenant scope", "invalid_mongrel_kv_request", "page_handle"
             )
         return entry
+
+    def get_crc32(self, tenant_id: str | None, handle: str, entry: CachedPageEntry) -> int:
+        if entry.crc32 is not None:
+            return entry.crc32
+        crc = zlib.crc32(entry.blob) & 0xFFFFFFFF
+        tenant = _normalize_cache_label(tenant_id, "tenant_id", allow_default=True)
+        clean_handle = _normalize_cache_label(handle, "page_handle", allow_default=False)
+        key = (tenant, clean_handle)
+        with self._lock:
+            cur = self._entries.get(key)
+            if cur is not None and cur.sha256 == entry.sha256 and cur.crc32 is None:
+                self._entries[key] = CachedPageEntry(
+                    blob=cur.blob,
+                    sha256=cur.sha256,
+                    fmt=cur.fmt,
+                    n_tokens=cur.n_tokens,
+                    n_layers=cur.n_layers,
+                    materialized_path=cur.materialized_path,
+                    materialized_relpath=cur.materialized_relpath,
+                    handle=cur.handle,
+                    parsed_page=cur.parsed_page,
+                    strict_bolt_geometry=cur.strict_bolt_geometry,
+                    crc32=crc,
+                )
+        return crc
 
     def delete(self, tenant_id: str | None, handle: str) -> bool:
         tenant = _normalize_cache_label(tenant_id, "tenant_id", allow_default=True)
@@ -2158,7 +2539,7 @@ def put_page_request(
         req_handle = body_handle if body_handle is not None else hdr_handle
 
     try:
-        page = mk.parse_mongrelkv_page(blob, strict_bolt_geometry=config.strict_bolt_geometry)
+        page = _parse_mongrelkv_page_fast(blob, mk, strict_bolt_geometry=config.strict_bolt_geometry)
     except mk.MongrelKVError as exc:
         raise _map_sdk_error(mk, exc) from exc
 
@@ -2179,7 +2560,15 @@ def put_page_request(
         raise MongrelKvHttpError(400, "unrecognized MongrelKV page type", "invalid_mongrel_kv_page")
 
     entry = page_store.put(
-        tenant, req_handle, blob, fmt=fmt, n_tokens=n_tokens, n_layers=n_layers, auto_handle=(req_handle is None)
+        tenant,
+        req_handle,
+        blob,
+        fmt=fmt,
+        n_tokens=n_tokens,
+        n_layers=n_layers,
+        auto_handle=(req_handle is None),
+        parsed_page=page,
+        strict_bolt_geometry=config.strict_bolt_geometry,
     )
     return {
         "stored": True,

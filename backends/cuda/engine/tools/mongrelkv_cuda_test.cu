@@ -543,6 +543,157 @@ int main(int argc, char **argv) {
     mk_mkkv_page_free(&ref);
   }
 
+  // ---- 3. Multi-page coalesced & non-contiguous physical page run GPU parity test (GL MKKV v2 + SWA) ----
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / ("inferd_cuda_mk_coalesce_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    const uint32_t n_tok = 40u; // 3 physical pages at kpage=16 (16 + 16 + 8 tokens)
+    const uint16_t hkv = 2u, dh = 256u;
+    const size_t kvc = size_t{hkv} * dh;
+    const size_t ne = size_t{n_tok} * kvc;
+    std::vector<std::vector<float>> f_k(24), f_v(24);
+    std::vector<mk_mkkv_layer_input_t> finp(24);
+    for (int l = 0; l < 24; ++l) {
+      const bool glob = mk_mkkv_is_global_layer(static_cast<uint16_t>(l)) != 0;
+      f_k[l].resize(ne);
+      f_v[l].resize(ne);
+      for (size_t i = 0; i < ne; ++i) {
+        f_k[l][i] = static_cast<float>(static_cast<int>((i + static_cast<size_t>(l) * 13u) % 31) - 15) * 0.125f;
+        f_v[l][i] = static_cast<float>(static_cast<int>((i + static_cast<size_t>(l) * 9u) % 23) - 11) * 0.125f;
+      }
+      mk_mkkv_quant_t q = (l == 23) ? MK_MKKV_QUANT_INT8_G32 : (glob ? MK_MKKV_QUANT_BF16 : MK_MKKV_QUANT_INT4_G32);
+      finp[l] = mk_mkkv_layer_input_t{static_cast<uint16_t>(l), dh, static_cast<uint8_t>(glob ? 1 : 0), q,
+                                      f_k[l].data(), f_v[l].data()};
+    }
+    uint8_t *enc = nullptr;
+    size_t enc_len = 0;
+    CHECK(mk_mkkv_encode_v2(MK_SCOPE_FULL_0_23, n_tok, hkv, finp.data(), 24u, 0, &enc, &enc_len) == MK_OK);
+    {
+      std::ofstream ofs(tmp_dir / "mp40.mkkv", std::ios::binary);
+      ofs.write(reinterpret_cast<const char *>(enc), static_cast<std::streamsize>(enc_len));
+    }
+    mk_mkkv_page_t ref{};
+    CHECK(mk_mkkv_parse(enc, enc_len, 0, &ref) == MK_OK);
+
+    uint8_t dig[MK_SHA256_BYTES];
+    mk_sha256(enc, enc_len, dig);
+    char sha_hex[MK_SHA256_HEX_LEN + 1u];
+    mk_hex_encode(dig, MK_SHA256_BYTES, sha_hex);
+    const uint32_t exp_crc = mk_crc32(enc, enc_len);
+    const char *shas[1] = {sha_hex};
+    char salt_buf[MK_CACHE_SALT_BUF_LEN];
+    CHECK(mk_derive_cache_salt("t-mp", 0u, nullptr, nullptr, shas, 1u, salt_buf) == MK_OK);
+
+    inferd::cuda_mk::Policy mpol;
+    mpol.allowed_dirs.push_back(tmp_dir);
+
+    inferd::cuda_mk::GlGpuTarget gt;
+    gt.n_layers = 24;
+    gt.hkv = hkv;
+    gt.dh = dh;
+    gt.kpage = 16;
+    gt.max_ctx = 4096;
+    gt.max_slots = 1;
+    gt.ring_cap = 32; // n_tok=40 wraps around ring_cap=32 (only last 32 tokens live in ring!)
+    gt.max_rows = 16;
+    gt.st = st;
+    gt.kc.assign(24, nullptr);
+    gt.vc.assign(24, nullptr);
+    gt.sidx.assign(24, -1);
+
+    const int n_phys = 4; // physical pages 0..3; assign non-contiguous + coalesced run {2, 0, 1}!
+    const size_t pg_bytes = static_cast<size_t>(gt.kpage) * kvc * 2u;
+    const size_t ring_app =
+        (static_cast<size_t>(gt.max_slots) * static_cast<size_t>(gt.ring_cap) + static_cast<size_t>(gt.max_rows)) * kvc * 2u;
+    CHECK(cudaMalloc(&gt.ringk, 20u * ring_app) == cudaSuccess);
+    CHECK(cudaMalloc(&gt.ringv, 20u * ring_app) == cudaSuccess);
+    CHECK(cudaMemset(gt.ringk, 0x5A, 20u * ring_app) == cudaSuccess);
+    CHECK(cudaMemset(gt.ringv, 0x5A, 20u * ring_app) == cudaSuccess);
+    int ns = 0;
+    for (int l = 0; l < 24; ++l) {
+      if (mk_mkkv_is_global_layer(static_cast<uint16_t>(l))) {
+        CHECK(cudaMalloc(&gt.kc[l], static_cast<size_t>(n_phys) * pg_bytes) == cudaSuccess);
+        CHECK(cudaMalloc(&gt.vc[l], static_cast<size_t>(n_phys) * pg_bytes) == cudaSuccess);
+        CHECK(cudaMemset(gt.kc[l], 0x5A, static_cast<size_t>(n_phys) * pg_bytes) == cudaSuccess);
+        CHECK(cudaMemset(gt.vc[l], 0x5A, static_cast<size_t>(n_phys) * pg_bytes) == cudaSuccess);
+      } else {
+        gt.sidx[l] = ns++;
+      }
+    }
+
+    CudaMongrelKvPageSpec sp;
+    sp.path = "mp40.mkkv";
+    sp.tenant_id = "t-mp";
+    sp.has_expected_crc32 = true;
+    sp.expected_crc32 = exp_crc;
+    sp.expected_sha256 = sha_hex;
+
+    const std::vector<int> phys_pages = {2, 0, 1}; // run 0 = {2} (1 page), run 1 = {0, 1} (2 coalesced pages!)
+    int end_pos = 0, swa_min_pos = -1;
+    std::vector<int> toks;
+    std::string err;
+    CHECK(inferd::cuda_mk::hydrate_gl_gpu(mpol, gt, 0, phys_pages, {sp}, "", salt_buf, end_pos, toks, swa_min_pos, err));
+    CHECK(end_pos == static_cast<int>(n_tok));
+    CHECK(swa_min_pos == 0); // full SWA populated!
+
+    // Verify bit-exact GPU contents on BF16 global layer 5, INT8 global layer 23, and INT4 SWA layer 0!
+    auto check_global_layer = [&](int lid) {
+      std::vector<float> rk(ne), rv(ne);
+      CHECK(mk_mkkv_dequantize_layer(&ref, static_cast<uint32_t>(lid), rk.data(), rv.data(), ne) == MK_OK);
+      std::vector<uint16_t> ek(ne), ev(ne);
+      for (size_t i = 0; i < ne; ++i) {
+        CHECK(mk_f32_to_bf16_finite(rk[i], &ek[i]) == MK_OK);
+        CHECK(mk_f32_to_bf16_finite(rv[i], &ev[i]) == MK_OK);
+      }
+      std::vector<uint16_t> hk(static_cast<size_t>(n_phys) * static_cast<size_t>(gt.kpage) * kvc),
+          hv(static_cast<size_t>(n_phys) * static_cast<size_t>(gt.kpage) * kvc);
+      CHECK(cudaMemcpy(hk.data(), gt.kc[lid], static_cast<size_t>(n_phys) * pg_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(hv.data(), gt.vc[lid], static_cast<size_t>(n_phys) * pg_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+      for (size_t lp = 0; lp < phys_pages.size(); ++lp) {
+        const size_t pp = static_cast<size_t>(phys_pages[lp]);
+        const size_t t0 = lp * gt.kpage;
+        const size_t take = std::min(static_cast<size_t>(gt.kpage), static_cast<size_t>(n_tok) - t0);
+        CHECK(std::memcmp(hk.data() + pp * gt.kpage * kvc, ek.data() + t0 * kvc, take * kvc * 2u) == 0);
+        CHECK(std::memcmp(hv.data() + pp * gt.kpage * kvc, ev.data() + t0 * kvc, take * kvc * 2u) == 0);
+        for (size_t j = take * kvc; j < static_cast<size_t>(gt.kpage) * kvc; ++j) {
+          CHECK(hk[pp * gt.kpage * kvc + j] == 0u);
+          CHECK(hv[pp * gt.kpage * kvc + j] == 0u);
+        }
+      }
+      // Unused physical page 3 must remain untouched (0x5A5A)!
+      for (size_t j = 0; j < static_cast<size_t>(gt.kpage) * kvc; ++j) {
+        CHECK(hk[3u * gt.kpage * kvc + j] == 0x5A5Au);
+      }
+    };
+    check_global_layer(5);
+    check_global_layer(23);
+
+    // Verify SWA layer 0 ring wraparound (tokens 8..39 placed at ring_idx = t % 32)
+    {
+      std::vector<float> rk(ne), rv(ne);
+      CHECK(mk_mkkv_dequantize_layer(&ref, 0u, rk.data(), rv.data(), ne) == MK_OK);
+      std::vector<uint16_t> ek(ne);
+      for (size_t i = 0; i < ne; ++i) CHECK(mk_f32_to_bf16_finite(rk[i], &ek[i]) == MK_OK);
+      std::vector<uint16_t> hr(static_cast<size_t>(gt.ring_cap) * kvc);
+      CHECK(cudaMemcpy(hr.data(), gt.ringk, hr.size() * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+      for (size_t t = n_tok - gt.ring_cap; t < n_tok; ++t) {
+        const size_t ri = t % static_cast<size_t>(gt.ring_cap);
+        CHECK(std::memcmp(hr.data() + ri * kvc, ek.data() + t * kvc, kvc * 2u) == 0);
+      }
+    }
+
+    for (int l = 0; l < 24; ++l) {
+      if (gt.sidx[l] < 0) { cudaFree(gt.kc[l]); cudaFree(gt.vc[l]); }
+    }
+    cudaFree(gt.ringk);
+    cudaFree(gt.ringv);
+    mk_mkkv_page_free(&ref);
+    mk_free(enc);
+    std::filesystem::remove_all(tmp_dir);
+  }
+
   cudaStreamDestroy(st);
   std::cout << "inferd mongrelkv CUDA GPU (FN MHSP + GL MKKV) live hydration tests: ALL PASS\n";
   return 0;

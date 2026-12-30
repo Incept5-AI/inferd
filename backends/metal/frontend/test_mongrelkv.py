@@ -1073,6 +1073,223 @@ class InferdMongrelKvTests(unittest.TestCase):
             self.assertEqual(p_hdr_ok.page_sha256s, (sha_b,))
             store.clear()
 
+    def test_fast_mkkv_wire_validation_and_warm_handle_cache_parity(self):
+        import hashlib
+        import struct
+        import zlib
+        from unittest import mock
+
+        import mongrelkv as mk
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = mk_mod.MongrelKvConfig(allowed_dirs=(root,), target=mk_mod.ModelTargetConfig.bolt_e4b())
+            store = mk_mod.MongrelKvPageStore(materialize_root=root)
+
+            # Build mixed MKKV v2 page covering BF16 (L5), INT8_G32 (L11), INT4_G32 (L17, L23).
+            n_tok = 4
+            layers_kv = {}
+            quants = {
+                5: mk.KvQuantKind.BF16,
+                11: mk.KvQuantKind.INT8_G32,
+                17: mk.KvQuantKind.INT4_G32,
+                23: mk.KvQuantKind.INT8_G32,
+            }
+            for lid in (5, 11, 17, 23):
+                k = np.full((n_tok, 2, 512), 0.25, dtype=np.float32)
+                v = np.full((n_tok, 2, 512), -0.125, dtype=np.float32)
+                layers_kv[lid] = (k, v)
+            good_blob = mk.encode_mkkv_v2(
+                scope="fa_5_11_17_23",
+                n_tokens=n_tok,
+                layers_kv=layers_kv,
+                layer_quants=quants,
+                n_kv_heads=2,
+                strict_bolt_geometry=True,
+            )
+            good_sha = hashlib.sha256(good_blob).hexdigest()
+            good_crc = zlib.crc32(good_blob) & 0xFFFFFFFF
+
+            # Locate layer offsets to synthesize wire corruptions that MUST fail closed without FP32 decode.
+            pos = mk.MKKV_HEADER_BYTES
+            l_offs = {}
+            for _ in range(4):
+                lid, _hd, _lq, _lgs, _r0, _r1, kl, vl, ksl, vsl = struct.unpack_from("<HHBBBBIIII", good_blob, pos)
+                pos += mk.MKKV_V2_LAYER_DESC_BYTES
+                l_offs[lid] = (pos, kl, pos + kl, vl, pos + kl + vl, ksl, pos + kl + vl + ksl, vsl)
+                pos += kl + vl + ksl + vsl
+
+            corruptions: list[tuple[str, bytes]] = []
+            # 1. BF16 NaN & +Inf in layer 5
+            b = bytearray(good_blob)
+            b[l_offs[5][0] : l_offs[5][0] + 2] = b"\xc0\x7f"
+            corruptions.append(("bf16_nan", bytes(b)))
+            b = bytearray(good_blob)
+            b[l_offs[5][2] : l_offs[5][2] + 2] = b"\x80\x7f"
+            corruptions.append(("bf16_inf", bytes(b)))
+            # 2. INT8_G32 negative scale (-1.0 = 0xBC00), -0.0 scale (0x8000), -128 (0x80), zero-scale nonzero-q
+            b = bytearray(good_blob)
+            b[l_offs[11][4] : l_offs[11][4] + 2] = b"\x00\xbc"
+            corruptions.append(("int8_neg_scale", bytes(b)))
+            b = bytearray(good_blob)
+            b[l_offs[11][4] : l_offs[11][4] + 2] = b"\x00\x80"
+            corruptions.append(("int8_neg_zero_scale", bytes(b)))
+            b = bytearray(good_blob)
+            b[l_offs[11][0]] = 0x80
+            corruptions.append(("int8_minus128", bytes(b)))
+            b = bytearray(good_blob)
+            b[l_offs[11][4] : l_offs[11][4] + 2] = b"\x00\x00"
+            b[l_offs[11][0]] = 1
+            corruptions.append(("int8_zero_scale_nonzero_q", bytes(b)))
+            # 3. INT4_G32 non-finite FP16 scale (0x7C00) & trailing byte
+            b = bytearray(good_blob)
+            b[l_offs[17][4] : l_offs[17][4] + 2] = b"\x00\x7c"
+            corruptions.append(("int4_inf_scale", bytes(b)))
+            corruptions.append(("trailing_byte", good_blob + b"\x00"))
+
+            for name, bad in corruptions:
+                with self.subTest(corruption=name):
+                    with self.assertRaises(mk.MongrelKVValidationError):
+                        mk.parse_mkkv(bad)
+                    with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx:
+                        mk_mod.put_page_request(
+                            cfg, store, bad, content_type="application/octet-stream", headers={"X-Tenant-Id": "t1"}
+                        )
+                    self.assertEqual(ctx.exception.status, 400)
+                    self.assertEqual(ctx.exception.code, "invalid_mongrel_kv_page")
+
+            # Verify zero FP32 dequantize on PUT and cold disk validate_chat_request!
+            (root / "ok.mkkv").write_bytes(good_blob)
+            with mock.patch.object(mk, "dequantize_mkkv_tensor", side_effect=AssertionError("unexpected FP32 unpack")):
+                res1 = mk_mod.put_page_request(
+                    cfg,
+                    store,
+                    good_blob,
+                    content_type="application/octet-stream",
+                    headers={"X-Tenant-Id": "t1", "X-MongrelKV-Handle": "h-fast"},
+                )
+                self.assertEqual(res1["sha256"], good_sha)
+                # Idempotent re-PUT reuses materialized file inode without rewriting disk!
+                mat_path = store.get("t1", "h-fast").materialized_path
+                self.assertIsNotNone(mat_path)
+                ino1 = mat_path.stat().st_ino
+                mk_mod.put_page_request(
+                    cfg,
+                    store,
+                    good_blob,
+                    content_type="application/octet-stream",
+                    headers={"X-Tenant-Id": "t1", "X-MongrelKV-Handle": "h-fast"},
+                )
+                self.assertEqual(mat_path.stat().st_ino, ino1)
+
+                prep_disk = mk_mod.validate_chat_request(
+                    cfg,
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv_page": {"path": "ok.mkkv", "expected_sha256": good_sha, "expected_crc32": good_crc},
+                    },
+                    max_model_len=8192,
+                    page_store=store,
+                )
+                self.assertEqual(prep_disk.page_sha256s, (good_sha,))
+
+            # Warm handle hit MUST skip re-parse and CRC32 when expected_crc32 is omitted!
+            with (
+                mock.patch.object(mk_mod, "_parse_mongrelkv_page_fast", side_effect=AssertionError("re-parsed warm handle")),
+                mock.patch.object(mk_mod.zlib, "crc32", side_effect=AssertionError("unrequested crc32 on warm hit")),
+            ):
+                prep_warm = mk_mod.validate_chat_request(
+                    cfg,
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv_page": {"page_handle": "h-fast", "tenant_id": "t1", "expected_sha256": good_sha},
+                    },
+                    max_model_len=8192,
+                    page_store=store,
+                )
+                self.assertEqual(prep_warm.page_sha256s, (good_sha,))
+
+            # Warm handle hit STILL enforces expected_crc32 (caching on demand), expected_sha256, manifest_required, tenant_id!
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_crc:
+                mk_mod.validate_chat_request(
+                    cfg,
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv_page": {"page_handle": "h-fast", "tenant_id": "t1", "expected_crc32": good_crc ^ 1},
+                    },
+                    max_model_len=8192,
+                    page_store=store,
+                )
+            self.assertEqual(ctx_crc.exception.code, "mongrel_kv_security_error")
+            # Now CRC32 is cached on the entry; second hit with matching expected_crc32 skips zlib.crc32!
+            with mock.patch.object(mk_mod.zlib, "crc32", side_effect=AssertionError("recomputed cached crc32")):
+                prep_crc_ok = mk_mod.validate_chat_request(
+                    cfg,
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv_page": {"page_handle": "h-fast", "tenant_id": "t1", "expected_crc32": good_crc},
+                    },
+                    max_model_len=8192,
+                    page_store=store,
+                )
+                self.assertEqual(prep_crc_ok.page_sha256s, (good_sha,))
+
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_sha:
+                mk_mod.validate_chat_request(
+                    cfg,
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv_page": {"page_handle": "h-fast", "tenant_id": "t1", "expected_sha256": "0" * 64},
+                    },
+                    max_model_len=8192,
+                    page_store=store,
+                )
+            self.assertEqual(ctx_sha.exception.code, "mongrel_kv_security_error")
+
+            cfg_req_man = mk_mod.MongrelKvConfig(
+                allowed_dirs=(root,), target=mk_mod.ModelTargetConfig.bolt_e4b(), require_manifest=True
+            )
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_man:
+                mk_mod.validate_chat_request(
+                    cfg_req_man,
+                    {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": {"page_handle": "h-fast", "tenant_id": "t1"}},
+                    max_model_len=8192,
+                    page_store=store,
+                )
+            self.assertEqual(ctx_man.exception.code, "mongrel_kv_security_error")
+
+            # Strict Bolt geometry upgrade on warm cached handle with non-Bolt head_dim=128 fails closed!
+            non_bolt_layers = {
+                lid: (np.full((n_tok, 2, 128), 0.25, dtype=np.float32), np.full((n_tok, 2, 128), -0.125, dtype=np.float32))
+                for lid in (5, 11, 17, 23)
+            }
+            non_bolt_blob = mk.encode_mkkv_v1(
+                scope="fa_5_11_17_23", quant="bf16", n_tokens=n_tok, layers_kv=non_bolt_layers, n_kv_heads=2
+            )
+            cfg_loose = mk_mod.MongrelKvConfig(
+                allowed_dirs=(root,), target=mk_mod.ModelTargetConfig.bolt_e4b(), strict_bolt_geometry=False
+            )
+            cfg_strict = mk_mod.MongrelKvConfig(
+                allowed_dirs=(root,), target=mk_mod.ModelTargetConfig.bolt_e4b(), strict_bolt_geometry=True
+            )
+            mk_mod.put_page_request(
+                cfg_loose,
+                store,
+                non_bolt_blob,
+                content_type="application/octet-stream",
+                headers={"X-Tenant-Id": "t1", "X-MongrelKV-Handle": "h-nonbolt"},
+            )
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_sb:
+                mk_mod.validate_chat_request(
+                    cfg_strict,
+                    {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": {"page_handle": "h-nonbolt", "tenant_id": "t1"}},
+                    max_model_len=8192,
+                    page_store=store,
+                )
+            self.assertEqual(ctx_sb.exception.code, "invalid_mongrel_kv_page")
+            store.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

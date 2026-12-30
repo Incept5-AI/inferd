@@ -55,6 +55,7 @@ inline bool cuda_mk_clamp_context_budget(int64_t eff_prompt, int block, int max_
 #if defined(__has_include) && __has_include(<mongrelkv.h>)
 #define INFERD_CUDA_HAS_MONGRELKV 1
 #include <mongrelkv.h>
+#include "../../../metal/src/core/mongrelkv_accel.h"
 
 namespace inferd::cuda_mk {
 
@@ -216,10 +217,43 @@ inline bool init_policy_from_env(const std::string &model_dir, Policy &p, std::s
   return true;
 }
 
-inline bool read_confined_multi(const std::vector<std::filesystem::path> &dirs, const std::string &rel,
-                                size_t max_bytes, bool opt_missing, std::vector<uint8_t> &out,
-                                std::filesystem::path &found_root, bool &found, std::string &err) {
+// Zero-copy RAII owner for buffers returned by mk_read_file_confined() (avoids up-to-256 MiB deep copies).
+struct MkOwnedBuf {
+  uint8_t *ptr = nullptr;
+  size_t len = 0u;
+  MkOwnedBuf() = default;
+  MkOwnedBuf(uint8_t *p, size_t n) noexcept : ptr(p), len(n) {}
+  ~MkOwnedBuf() { reset(); }
+  MkOwnedBuf(const MkOwnedBuf &) = delete;
+  MkOwnedBuf &operator=(const MkOwnedBuf &) = delete;
+  MkOwnedBuf(MkOwnedBuf &&o) noexcept : ptr(o.ptr), len(o.len) { o.ptr = nullptr; o.len = 0u; }
+  MkOwnedBuf &operator=(MkOwnedBuf &&o) noexcept {
+    if (this != &o) {
+      reset();
+      ptr = o.ptr;
+      len = o.len;
+      o.ptr = nullptr;
+      o.len = 0u;
+    }
+    return *this;
+  }
+  void reset() noexcept {
+    if (ptr) {
+      mk_free(ptr);
+      ptr = nullptr;
+    }
+    len = 0u;
+  }
+  const uint8_t *data() const noexcept { return ptr; }
+  size_t size() const noexcept { return len; }
+  bool empty() const noexcept { return len == 0u; }
+};
+
+inline bool read_confined_multi_owned(const std::vector<std::filesystem::path> &dirs, const std::string &rel,
+                                      size_t max_bytes, bool opt_missing, MkOwnedBuf &out,
+                                      std::filesystem::path &found_root, bool &found, std::string &err) {
   found = false;
+  out.reset();
   if (rel.empty() || rel.find('\0') != std::string::npos) { err = "invalid MongrelKV relative path"; return false; }
   mk_status_t last_st = MK_ERR_IO;
   for (const auto &d : dirs) {
@@ -230,8 +264,7 @@ inline bool read_confined_multi(const std::vector<std::filesystem::path> &dirs, 
     size_t len = 0u;
     const mk_status_t st = mk_read_file_confined(canon.string().c_str(), rel.c_str(), max_bytes, &raw, &len);
     if (st == MK_OK) {
-      out.assign(raw, raw + len);
-      mk_free(raw);
+      out = MkOwnedBuf(raw, len);
       found_root = canon;
       found = true;
       return true;
@@ -248,51 +281,330 @@ inline bool read_confined_multi(const std::vector<std::filesystem::path> &dirs, 
   return false;
 }
 
+inline bool read_confined_multi(const std::vector<std::filesystem::path> &dirs, const std::string &rel,
+                                size_t max_bytes, bool opt_missing, std::vector<uint8_t> &out,
+                                std::filesystem::path &found_root, bool &found, std::string &err) {
+  MkOwnedBuf tmp;
+  if (!read_confined_multi_owned(dirs, rel, max_bytes, opt_missing, tmp, found_root, found, err)) return false;
+  if (found && tmp.size() > 0u) out.assign(tmp.data(), tmp.data() + tmp.size());
+  else out.clear();
+  return true;
+}
+
 struct VerifiedBundle {
-  std::vector<uint8_t> blob;
+  MkOwnedBuf blob;
   std::string sha256;
+  uint8_t sha256_raw[MK_SHA256_BYTES] = {};
   bool has_manifest = false;
   mk_manifest_t manifest{};
   ~VerifiedBundle() { if (has_manifest) mk_manifest_free(&manifest); }
   VerifiedBundle() = default;
   VerifiedBundle(const VerifiedBundle &) = delete;
   VerifiedBundle &operator=(const VerifiedBundle &) = delete;
-  VerifiedBundle(VerifiedBundle &&o) noexcept : blob(std::move(o.blob)), sha256(std::move(o.sha256)),
-      has_manifest(o.has_manifest), manifest(o.manifest) { o.has_manifest = false; o.manifest = {}; }
+  VerifiedBundle(VerifiedBundle &&o) noexcept
+      : blob(std::move(o.blob)), sha256(std::move(o.sha256)), has_manifest(o.has_manifest), manifest(o.manifest) {
+    std::memcpy(sha256_raw, o.sha256_raw, MK_SHA256_BYTES);
+    o.has_manifest = false;
+    o.manifest = {};
+  }
+  VerifiedBundle &operator=(VerifiedBundle &&o) noexcept {
+    if (this != &o) {
+      if (has_manifest) mk_manifest_free(&manifest);
+      blob = std::move(o.blob);
+      sha256 = std::move(o.sha256);
+      std::memcpy(sha256_raw, o.sha256_raw, MK_SHA256_BYTES);
+      has_manifest = o.has_manifest;
+      manifest = o.manifest;
+      o.has_manifest = false;
+      o.manifest = {};
+    }
+    return *this;
+  }
 };
+
+namespace detail {
+
+inline bool decode_mk_str_hex32(const mk_str_t &s, uint8_t out[MK_SHA256_BYTES]) noexcept {
+  if (!s.ptr) return false;
+  size_t lo = 0u, hi = s.len;
+  while (lo < hi && (s.ptr[lo] == ' ' || s.ptr[lo] == '\t' || s.ptr[lo] == '\r' || s.ptr[lo] == '\n')) ++lo;
+  while (hi > lo && (s.ptr[hi - 1u] == ' ' || s.ptr[hi - 1u] == '\t' || s.ptr[hi - 1u] == '\r' || s.ptr[hi - 1u] == '\n')) --hi;
+  if (hi - lo != MK_SHA256_HEX_LEN) return false;
+  char buf[MK_SHA256_HEX_LEN + 1u];
+  std::memcpy(buf, s.ptr + lo, MK_SHA256_HEX_LEN);
+  buf[MK_SHA256_HEX_LEN] = '\0';
+  return mk_hex_decode_32(buf, out) == MK_OK;
+}
+
+inline bool decode_cstr_hex32_trimmed(const char *s, uint8_t out[MK_SHA256_BYTES]) noexcept {
+  if (!s) return false;
+  mk_str_t tmp{const_cast<char *>(s), std::strlen(s)};
+  return decode_mk_str_hex32(tmp, out);
+}
+
+inline bool str_ct_eq_cstr(const mk_str_t &s, const char *lit) noexcept {
+  if (!s.ptr || !lit) return false;
+  const size_t n = std::strlen(lit);
+  return s.len == n && mk_ct_eq(s.ptr, lit, n) != 0;
+}
+
+// Hardware-accelerated 1:1 equivalent of v1.0.0 mk_verify_manifest_bundle() that reuses the single-pass
+// SHA-256 / CRC32 computed via mk_accel (eliminating bit-by-bit CRC32 & redundant multi-pass hashing).
+inline mk_status_t verify_manifest_bundle_fast(
+    const uint8_t *page_bytes, size_t page_len,
+    const uint8_t page_sha256[MK_SHA256_BYTES],
+    bool have_page_crc32, uint32_t page_crc32,
+    const uint8_t *manifest_json, size_t manifest_len,
+    const uint8_t *raw_bytes, size_t raw_len, int has_raw_sidecar,
+    const mk_bundle_policy_t *policy, mk_manifest_t *out_manifest) {
+  if (out_manifest) std::memset(out_manifest, 0, sizeof(*out_manifest));
+  if (!page_bytes || !policy) return MK_ERR_INVALID_ARG;
+  if (has_raw_sidecar && !raw_bytes && raw_len > 0u) return MK_ERR_INVALID_ARG;
+
+  if (policy->check_crc32) {
+    const uint32_t act_crc = have_page_crc32 ? page_crc32 : mk_accel::crc32(page_bytes, page_len);
+    if (act_crc != policy->expected_crc32) return MK_ERR_CRC_MISMATCH;
+  }
+  if (policy->expected_page_sha256) {
+    uint8_t exp_d[MK_SHA256_BYTES];
+    if (!decode_cstr_hex32_trimmed(policy->expected_page_sha256, exp_d)) return MK_ERR_DIGEST_MISMATCH;
+    if (!mk_ct_eq(page_sha256, exp_d, MK_SHA256_BYTES)) return MK_ERR_DIGEST_MISMATCH;
+  }
+
+  mk_hybrid_envelope_t hyb_env{};
+  bool have_hyb_env = false;
+  if (policy->is_hybrid_page) {
+    const mk_status_t st = mk_hybrid_envelope_decode(page_bytes, page_len, &hyb_env);
+    if (st != MK_OK) return st;
+    have_hyb_env = true;
+    auto chk_env = [](const uint8_t act[MK_FINGERPRINT_BYTES], const char *want) -> bool {
+      if (!want) return true;
+      uint8_t exp_d[MK_FINGERPRINT_BYTES];
+      return decode_cstr_hex32_trimmed(want, exp_d) && mk_ct_eq(act, exp_d, MK_FINGERPRINT_BYTES) != 0;
+    };
+    if (!chk_env(hyb_env.model_fingerprint, policy->expected_model_fingerprint) ||
+        !chk_env(hyb_env.tokenizer_fingerprint, policy->expected_tokenizer_fingerprint) ||
+        !chk_env(hyb_env.adapter_fingerprint, policy->expected_adapter_fingerprint) ||
+        !chk_env(hyb_env.prefix_token_sha256, policy->expected_prefix_token_sha256)) {
+      return MK_ERR_SECURITY;
+    }
+  }
+
+  const bool need_manifest =
+      policy->require_manifest != 0 || policy->hmac_key != nullptr || policy->require_checksum != 0 ||
+      policy->require_system_prompt_sha256 != 0 || policy->expected_system_prompt_sha256 != nullptr ||
+      policy->require_base_fingerprint != 0 || policy->expected_vo_basis_sha256 != nullptr ||
+      policy->check_is_oscar_rv_folded != 0 ||
+      (!have_hyb_env && (policy->expected_model_fingerprint != nullptr ||
+                         policy->expected_tokenizer_fingerprint != nullptr ||
+                         policy->expected_adapter_fingerprint != nullptr ||
+                         policy->expected_prefix_token_sha256 != nullptr)) ||
+      policy->check_principal_scope != 0 || policy->check_min_policy_generation != 0 ||
+      policy->check_min_transaction_generation != 0 || policy->check_valid_ts != 0;
+
+  if (!manifest_json || manifest_len == 0u) {
+    return need_manifest ? MK_ERR_SECURITY : MK_OK;
+  }
+
+  mk_manifest_t m{};
+  const mk_status_t pst = mk_manifest_parse(manifest_json, manifest_len, &m);
+  if (pst != MK_OK) return pst;
+  struct MFree {
+    mk_manifest_t *p;
+    bool keep = false;
+    ~MFree() { if (!keep) mk_manifest_free(p); }
+  } mg{&m};
+
+  if (m.has_enable_thinking && m.enable_thinking != 0u) return MK_ERR_SECURITY;
+  if (policy->is_hybrid_page && m.has_captured_token_origin && m.captured_token_origin != 0u) return MK_ERR_SECURITY;
+
+  if (policy->hmac_key) {
+    if (policy->hmac_key_len == 0u) return MK_ERR_INVALID_ARG;
+    uint8_t tag_d[MK_SHA256_BYTES], act_mac[MK_SHA256_BYTES];
+    if (!m.has_manifest_hmac_hex || !decode_mk_str_hex32(m.manifest_hmac_hex, tag_d)) {
+      return MK_ERR_HMAC_MISMATCH;
+    }
+    uint8_t *canon = nullptr;
+    size_t canon_len = 0u;
+    const mk_status_t cst = mk_manifest_canonical_signing_json(&m, &canon, &canon_len);
+    if (cst != MK_OK) {
+      mk_accel::secure_zero(tag_d, sizeof(tag_d));
+      return cst;
+    }
+    const bool hok = mk_accel::hmac_sha256(policy->hmac_key, policy->hmac_key_len, canon, canon_len, act_mac);
+    mk_free(canon);
+    const bool eq = hok && mk_ct_eq(act_mac, tag_d, MK_SHA256_BYTES) != 0;
+    mk_accel::secure_zero(tag_d, sizeof(tag_d));
+    mk_accel::secure_zero(act_mac, sizeof(act_mac));
+    if (!hok) return MK_ERR_INVALID_ARG;
+    if (!eq) return MK_ERR_HMAC_MISMATCH;
+  }
+
+  const bool require_binding = (policy->require_checksum != 0) || (policy->hmac_key != nullptr);
+  if (require_binding) {
+    uint8_t exp_ch[MK_SHA256_BYTES], exp_cs[MK_SHA256_BYTES];
+    uint8_t act_raw[MK_SHA256_BYTES], act_comb[MK_SHA256_BYTES];
+    if (!decode_mk_str_hex32(m.content_hash, exp_ch) || !decode_mk_str_hex32(m.checksum, exp_cs)) {
+      return MK_ERR_SECURITY;
+    }
+    if (!has_raw_sidecar) return MK_ERR_SECURITY;
+    mk_accel::sha256(raw_bytes, raw_len, act_raw);
+    if (!mk_ct_eq(act_raw, exp_ch, MK_SHA256_BYTES)) return MK_ERR_DIGEST_MISMATCH;
+    if (!mk_accel::combined_page_checksum(raw_bytes, raw_len, page_bytes, page_len, act_comb) ||
+        !mk_ct_eq(act_comb, exp_cs, MK_SHA256_BYTES)) {
+      return MK_ERR_DIGEST_MISMATCH;
+    }
+  } else if (m.content_hash.len > 0u || m.checksum.len > 0u) {
+    uint8_t exp_d[MK_SHA256_BYTES], act_d[MK_SHA256_BYTES];
+    if (!has_raw_sidecar) return MK_ERR_SECURITY;
+    if (m.content_hash.len > 0u) {
+      if (!decode_mk_str_hex32(m.content_hash, exp_d)) return MK_ERR_DIGEST_MISMATCH;
+      mk_accel::sha256(raw_bytes, raw_len, act_d);
+      if (!mk_ct_eq(act_d, exp_d, MK_SHA256_BYTES)) return MK_ERR_DIGEST_MISMATCH;
+    }
+    if (m.checksum.len > 0u) {
+      if (!decode_mk_str_hex32(m.checksum, exp_d)) return MK_ERR_DIGEST_MISMATCH;
+      if (!mk_accel::combined_page_checksum(raw_bytes, raw_len, page_bytes, page_len, act_d) ||
+          !mk_ct_eq(act_d, exp_d, MK_SHA256_BYTES)) {
+        return MK_ERR_DIGEST_MISMATCH;
+      }
+    }
+  }
+
+  if (policy->require_system_prompt_sha256 || policy->expected_system_prompt_sha256) {
+    uint8_t m_d[MK_SHA256_BYTES], e_d[MK_SHA256_BYTES];
+    if (!m.has_system_prompt_sha256 || !decode_mk_str_hex32(m.system_prompt_sha256, m_d)) return MK_ERR_SECURITY;
+    if (policy->expected_system_prompt_sha256 &&
+        (!decode_cstr_hex32_trimmed(policy->expected_system_prompt_sha256, e_d) ||
+         !mk_ct_eq(m_d, e_d, MK_SHA256_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+  }
+
+  if (policy->require_base_fingerprint || policy->expected_vo_basis_sha256) {
+    uint8_t m_d[MK_SHA256_BYTES], e_d[MK_SHA256_BYTES];
+    if (!m.has_base_fingerprint || !m.base_fingerprint.has_vo_basis_sha256 ||
+        !decode_mk_str_hex32(m.base_fingerprint.vo_basis_sha256, m_d)) {
+      return MK_ERR_SECURITY;
+    }
+    if (policy->expected_vo_basis_sha256 &&
+        (!decode_cstr_hex32_trimmed(policy->expected_vo_basis_sha256, e_d) ||
+         !mk_ct_eq(m_d, e_d, MK_SHA256_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+  }
+  if (policy->check_is_oscar_rv_folded) {
+    if (!m.has_base_fingerprint || !m.base_fingerprint.has_is_oscar_rv_folded ||
+        (m.base_fingerprint.is_oscar_rv_folded != 0u) != (policy->expected_is_oscar_rv_folded != 0)) {
+      return MK_ERR_SECURITY;
+    }
+  }
+
+  if (have_hyb_env) {
+    uint8_t m_d[MK_FINGERPRINT_BYTES];
+    if (m.has_n_pos && m.n_pos != hyb_env.n_pos) return MK_ERR_SECURITY;
+    if (m.has_tmax && m.tmax != hyb_env.tmax) return MK_ERR_SECURITY;
+    if (m.has_family) {
+      const char *exp_fam = (std::memcmp(hyb_env.magic, "MHSP", 4u) == 0) ? "qwen4" : "cascade";
+      if (!str_ct_eq_cstr(m.family, exp_fam)) return MK_ERR_SECURITY;
+    }
+    if (m.model_fingerprint.len > 0u &&
+        (!decode_mk_str_hex32(m.model_fingerprint, m_d) || !mk_ct_eq(hyb_env.model_fingerprint, m_d, MK_FINGERPRINT_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+    if (m.tokenizer_fingerprint.len > 0u &&
+        (!decode_mk_str_hex32(m.tokenizer_fingerprint, m_d) || !mk_ct_eq(hyb_env.tokenizer_fingerprint, m_d, MK_FINGERPRINT_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+    if (m.has_adapter_fingerprint && m.adapter_fingerprint.len > 0u &&
+        (!decode_mk_str_hex32(m.adapter_fingerprint, m_d) || !mk_ct_eq(hyb_env.adapter_fingerprint, m_d, MK_FINGERPRINT_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+    if (m.has_prefix_token_sha256 &&
+        (!decode_mk_str_hex32(m.prefix_token_sha256, m_d) || !mk_ct_eq(hyb_env.prefix_token_sha256, m_d, MK_FINGERPRINT_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+  }
+
+  if (policy->expected_model_fingerprint && !str_ct_eq_cstr(m.model_fingerprint, policy->expected_model_fingerprint)) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->expected_tokenizer_fingerprint && !str_ct_eq_cstr(m.tokenizer_fingerprint, policy->expected_tokenizer_fingerprint)) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->expected_adapter_fingerprint &&
+      (!m.has_adapter_fingerprint || !str_ct_eq_cstr(m.adapter_fingerprint, policy->expected_adapter_fingerprint))) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->expected_prefix_token_sha256) {
+    uint8_t m_d[MK_SHA256_BYTES], e_d[MK_SHA256_BYTES];
+    if (!m.has_prefix_token_sha256 || !decode_mk_str_hex32(m.prefix_token_sha256, m_d) ||
+        !decode_cstr_hex32_trimmed(policy->expected_prefix_token_sha256, e_d) ||
+        !mk_ct_eq(m_d, e_d, MK_SHA256_BYTES)) {
+      return MK_ERR_SECURITY;
+    }
+  }
+
+  if (policy->check_principal_scope &&
+      (m.principal_scope[0] != policy->expected_principal_scope[0] ||
+       m.principal_scope[1] != policy->expected_principal_scope[1])) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->check_min_policy_generation && m.policy_generation < policy->min_policy_generation) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->check_min_transaction_generation && m.transaction_generation < policy->min_transaction_generation) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->check_valid_ts &&
+      (policy->current_unix_ts < m.valid_from_ts ||
+       (m.valid_to_ts > 0 && policy->current_unix_ts > m.valid_to_ts))) {
+    return MK_ERR_SECURITY;
+  }
+
+  if (out_manifest) {
+    *out_manifest = m;
+    mg.keep = true;
+  }
+  return MK_OK;
+}
+
+} // namespace detail
 
 inline bool load_and_verify_bundle(const Policy &pol, const CudaMongrelKvPageSpec &sp, bool is_hybrid,
                                    const std::string &req_sys_sha, VerifiedBundle &out, std::string &err) {
   std::filesystem::path root;
   bool ok = false;
-  if (!read_confined_multi(pol.allowed_dirs, sp.path, MK_MAX_PAGE_BYTES, false, out.blob, root, ok, err)) return false;
-  uint8_t dig[MK_SHA256_BYTES];
-  mk_sha256(out.blob.data(), out.blob.size(), dig);
+  if (!read_confined_multi_owned(pol.allowed_dirs, sp.path, MK_MAX_PAGE_BYTES, false, out.blob, root, ok, err)) return false;
+
+  uint32_t blob_crc32 = 0u;
+  mk_accel::parallel_hash_and_crc32(out.blob.data(), out.blob.size(), sp.has_expected_crc32,
+                                    out.sha256_raw, blob_crc32);
   char hex[MK_SHA256_HEX_LEN + 1u];
-  mk_hex_encode(dig, MK_SHA256_BYTES, hex);
+  mk_accel::hex_encode(out.sha256_raw, MK_SHA256_BYTES, hex);
   out.sha256.assign(hex, MK_SHA256_HEX_LEN);
 
-  std::vector<uint8_t> mbytes, rbytes;
+  MkOwnedBuf mbytes, rbytes;
   bool has_m = false, has_r = false;
   std::filesystem::path dummy_root;
   const std::vector<std::filesystem::path> single{root};
   if (!sp.manifest_path.empty()) {
-    if (!read_confined_multi(pol.allowed_dirs, sp.manifest_path, kMaxManifestBytes, false, mbytes, dummy_root, has_m, err)) return false;
+    if (!read_confined_multi_owned(pol.allowed_dirs, sp.manifest_path, kMaxManifestBytes, false, mbytes, dummy_root, has_m, err)) return false;
   } else {
     std::filesystem::path alt(sp.path);
     alt.replace_extension(".manifest.json");
     for (const std::string &cand : {sp.path + ".manifest.json", alt.string()}) {
-      if (!read_confined_multi(single, cand, kMaxManifestBytes, true, mbytes, dummy_root, has_m, err)) return false;
+      if (!read_confined_multi_owned(single, cand, kMaxManifestBytes, true, mbytes, dummy_root, has_m, err)) return false;
       if (has_m) break;
     }
   }
   if (!sp.raw_path.empty()) {
-    if (!read_confined_multi(pol.allowed_dirs, sp.raw_path, MK_MAX_PAGE_BYTES, false, rbytes, dummy_root, has_r, err)) return false;
+    if (!read_confined_multi_owned(pol.allowed_dirs, sp.raw_path, MK_MAX_PAGE_BYTES, false, rbytes, dummy_root, has_r, err)) return false;
   } else if (has_m) {
     std::filesystem::path alt(sp.path);
     alt.replace_extension(".raw");
     for (const std::string &cand : {sp.path + ".raw", alt.string()}) {
-      if (!read_confined_multi(single, cand, MK_MAX_PAGE_BYTES, true, rbytes, dummy_root, has_r, err)) return false;
+      if (!read_confined_multi_owned(single, cand, MK_MAX_PAGE_BYTES, true, rbytes, dummy_root, has_r, err)) return false;
       if (has_r) break;
     }
   }
@@ -344,8 +656,13 @@ inline bool load_and_verify_bundle(const Policy &pol, const CudaMongrelKvPageSpe
   }
   bp.is_hybrid_page = is_hybrid ? 1 : 0;
 
-  const mk_status_t st = mk_verify_manifest_bundle(
+  if (out.has_manifest) {
+    mk_manifest_free(&out.manifest);
+    out.has_manifest = false;
+  }
+  const mk_status_t st = detail::verify_manifest_bundle_fast(
       out.blob.data(), out.blob.size(),
+      out.sha256_raw, sp.has_expected_crc32, blob_crc32,
       has_m ? mbytes.data() : nullptr, has_m ? mbytes.size() : 0u,
       has_r ? rbytes.data() : nullptr, has_r ? rbytes.size() : 0u,
       has_r ? 1 : 0, &bp, has_m ? &out.manifest : nullptr);
@@ -408,11 +725,9 @@ inline bool verify_salt(const std::string &tenant, uint32_t start_pos, const std
 
 inline bool narrow_bf16_vec(const float *src, size_t n, std::vector<uint16_t> &dst, std::string &err) {
   dst.resize(n);
-  for (size_t i = 0; i < n; ++i) {
-    if (mk_f32_to_bf16_finite(src[i], &dst[i]) != MK_OK) {
-      err = "invalid_mongrel_kv_page: non-finite value during BF16 narrowing";
-      return false;
-    }
+  if (!mk_accel::narrow_f32_to_bf16_into(src, n, dst.data())) {
+    err = "invalid_mongrel_kv_page: non-finite value during BF16 narrowing";
+    return false;
   }
   return true;
 }
@@ -497,20 +812,10 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     err = "unsupported_mongrel_kv_architecture: MHSP geometry disagrees with CUDA FN model";
     return false;
   }
-  if (n_pos > 0u) {
-    if (!pg.tok_hist || pg.tok_hist_len != n_pos) { err = "invalid_mongrel_kv_page: MHSP tok_hist mismatch"; return false; }
-    mk_sha256_ctx_t sc; mk_sha256_init(&sc);
-    for (size_t i = 0; i < pg.tok_hist_len; ++i) {
-      if (pg.tok_hist[i] < 0 || pg.tok_hist[i] >= t.vocab) { err = "invalid_mongrel_kv_page: tok_hist OOB"; return false; }
-      const uint32_t u = static_cast<uint32_t>(pg.tok_hist[i]);
-      const uint8_t le[4] = {uint8_t(u), uint8_t(u >> 8), uint8_t(u >> 16), uint8_t(u >> 24)};
-      mk_sha256_update(&sc, le, 4u);
-    }
-    uint8_t td[32]; mk_sha256_final(&sc, td);
-    if (!mk_ct_eq(td, pg.envelope.prefix_token_sha256, 32u)) {
-      err = "mongrel_kv_security_error: MHSP prefix_token_sha256 disagrees with tok_hist";
-      return false;
-    }
+  // mk_mhsp_decode() already validated tok_hist [0, vocab) bounds and SHA256(le32(tok_hist)) == prefix_token_sha256.
+  if (n_pos > 0u && (!pg.tok_hist || pg.tok_hist_len != n_pos)) {
+    err = "invalid_mongrel_kv_page: MHSP tok_hist mismatch";
+    return false;
   }
   std::string eff_sys = !req_sys_sha.empty()
                             ? req_sys_sha
@@ -647,95 +952,125 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     return false;
   }
 
-  for (size_t i = 0; i < pg.n_layer_rows; ++i) {
+  struct LayerWork {
+    size_t row_idx = 0u;
+    bool is_gdn = false;
+    size_t out_idx = 0u;
+  };
+  std::vector<LayerWork> work;
+  work.reserve(pg.n_layer_rows);
+  size_t n_qsa_staged = 0u, n_gdn_staged = 0u;
+  for (size_t i = 0u; i < pg.n_layer_rows; ++i) {
     const auto &l = pg.layers[i];
     if (l.row.layer_type == MK_MHSP_LAYER_TYPE_QSA || l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP) {
-      const bool is_mtp = l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP;
-      if (is_mtp && !t.has_mtp) continue;
-      StagedQsa sq;
-      sq.kvi = is_mtp ? (t.kc.size() - 1u) : static_cast<size_t>(qsa_idx[l.row.layer_id]);
-      const size_t n = size_t{n_pos} * t.att_kvh * t.att_d;
-      std::vector<float> kt(n), vt(n);
-      if (n > 0u) {
-        if (mk_hybrid_kv_dequantize(l.k_bytes, l.kv_bytes_len, h.kv_type, n_pos, h.n_kv_heads, h.head_dim, kt.data(), n) != MK_OK ||
-            mk_hybrid_kv_dequantize(l.v_bytes, l.kv_bytes_len, h.kv_type, n_pos, h.n_kv_heads, h.head_dim, vt.data(), n) != MK_OK) {
-          err = "invalid_mongrel_kv_page: MHSP K/V dequantize failed";
-          return false;
-        }
-      }
-      sq.kh.assign(need_pages * kv_page_elems, 0u);
-      sq.vh.assign(need_pages * kv_page_elems, 0u);
-      sq.idx.assign(need_pages * idx_page_elems, 0u);
-      sq.cbk.assign(need_pages * cbk_page_elems, 0u);
-      for (size_t pi = 0; pi < need_pages; ++pi) {
-        uint16_t *kh_page = sq.kh.data() + pi * kv_page_elems;
-        uint16_t *vh_page = sq.vh.data() + pi * kv_page_elems;
-        uint16_t *idx_page = sq.idx.data() + pi * idx_page_elems;
-        uint16_t *cbk_page = sq.cbk.data() + pi * cbk_page_elems;
-        const uint32_t base_pos = static_cast<uint32_t>(pi * page_toks);
-        for (int off = 0; off < t.page_tokens; ++off) {
-          const uint32_t pos = base_pos + static_cast<uint32_t>(off);
-          if (pos >= n_pos) break;
-          for (int kh = 0; kh < t.att_kvh; ++kh) {
-            std::vector<uint16_t> rk, rv;
-            if (!narrow_bf16_vec(kt.data() + (static_cast<size_t>(pos) * static_cast<size_t>(t.att_kvh) + static_cast<size_t>(kh)) * static_cast<size_t>(t.att_d), static_cast<size_t>(t.att_d), rk, err) ||
-                !narrow_bf16_vec(vt.data() + (static_cast<size_t>(pos) * static_cast<size_t>(t.att_kvh) + static_cast<size_t>(kh)) * static_cast<size_t>(t.att_d), static_cast<size_t>(t.att_d), rv, err)) return false;
-            const size_t dst_off = (static_cast<size_t>(kh) * page_toks + static_cast<size_t>(off)) * static_cast<size_t>(t.att_d);
-            std::memcpy(kh_page + dst_off, rk.data(), rk.size() * 2u);
-            std::memcpy(vh_page + dst_off, rv.data(), rv.size() * 2u);
-          }
-        }
-        if (l.indexer_ring && l.row.pool_stride > 0u) {
-          const uint32_t rem = n_pos % l.row.pool_stride;
-          const uint32_t tbase = n_pos - rem;
-          for (uint32_t m = 0; m < rem; ++m) {
-            const uint32_t pos = tbase + m;
-            if (pos < base_pos || pos >= base_pos + static_cast<uint32_t>(t.page_tokens)) continue;
-            const size_t rslot = pos & (MK_MHSP_INDEXER_RING_ENTRIES - 1u);
-            std::vector<uint16_t> ri;
-            if (!narrow_bf16_vec(l.indexer_ring + rslot * static_cast<size_t>(t.idx_d), static_cast<size_t>(t.idx_d), ri, err)) return false;
-            std::memcpy(idx_page + static_cast<size_t>(pos - base_pos) * static_cast<size_t>(t.idx_d), ri.data(), ri.size() * 2u);
-          }
-        }
-        if (l.indexer_pooled_keys && l.row.n_pool > 0u) {
-          const uint32_t gpp = static_cast<uint32_t>(t.page_tokens / t.qsa_ratio);
-          const uint32_t g0 = static_cast<uint32_t>(pi) * gpp;
-          for (uint32_t g = 0; g < gpp; ++g) {
-            const uint32_t gi = g0 + g;
-            if (gi >= l.row.n_pool) break;
-            std::vector<uint16_t> rc;
-            if (!narrow_bf16_vec(l.indexer_pooled_keys + static_cast<size_t>(gi) * static_cast<size_t>(t.idx_d), static_cast<size_t>(t.idx_d), rc, err)) return false;
-            std::memcpy(cbk_page + static_cast<size_t>(g) * static_cast<size_t>(t.idx_d), rc.data(), rc.size() * 2u);
-          }
-        }
-      }
-      staged_qsa.push_back(std::move(sq));
+      if (l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP && !t.has_mtp) continue;
+      work.push_back({i, false, n_qsa_staged++});
     } else if (l.row.layer_type == MK_MHSP_LAYER_TYPE_GDN) {
-      StagedGdn sg;
-      sg.gi = static_cast<size_t>(gdn_idx[l.row.layer_id]);
-      if (l.gdn_state) {
-        // Canonical MHSP stores GDN state in [NV, DV, DK]; CUDA FN kernels.cu / gdn_chunk.cu store [NS, NV, DK, DV].
-        const size_t nv = static_cast<size_t>(t.gdn_nv);
-        const size_t dk = static_cast<size_t>(t.gdn_dk);
-        const size_t dv = static_cast<size_t>(t.gdn_dv);
-        sg.state.resize(gdn_s_elems);
-        for (size_t h_i = 0; h_i < nv; ++h_i) {
-          for (size_t v_i = 0; v_i < dv; ++v_i) {
-            for (size_t k_i = 0; k_i < dk; ++k_i) {
-              const float val = l.gdn_state[(h_i * dv + v_i) * dk + k_i];
-              if (!std::isfinite(val)) { err = "invalid_mongrel_kv_page: non-finite GDN state"; return false; }
-              sg.state[(h_i * dk + k_i) * dv + v_i] = val;
+      work.push_back({i, true, n_gdn_staged++});
+    }
+  }
+  staged_qsa.resize(n_qsa_staged);
+  staged_gdn.resize(n_gdn_staged);
+
+  const size_t total_kv_elems = static_cast<size_t>(n_pos) * static_cast<size_t>(t.att_kvh) * static_cast<size_t>(t.att_d);
+  const size_t att_kvh_sz = static_cast<size_t>(t.att_kvh);
+  const size_t att_d_sz = static_cast<size_t>(t.att_d);
+  const size_t idx_d_sz = static_cast<size_t>(t.idx_d);
+
+  // Parallel direct wire -> BF16 QSA scatter & cache-blocked GDN transpose (zero full-layer FP32 buffers or per-token allocs).
+  if (!mk_accel::parallel_for(work.size(), 16u, [&](size_t wi, std::string &lerr) -> bool {
+        const auto &w = work[wi];
+        const auto &l = pg.layers[w.row_idx];
+        if (!w.is_gdn) {
+          const bool is_mtp = l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP;
+          auto &sq = staged_qsa[w.out_idx];
+          sq.kvi = is_mtp ? (t.kc.size() - 1u) : static_cast<size_t>(qsa_idx[l.row.layer_id]);
+          sq.kh.assign(need_pages * kv_page_elems, 0u);
+          sq.vh.assign(need_pages * kv_page_elems, 0u);
+          sq.idx.assign(need_pages * idx_page_elems, 0u);
+          sq.cbk.assign(need_pages * cbk_page_elems, 0u);
+
+          for (size_t pi = 0u; pi < need_pages; ++pi) {
+            uint16_t *kh_page = sq.kh.data() + pi * kv_page_elems;
+            uint16_t *vh_page = sq.vh.data() + pi * kv_page_elems;
+            uint16_t *idx_page = sq.idx.data() + pi * idx_page_elems;
+            uint16_t *cbk_page = sq.cbk.data() + pi * cbk_page_elems;
+            const uint32_t base_pos = static_cast<uint32_t>(pi * page_toks);
+            if (total_kv_elems > 0u) {
+              for (int off = 0; off < t.page_tokens; ++off) {
+                const uint32_t pos = base_pos + static_cast<uint32_t>(off);
+                if (pos >= n_pos) break;
+                for (size_t kh = 0u; kh < att_kvh_sz; ++kh) {
+                  const size_t elem_off = (static_cast<size_t>(pos) * att_kvh_sz + kh) * att_d_sz;
+                  const size_t dst_off = (kh * page_toks + static_cast<size_t>(off)) * att_d_sz;
+                  if (mk_accel::hybrid_kv_dequant_range_to_bf16(
+                          l.k_bytes, l.kv_bytes_len, h.kv_type, total_kv_elems, elem_off, att_d_sz,
+                          kh_page + dst_off) != mk_accel::kWireOk ||
+                      mk_accel::hybrid_kv_dequant_range_to_bf16(
+                          l.v_bytes, l.kv_bytes_len, h.kv_type, total_kv_elems, elem_off, att_d_sz,
+                          vh_page + dst_off) != mk_accel::kWireOk) {
+                    lerr = "invalid_mongrel_kv_page: MHSP K/V direct BF16 dequantize failed";
+                    return false;
+                  }
+                }
+              }
+            }
+            if (l.indexer_ring && l.row.pool_stride > 0u) {
+              const uint32_t rem = n_pos % l.row.pool_stride;
+              const uint32_t tbase = n_pos - rem;
+              for (uint32_t m = 0u; m < rem; ++m) {
+                const uint32_t pos = tbase + m;
+                if (pos < base_pos || pos >= base_pos + static_cast<uint32_t>(t.page_tokens)) continue;
+                const size_t rslot = pos & (MK_MHSP_INDEXER_RING_ENTRIES - 1u);
+                if (!mk_accel::narrow_f32_to_bf16_into(
+                        l.indexer_ring + rslot * idx_d_sz, idx_d_sz,
+                        idx_page + static_cast<size_t>(pos - base_pos) * idx_d_sz)) {
+                  lerr = "invalid_mongrel_kv_page: non-finite value during BF16 narrowing";
+                  return false;
+                }
+              }
+            }
+            if (l.indexer_pooled_keys && l.row.n_pool > 0u) {
+              const uint32_t gpp = static_cast<uint32_t>(t.page_tokens / t.qsa_ratio);
+              const uint32_t g0 = static_cast<uint32_t>(pi) * gpp;
+              if (g0 < l.row.n_pool) {
+                const uint32_t g_cnt = std::min(gpp, l.row.n_pool - g0);
+                if (!mk_accel::narrow_f32_to_bf16_into(
+                        l.indexer_pooled_keys + static_cast<size_t>(g0) * idx_d_sz,
+                        static_cast<size_t>(g_cnt) * idx_d_sz, cbk_page)) {
+                  lerr = "invalid_mongrel_kv_page: non-finite value during BF16 narrowing";
+                  return false;
+                }
+              }
             }
           }
+          return true;
         }
-        sg.has_state = true;
-      }
-      if (l.gdn_conv_state) {
-        if (!narrow_bf16_vec(l.gdn_conv_state, l.gdn_conv_len, sg.conv, err)) return false;
-        sg.has_conv = true;
-      }
-      staged_gdn.push_back(std::move(sg));
-    }
+
+        auto &sg = staged_gdn[w.out_idx];
+        sg.gi = static_cast<size_t>(gdn_idx[l.row.layer_id]);
+        if (l.gdn_state) {
+          // Canonical MHSP stores GDN state in [NV, DV, DK]; CUDA FN kernels.cu / gdn_chunk.cu store [NS, NV, DK, DV].
+          sg.state.resize(gdn_s_elems);
+          if (!mk_accel::transpose_gdn_nv_dv_dk_to_nv_dk_dv(
+                  l.gdn_state, sg.state.data(),
+                  static_cast<size_t>(t.gdn_nv), static_cast<size_t>(t.gdn_dv), static_cast<size_t>(t.gdn_dk))) {
+            lerr = "invalid_mongrel_kv_page: non-finite GDN state";
+            return false;
+          }
+          sg.has_state = true;
+        }
+        if (l.gdn_conv_state) {
+          sg.conv.resize(l.gdn_conv_len);
+          if (!mk_accel::narrow_f32_to_bf16_into(l.gdn_conv_state, l.gdn_conv_len, sg.conv.data())) {
+            lerr = "invalid_mongrel_kv_page: non-finite value during BF16 narrowing";
+            return false;
+          }
+          sg.has_conv = true;
+        }
+        return true;
+      }, err)) {
+    return false;
   }
 
   std::vector<uint16_t> ple_buf;
@@ -743,10 +1078,11 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     const size_t ple_elems = static_cast<size_t>(t.ple_hist) * hcw;
     ple_buf.assign(ple_elems, 0u);
     if (pg.ple_conv && pg.ple_conv_len > 0u) {
-      std::vector<uint16_t> pc;
-      if (!narrow_bf16_vec(pg.ple_conv, pg.ple_conv_len, pc, err)) return false;
-      if (pc.size() != ple_elems) { err = "invalid_mongrel_kv_page: ple_conv size disagrees with PLE_HIST * HCW"; return false; }
-      std::memcpy(ple_buf.data(), pc.data(), pc.size() * 2u);
+      if (pg.ple_conv_len != ple_elems) { err = "invalid_mongrel_kv_page: ple_conv size disagrees with PLE_HIST * HCW"; return false; }
+      if (!mk_accel::narrow_f32_to_bf16_into(pg.ple_conv, pg.ple_conv_len, ple_buf.data())) {
+        err = "invalid_mongrel_kv_page: non-finite value during BF16 narrowing";
+        return false;
+      }
     }
   }
   std::vector<uint16_t> staged_mtp_h;
@@ -754,21 +1090,27 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     if (!narrow_bf16_vec(pg.last_h_nextn, hcw, staged_mtp_h, err)) return false;
   }
 
-  // Phase 2: all validation and BF16 narrowing succeeded — upload staged tensors to GPU.
+  // Phase 2: all validation and BF16 narrowing succeeded — upload staged tensors to GPU using coalesced page runs.
   for (const auto &sq : staged_qsa) {
-    for (size_t pi = 0; pi < need_pages; ++pi) {
-      const size_t dp = static_cast<size_t>(pages[pi]);
-      if (cudaMemcpyAsync(static_cast<uint8_t *>(t.kc[sq.kvi]) + dp * kv_page_elems * 2u,
-                          sq.kh.data() + pi * kv_page_elems, kv_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
-          cudaMemcpyAsync(static_cast<uint8_t *>(t.vc[sq.kvi]) + dp * kv_page_elems * 2u,
-                          sq.vh.data() + pi * kv_page_elems, kv_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
-          cudaMemcpyAsync(static_cast<uint8_t *>(t.idxk[sq.kvi]) + dp * idx_page_elems * 2u,
-                          sq.idx.data() + pi * idx_page_elems, idx_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
-          cudaMemcpyAsync(static_cast<uint8_t *>(t.cbk[sq.kvi]) + dp * cbk_page_elems * 2u,
-                          sq.cbk.data() + pi * cbk_page_elems, cbk_page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
-        err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading MHSP QSA page";
-        return false;
-      }
+    if (!mk_accel::coalesce_contiguous_page_runs(pages, need_pages, [&](size_t l0, size_t p0, size_t run) -> bool {
+          if (cudaMemcpyAsync(static_cast<uint8_t *>(t.kc[sq.kvi]) + p0 * kv_page_elems * 2u,
+                              sq.kh.data() + l0 * kv_page_elems, run * kv_page_elems * 2u,
+                              cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
+              cudaMemcpyAsync(static_cast<uint8_t *>(t.vc[sq.kvi]) + p0 * kv_page_elems * 2u,
+                              sq.vh.data() + l0 * kv_page_elems, run * kv_page_elems * 2u,
+                              cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
+              cudaMemcpyAsync(static_cast<uint8_t *>(t.idxk[sq.kvi]) + p0 * idx_page_elems * 2u,
+                              sq.idx.data() + l0 * idx_page_elems, run * idx_page_elems * 2u,
+                              cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
+              cudaMemcpyAsync(static_cast<uint8_t *>(t.cbk[sq.kvi]) + p0 * cbk_page_elems * 2u,
+                              sq.cbk.data() + l0 * cbk_page_elems, run * cbk_page_elems * 2u,
+                              cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
+            err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading MHSP QSA page";
+            return false;
+          }
+          return true;
+        })) {
+      return false;
     }
   }
   for (const auto &sg : staged_gdn) {
@@ -799,15 +1141,21 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
   // Zero unused MTP KV pages if model has MTP enabled but page did not provide an MTP layer.
   if (t.has_mtp && !seen_mtp) {
     const size_t mtp_i = t.kc.size() - 1u;
-    for (size_t pi = 0; pi < need_pages; ++pi) {
-      const size_t dp = static_cast<size_t>(pages[pi]);
-      if (cudaMemsetAsync(static_cast<uint8_t *>(t.kc[mtp_i]) + dp * kv_page_elems * 2u, 0, kv_page_elems * 2u, t.st) != cudaSuccess ||
-          cudaMemsetAsync(static_cast<uint8_t *>(t.vc[mtp_i]) + dp * kv_page_elems * 2u, 0, kv_page_elems * 2u, t.st) != cudaSuccess ||
-          cudaMemsetAsync(static_cast<uint8_t *>(t.idxk[mtp_i]) + dp * idx_page_elems * 2u, 0, idx_page_elems * 2u, t.st) != cudaSuccess ||
-          cudaMemsetAsync(static_cast<uint8_t *>(t.cbk[mtp_i]) + dp * cbk_page_elems * 2u, 0, cbk_page_elems * 2u, t.st) != cudaSuccess) {
-        err = "mongrel_kv_io_error: cudaMemsetAsync failed clearing unused MTP KV pages";
-        return false;
-      }
+    if (!mk_accel::coalesce_contiguous_page_runs(pages, need_pages, [&](size_t, size_t p0, size_t run) -> bool {
+          if (cudaMemsetAsync(static_cast<uint8_t *>(t.kc[mtp_i]) + p0 * kv_page_elems * 2u, 0,
+                              run * kv_page_elems * 2u, t.st) != cudaSuccess ||
+              cudaMemsetAsync(static_cast<uint8_t *>(t.vc[mtp_i]) + p0 * kv_page_elems * 2u, 0,
+                              run * kv_page_elems * 2u, t.st) != cudaSuccess ||
+              cudaMemsetAsync(static_cast<uint8_t *>(t.idxk[mtp_i]) + p0 * idx_page_elems * 2u, 0,
+                              run * idx_page_elems * 2u, t.st) != cudaSuccess ||
+              cudaMemsetAsync(static_cast<uint8_t *>(t.cbk[mtp_i]) + p0 * cbk_page_elems * 2u, 0,
+                              run * cbk_page_elems * 2u, t.st) != cudaSuccess) {
+            err = "mongrel_kv_io_error: cudaMemsetAsync failed clearing unused MTP KV pages";
+            return false;
+          }
+          return true;
+        })) {
+      return false;
     }
   }
 
@@ -967,72 +1315,76 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
   const size_t rowb_swa = kvc * 2u;
   const size_t ring_app_swa = (static_cast<size_t>(t.max_slots) * static_cast<size_t>(t.ring_cap) + static_cast<size_t>(t.max_rows)) * rowb_swa;
 
-  // Phase 1: dequantize and narrow ALL layers on host BEFORE mutating any GPU buffers (100% atomic on error).
+  // Phase 1: direct wire -> BF16 parallel staging on host BEFORE mutating any GPU buffers (zero FP32 staging; 100% atomic).
   struct StagedGlLayer {
     uint16_t lid = 0u;
     bool is_swa = false;
+    bool active = false;
     std::vector<uint16_t> k, v;
   };
-  std::vector<StagedGlLayer> staged_layers;
-  staged_layers.reserve(common_lids.size());
-  for (uint16_t lid : common_lids) {
-    StagedGlLayer sl;
-    sl.lid = lid;
-    sl.is_swa = t.sidx[lid] >= 0;
-    if (sl.is_swa) {
-      if (!t.ringk || !t.ringv) continue;
-      sl.k.assign(static_cast<size_t>(t.ring_cap) * kvc, 0u);
-      sl.v.assign(static_cast<size_t>(t.ring_cap) * kvc, 0u);
-      uint32_t wpos = start_pos;
-      for (size_t pi = 0; pi < parsed.size(); ++pi) {
-        const auto &pg = parsed[pi];
-        size_t li = 0u;
-        while (li < pg.n_layers && pg.layers[li].layer_id != lid) ++li;
-        const size_t n = size_t{pg.n_tokens} * kvc;
-        std::vector<float> kt(n), vt(n);
-        if (mk_mkkv_dequantize_layer(&pg, li, kt.data(), vt.data(), n) != MK_OK) {
-          err = "invalid_mongrel_kv_page: MKKV SWA dequantize failed";
-          return false;
+  std::vector<StagedGlLayer> staged_layers(common_lids.size());
+  if (!mk_accel::parallel_for(common_lids.size(), 16u, [&](size_t idx, std::string &lerr) -> bool {
+        const uint16_t lid = common_lids[idx];
+        auto &sl = staged_layers[idx];
+        sl.lid = lid;
+        sl.is_swa = t.sidx[lid] >= 0;
+        if (sl.is_swa) {
+          if (!t.ringk || !t.ringv) return true;
+          sl.active = true;
+          sl.k.assign(static_cast<size_t>(t.ring_cap) * kvc, 0u);
+          sl.v.assign(static_cast<size_t>(t.ring_cap) * kvc, 0u);
+          uint32_t wpos = start_pos;
+          for (size_t pi = 0u; pi < parsed.size(); ++pi) {
+            const auto &pg = parsed[pi];
+            size_t li = 0u;
+            while (li < pg.n_layers && pg.layers[li].layer_id != lid) ++li;
+            const auto &lv = pg.layers[li];
+            const size_t total_el = static_cast<size_t>(pg.n_tokens) * kvc;
+            for (uint32_t tt = 0u; tt < pg.n_tokens; ++tt) {
+              const size_t rslot = static_cast<size_t>((wpos + tt) % static_cast<uint32_t>(t.ring_cap));
+              const size_t elem_off = static_cast<size_t>(tt) * kvc;
+              if (mk_accel::mkkv_dequant_range_to_bf16(
+                      lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len,
+                      static_cast<int>(lv.quant), total_el, elem_off, kvc, sl.k.data() + rslot * kvc) != mk_accel::kWireOk ||
+                  mk_accel::mkkv_dequant_range_to_bf16(
+                      lv.v_data, lv.v_data_len, lv.v_scales_f16, lv.v_scales_len,
+                      static_cast<int>(lv.quant), total_el, elem_off, kvc, sl.v.data() + rslot * kvc) != mk_accel::kWireOk) {
+                lerr = "invalid_mongrel_kv_page: MKKV SWA direct BF16 dequantize failed";
+                return false;
+              }
+            }
+            wpos += pg.n_tokens;
+          }
+        } else {
+          sl.active = true;
+          sl.k.assign(need_pages * page_elems, 0u);
+          sl.v.assign(need_pages * page_elems, 0u);
+          uint32_t wpos = start_pos;
+          for (size_t pi = 0u; pi < parsed.size(); ++pi) {
+            const auto &pg = parsed[pi];
+            size_t li = 0u;
+            while (li < pg.n_layers && pg.layers[li].layer_id != lid) ++li;
+            const auto &lv = pg.layers[li];
+            const size_t n = static_cast<size_t>(pg.n_tokens) * kvc;
+            if (mk_accel::mkkv_dequant_range_to_bf16(
+                    lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len,
+                    static_cast<int>(lv.quant), n, 0u, n, sl.k.data() + static_cast<size_t>(wpos) * kvc) != mk_accel::kWireOk ||
+                mk_accel::mkkv_dequant_range_to_bf16(
+                    lv.v_data, lv.v_data_len, lv.v_scales_f16, lv.v_scales_len,
+                    static_cast<int>(lv.quant), n, 0u, n, sl.v.data() + static_cast<size_t>(wpos) * kvc) != mk_accel::kWireOk) {
+              lerr = "invalid_mongrel_kv_page: MKKV direct BF16 dequantize failed";
+              return false;
+            }
+            wpos += pg.n_tokens;
+          }
         }
-        std::vector<uint16_t> kb, vb;
-        if (!narrow_bf16_vec(kt.data(), n, kb, err) || !narrow_bf16_vec(vt.data(), n, vb, err)) return false;
-        for (uint32_t tt = 0; tt < pg.n_tokens; ++tt) {
-          const size_t rslot = static_cast<size_t>((wpos + tt) % static_cast<uint32_t>(t.ring_cap));
-          std::memcpy(sl.k.data() + rslot * kvc, kb.data() + size_t{tt} * kvc, rowb_swa);
-          std::memcpy(sl.v.data() + rslot * kvc, vb.data() + size_t{tt} * kvc, rowb_swa);
-        }
-        wpos += pg.n_tokens;
-      }
-    } else {
-      sl.k.assign(need_pages * page_elems, 0u);
-      sl.v.assign(need_pages * page_elems, 0u);
-      uint32_t wpos = start_pos;
-      for (size_t pi = 0; pi < parsed.size(); ++pi) {
-        const auto &pg = parsed[pi];
-        size_t li = 0u;
-        while (li < pg.n_layers && pg.layers[li].layer_id != lid) ++li;
-        const size_t n = size_t{pg.n_tokens} * kvc;
-        std::vector<float> kt(n), vt(n);
-        if (mk_mkkv_dequantize_layer(&pg, li, kt.data(), vt.data(), n) != MK_OK) {
-          err = "invalid_mongrel_kv_page: MKKV dequantize failed";
-          return false;
-        }
-        std::vector<uint16_t> kb, vb;
-        if (!narrow_bf16_vec(kt.data(), n, kb, err) || !narrow_bf16_vec(vt.data(), n, vb, err)) return false;
-        for (uint32_t tt = 0; tt < pg.n_tokens; ++tt) {
-          const uint32_t pos = wpos + tt;
-          const size_t dst_off = size_t{pos} * kvc;
-          std::memcpy(sl.k.data() + dst_off, kb.data() + size_t{tt} * kvc, kvc * 2u);
-          std::memcpy(sl.v.data() + dst_off, vb.data() + size_t{tt} * kvc, kvc * 2u);
-        }
-        wpos += pg.n_tokens;
-      }
-    }
-    staged_layers.push_back(std::move(sl));
+        return true;
+      }, err)) {
+    return false;
   }
 
-  // Phase 2: zero sliding-window rings for this slot and upload all staged layers.
-  if (t.ringk && t.ringv) {
+  // Phase 2: zero unpopulated SWA rings for this slot (full-layer uploads overwrite all SWA rings directly) and upload coalesced runs.
+  if (t.ringk && t.ringv && page_swa_cnt == 0u) {
     const size_t slot_off = static_cast<size_t>(slot) * static_cast<size_t>(t.ring_cap) * rowb_swa;
     const size_t slot_bytes = static_cast<size_t>(t.ring_cap) * rowb_swa;
     for (int l = 0; l < t.n_layers; ++l) {
@@ -1046,6 +1398,7 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
     }
   }
   for (const auto &sl : staged_layers) {
+    if (!sl.active) continue;
     if (sl.is_swa) {
       const size_t loff = static_cast<size_t>(t.sidx[sl.lid]) * ring_app_swa +
                           static_cast<size_t>(slot) * static_cast<size_t>(t.ring_cap) * rowb_swa;
@@ -1055,15 +1408,17 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
         return false;
       }
     } else {
-      for (size_t pg_i = 0; pg_i < need_pages; ++pg_i) {
-        const size_t dp = static_cast<size_t>(pages[pg_i]);
-        if (cudaMemcpyAsync(t.kc[sl.lid] + dp * page_elems * 2u, sl.k.data() + pg_i * page_elems,
-                            page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
-            cudaMemcpyAsync(t.vc[sl.lid] + dp * page_elems * 2u, sl.v.data() + pg_i * page_elems,
-                            page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
-          err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading Glimmer global KV page";
-          return false;
-        }
+      if (!mk_accel::coalesce_contiguous_page_runs(pages, need_pages, [&](size_t l0, size_t p0, size_t run) -> bool {
+            if (cudaMemcpyAsync(t.kc[sl.lid] + p0 * page_elems * 2u, sl.k.data() + l0 * page_elems,
+                                run * page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess ||
+                cudaMemcpyAsync(t.vc[sl.lid] + p0 * page_elems * 2u, sl.v.data() + l0 * page_elems,
+                                run * page_elems * 2u, cudaMemcpyHostToDevice, t.st) != cudaSuccess) {
+              err = "mongrel_kv_io_error: cudaMemcpyAsync failed uploading Glimmer global KV page";
+              return false;
+            }
+            return true;
+          })) {
+        return false;
       }
     }
   }

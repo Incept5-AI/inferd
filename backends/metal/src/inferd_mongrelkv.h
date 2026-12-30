@@ -16,6 +16,7 @@
 #include "core/config.h"
 #include "core/json.h"
 #include "core/model.h"
+#include "core/mongrelkv_accel.h"
 
 #include <algorithm>
 #include <array>
@@ -110,11 +111,7 @@ inline ErrorKind map_mk_status(mk_status_t st) noexcept {
 }
 
 inline std::string sha256_hex(const uint8_t *data, size_t len) {
-  uint8_t dig[MK_SHA256_BYTES];
-  mk_sha256(data, len, dig);
-  char hex[MK_SHA256_HEX_LEN + 1u];
-  mk_hex_encode(dig, MK_SHA256_BYTES, hex);
-  return std::string(hex, MK_SHA256_HEX_LEN);
+  return mk_accel::sha256_hex(data, len);
 }
 
 inline void require_hex64(std::string_view s, std::string_view label) {
@@ -1026,21 +1023,58 @@ inline std::vector<int64_t> trailing_ple_token_history(
 }
 
 inline std::vector<uint16_t> narrow_f32_checked(const float *vals, size_t n, bool to_fp16) {
-  std::vector<uint16_t> out;
-  out.reserve(n);
+  std::vector<uint16_t> out(n);
+  if (!to_fp16) {
+    if (!mk_accel::narrow_f32_to_bf16_into(vals, n, out.data())) {
+      throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+    }
+    return out;
+  }
   for (size_t i = 0; i < n; ++i) {
     uint16_t bits = 0u;
-    const mk_status_t st = to_fp16 ? mk_f32_to_f16_finite(vals[i], &bits) : mk_f32_to_bf16_finite(vals[i], &bits);
+    const mk_status_t st = mk_f32_to_f16_finite(vals[i], &bits);
     if (st != MK_OK) throw_mk(st, "non-finite or overflowing activation narrowing");
-    out.push_back(bits);
+    out[i] = bits;
   }
   return out;
 }
 
 namespace detail {
 
+// Zero-copy RAII owner for buffers returned by mk_read_file_confined() (avoids up-to-256 MiB deep copies).
+struct MkOwnedBuf final {
+  uint8_t *ptr = nullptr;
+  size_t len = 0u;
+  MkOwnedBuf() = default;
+  MkOwnedBuf(uint8_t *p, size_t n) noexcept : ptr(p), len(n) {}
+  ~MkOwnedBuf() { reset(); }
+  MkOwnedBuf(const MkOwnedBuf &) = delete;
+  MkOwnedBuf &operator=(const MkOwnedBuf &) = delete;
+  MkOwnedBuf(MkOwnedBuf &&o) noexcept : ptr(o.ptr), len(o.len) { o.ptr = nullptr; o.len = 0u; }
+  MkOwnedBuf &operator=(MkOwnedBuf &&o) noexcept {
+    if (this != &o) {
+      reset();
+      ptr = o.ptr;
+      len = o.len;
+      o.ptr = nullptr;
+      o.len = 0u;
+    }
+    return *this;
+  }
+  void reset() noexcept {
+    if (ptr) {
+      mk_free(ptr);
+      ptr = nullptr;
+    }
+    len = 0u;
+  }
+  const uint8_t *data() const noexcept { return ptr; }
+  size_t size() const noexcept { return len; }
+  bool empty() const noexcept { return len == 0u; }
+};
+
 struct ConfinedRead final {
-  std::vector<uint8_t> bytes;
+  MkOwnedBuf bytes;
   std::filesystem::path root;
   std::string rel;
 };
@@ -1065,10 +1099,9 @@ inline ConfinedRead read_confined_multi(
     const mk_status_t st = mk_read_file_confined(canon.string().c_str(), rel.c_str(), max_bytes, &raw, &len);
     if (st == MK_OK) {
       ConfinedRead r;
-      r.bytes.assign(raw, raw + len);
+      r.bytes = MkOwnedBuf(raw, len);
       r.root = canon;
       r.rel = rel;
-      mk_free(raw);
       if (found) *found = true;
       return r;
     }
@@ -1083,23 +1116,34 @@ inline ConfinedRead read_confined_multi(
 }
 
 struct Bundle final {
-  std::vector<uint8_t> blob;
+  MkOwnedBuf blob;
   std::string blob_sha256;
-  std::optional<std::vector<uint8_t>> manifest_bytes;
-  std::optional<std::vector<uint8_t>> raw_sidecar;
+  uint8_t blob_sha256_raw[MK_SHA256_BYTES] = {};
+  bool has_blob_crc32 = false;
+  uint32_t blob_crc32 = 0u;
+  bool has_manifest_bytes = false;
+  MkOwnedBuf manifest_bytes;
+  bool has_raw_sidecar = false;
+  MkOwnedBuf raw_sidecar;
   ManifestGuard manifest;
 };
 
 inline Bundle load_bundle(const Policy &policy, const PageSpec &spec) {
   auto page = read_confined_multi(policy.allowed_dirs, spec.path, MK_MAX_PAGE_BYTES, false);
   Bundle b;
-  b.blob_sha256 = sha256_hex(page.bytes.data(), page.bytes.size());
   b.blob = std::move(page.bytes);
+  b.has_blob_crc32 = spec.expected_crc32.has_value();
+  mk_accel::parallel_hash_and_crc32(b.blob.data(), b.blob.size(), b.has_blob_crc32,
+                                    b.blob_sha256_raw, b.blob_crc32);
+  char hex[MK_SHA256_HEX_LEN + 1u];
+  mk_accel::hex_encode(b.blob_sha256_raw, MK_SHA256_BYTES, hex);
+  b.blob_sha256.assign(hex, MK_SHA256_HEX_LEN);
   const std::vector<std::filesystem::path> single{page.root};
 
   if (spec.manifest_path) {
     auto m = read_confined_multi(policy.allowed_dirs, *spec.manifest_path, kMaxManifestBytes, false);
     b.manifest_bytes = std::move(m.bytes);
+    b.has_manifest_bytes = true;
   } else {
     const std::string c1 = page.rel + ".manifest.json";
     std::filesystem::path alt(page.rel);
@@ -1109,6 +1153,7 @@ inline Bundle load_bundle(const Policy &policy, const PageSpec &spec) {
       auto m = read_confined_multi(single, cand, kMaxManifestBytes, true, &ok);
       if (ok) {
         b.manifest_bytes = std::move(m.bytes);
+        b.has_manifest_bytes = true;
         break;
       }
     }
@@ -1116,7 +1161,8 @@ inline Bundle load_bundle(const Policy &policy, const PageSpec &spec) {
   if (spec.raw_path) {
     auto r = read_confined_multi(policy.allowed_dirs, *spec.raw_path, MK_MAX_PAGE_BYTES, false);
     b.raw_sidecar = std::move(r.bytes);
-  } else if (b.manifest_bytes) {
+    b.has_raw_sidecar = true;
+  } else if (b.has_manifest_bytes) {
     const std::string r1 = page.rel + ".raw";
     std::filesystem::path alt(page.rel);
     alt.replace_extension(".raw");
@@ -1125,6 +1171,7 @@ inline Bundle load_bundle(const Policy &policy, const PageSpec &spec) {
       auto r = read_confined_multi(single, cand, MK_MAX_PAGE_BYTES, true, &ok);
       if (ok) {
         b.raw_sidecar = std::move(r.bytes);
+        b.has_raw_sidecar = true;
         break;
       }
     }
@@ -1137,8 +1184,257 @@ inline std::optional<std::string> mk_str_opt(const mk_str_t &s) {
   return std::string(s.ptr, s.len);
 }
 
-// Delegates 100% of manifest parsing, canonical HMAC signing, .raw binding, system_prompt_sha256,
-// and base_fingerprint checks to canonical <mongrelkv.h> mk_verify_manifest_bundle.
+inline bool decode_mk_str_hex32(const mk_str_t &s, uint8_t out[MK_SHA256_BYTES]) noexcept {
+  if (!s.ptr) return false;
+  size_t lo = 0u, hi = s.len;
+  while (lo < hi && (s.ptr[lo] == ' ' || s.ptr[lo] == '\t' || s.ptr[lo] == '\r' || s.ptr[lo] == '\n')) ++lo;
+  while (hi > lo && (s.ptr[hi - 1u] == ' ' || s.ptr[hi - 1u] == '\t' || s.ptr[hi - 1u] == '\r' || s.ptr[hi - 1u] == '\n')) --hi;
+  if (hi - lo != MK_SHA256_HEX_LEN) return false;
+  char buf[MK_SHA256_HEX_LEN + 1u];
+  std::memcpy(buf, s.ptr + lo, MK_SHA256_HEX_LEN);
+  buf[MK_SHA256_HEX_LEN] = '\0';
+  return mk_hex_decode_32(buf, out) == MK_OK;
+}
+
+inline bool decode_cstr_hex32_trimmed(const char *s, uint8_t out[MK_SHA256_BYTES]) noexcept {
+  if (!s) return false;
+  mk_str_t tmp{const_cast<char *>(s), std::strlen(s)};
+  return decode_mk_str_hex32(tmp, out);
+}
+
+inline bool str_ct_eq_cstr(const mk_str_t &s, const char *lit) noexcept {
+  if (!s.ptr || !lit) return false;
+  const size_t n = std::strlen(lit);
+  return s.len == n && mk_ct_eq(s.ptr, lit, n) != 0;
+}
+
+inline mk_status_t wire_err_to_mk(int w) noexcept {
+  switch (w) {
+  case mk_accel::kWireOk: return MK_OK;
+  case mk_accel::kWireNonFinite: return MK_ERR_NON_FINITE;
+  case mk_accel::kWireBadQuant: return MK_ERR_BAD_QUANT;
+  default: return MK_ERR_BAD_HEADER;
+  }
+}
+
+// Hardware-accelerated 1:1 equivalent of v1.0.0 mk_verify_manifest_bundle() that reuses single-pass
+// SHA-256 / CRC32 and delegates JSON schema parsing & canonical HMAC signing directly to <mongrelkv.h>.
+inline mk_status_t verify_manifest_bundle_fast(
+    const uint8_t *page_bytes, size_t page_len,
+    const uint8_t page_sha256[MK_SHA256_BYTES],
+    bool have_page_crc32, uint32_t page_crc32,
+    const uint8_t *manifest_json, size_t manifest_len,
+    const uint8_t *raw_bytes, size_t raw_len, int has_raw_sidecar,
+    const mk_bundle_policy_t *policy, mk_manifest_t *out_manifest) {
+  if (out_manifest) std::memset(out_manifest, 0, sizeof(*out_manifest));
+  if (!page_bytes || !policy) return MK_ERR_INVALID_ARG;
+  if (has_raw_sidecar && !raw_bytes && raw_len > 0u) return MK_ERR_INVALID_ARG;
+
+  if (policy->check_crc32) {
+    const uint32_t act_crc = have_page_crc32 ? page_crc32 : mk_accel::crc32(page_bytes, page_len);
+    if (act_crc != policy->expected_crc32) return MK_ERR_CRC_MISMATCH;
+  }
+  if (policy->expected_page_sha256) {
+    uint8_t exp_d[MK_SHA256_BYTES];
+    if (!decode_cstr_hex32_trimmed(policy->expected_page_sha256, exp_d)) return MK_ERR_DIGEST_MISMATCH;
+    if (!mk_ct_eq(page_sha256, exp_d, MK_SHA256_BYTES)) return MK_ERR_DIGEST_MISMATCH;
+  }
+
+  mk_hybrid_envelope_t hyb_env{};
+  bool have_hyb_env = false;
+  if (policy->is_hybrid_page) {
+    const mk_status_t st = mk_hybrid_envelope_decode(page_bytes, page_len, &hyb_env);
+    if (st != MK_OK) return st;
+    have_hyb_env = true;
+    auto chk_env = [](const uint8_t act[MK_FINGERPRINT_BYTES], const char *want) -> bool {
+      if (!want) return true;
+      uint8_t exp_d[MK_FINGERPRINT_BYTES];
+      return decode_cstr_hex32_trimmed(want, exp_d) && mk_ct_eq(act, exp_d, MK_FINGERPRINT_BYTES) != 0;
+    };
+    if (!chk_env(hyb_env.model_fingerprint, policy->expected_model_fingerprint) ||
+        !chk_env(hyb_env.tokenizer_fingerprint, policy->expected_tokenizer_fingerprint) ||
+        !chk_env(hyb_env.adapter_fingerprint, policy->expected_adapter_fingerprint) ||
+        !chk_env(hyb_env.prefix_token_sha256, policy->expected_prefix_token_sha256)) {
+      return MK_ERR_SECURITY;
+    }
+  }
+
+  const bool need_manifest =
+      policy->require_manifest != 0 || policy->hmac_key != nullptr || policy->require_checksum != 0 ||
+      policy->require_system_prompt_sha256 != 0 || policy->expected_system_prompt_sha256 != nullptr ||
+      policy->require_base_fingerprint != 0 || policy->expected_vo_basis_sha256 != nullptr ||
+      policy->check_is_oscar_rv_folded != 0 ||
+      (!have_hyb_env && (policy->expected_model_fingerprint != nullptr ||
+                         policy->expected_tokenizer_fingerprint != nullptr ||
+                         policy->expected_adapter_fingerprint != nullptr ||
+                         policy->expected_prefix_token_sha256 != nullptr)) ||
+      policy->check_principal_scope != 0 || policy->check_min_policy_generation != 0 ||
+      policy->check_min_transaction_generation != 0 || policy->check_valid_ts != 0;
+
+  if (!manifest_json || manifest_len == 0u) {
+    return need_manifest ? MK_ERR_SECURITY : MK_OK;
+  }
+
+  ManifestGuard mg;
+  const mk_status_t pst = mk_manifest_parse(manifest_json, manifest_len, &mg.m);
+  if (pst != MK_OK) return pst;
+  mg.valid = true;
+  const auto &m = mg.m;
+
+  if (m.has_enable_thinking && m.enable_thinking != 0u) return MK_ERR_SECURITY;
+  if (policy->is_hybrid_page && m.has_captured_token_origin && m.captured_token_origin != 0u) return MK_ERR_SECURITY;
+
+  if (policy->hmac_key) {
+    if (policy->hmac_key_len == 0u) return MK_ERR_INVALID_ARG;
+    uint8_t tag_d[MK_SHA256_BYTES], act_mac[MK_SHA256_BYTES];
+    if (!m.has_manifest_hmac_hex || !decode_mk_str_hex32(m.manifest_hmac_hex, tag_d)) {
+      return MK_ERR_HMAC_MISMATCH;
+    }
+    uint8_t *canon = nullptr;
+    size_t canon_len = 0u;
+    const mk_status_t cst = mk_manifest_canonical_signing_json(&m, &canon, &canon_len);
+    if (cst != MK_OK) {
+      mk_accel::secure_zero(tag_d, sizeof(tag_d));
+      return cst;
+    }
+    const bool hok = mk_accel::hmac_sha256(policy->hmac_key, policy->hmac_key_len, canon, canon_len, act_mac);
+    mk_free(canon);
+    const bool eq = hok && mk_ct_eq(act_mac, tag_d, MK_SHA256_BYTES) != 0;
+    mk_accel::secure_zero(tag_d, sizeof(tag_d));
+    mk_accel::secure_zero(act_mac, sizeof(act_mac));
+    if (!hok) return MK_ERR_INVALID_ARG;
+    if (!eq) return MK_ERR_HMAC_MISMATCH;
+  }
+
+  const bool require_binding = (policy->require_checksum != 0) || (policy->hmac_key != nullptr);
+  if (require_binding) {
+    uint8_t exp_ch[MK_SHA256_BYTES], exp_cs[MK_SHA256_BYTES];
+    uint8_t act_raw[MK_SHA256_BYTES], act_comb[MK_SHA256_BYTES];
+    if (!decode_mk_str_hex32(m.content_hash, exp_ch) || !decode_mk_str_hex32(m.checksum, exp_cs)) {
+      return MK_ERR_SECURITY;
+    }
+    if (!has_raw_sidecar) return MK_ERR_SECURITY;
+    mk_accel::sha256(raw_bytes, raw_len, act_raw);
+    if (!mk_ct_eq(act_raw, exp_ch, MK_SHA256_BYTES)) return MK_ERR_DIGEST_MISMATCH;
+    if (!mk_accel::combined_page_checksum(raw_bytes, raw_len, page_bytes, page_len, act_comb) ||
+        !mk_ct_eq(act_comb, exp_cs, MK_SHA256_BYTES)) {
+      return MK_ERR_DIGEST_MISMATCH;
+    }
+  } else if (m.content_hash.len > 0u || m.checksum.len > 0u) {
+    uint8_t exp_d[MK_SHA256_BYTES], act_d[MK_SHA256_BYTES];
+    if (!has_raw_sidecar) return MK_ERR_SECURITY;
+    if (m.content_hash.len > 0u) {
+      if (!decode_mk_str_hex32(m.content_hash, exp_d)) return MK_ERR_DIGEST_MISMATCH;
+      mk_accel::sha256(raw_bytes, raw_len, act_d);
+      if (!mk_ct_eq(act_d, exp_d, MK_SHA256_BYTES)) return MK_ERR_DIGEST_MISMATCH;
+    }
+    if (m.checksum.len > 0u) {
+      if (!decode_mk_str_hex32(m.checksum, exp_d)) return MK_ERR_DIGEST_MISMATCH;
+      if (!mk_accel::combined_page_checksum(raw_bytes, raw_len, page_bytes, page_len, act_d) ||
+          !mk_ct_eq(act_d, exp_d, MK_SHA256_BYTES)) {
+        return MK_ERR_DIGEST_MISMATCH;
+      }
+    }
+  }
+
+  if (policy->require_system_prompt_sha256 || policy->expected_system_prompt_sha256) {
+    uint8_t m_d[MK_SHA256_BYTES], e_d[MK_SHA256_BYTES];
+    if (!m.has_system_prompt_sha256 || !decode_mk_str_hex32(m.system_prompt_sha256, m_d)) return MK_ERR_SECURITY;
+    if (policy->expected_system_prompt_sha256 &&
+        (!decode_cstr_hex32_trimmed(policy->expected_system_prompt_sha256, e_d) ||
+         !mk_ct_eq(m_d, e_d, MK_SHA256_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+  }
+
+  if (policy->require_base_fingerprint || policy->expected_vo_basis_sha256) {
+    uint8_t m_d[MK_SHA256_BYTES], e_d[MK_SHA256_BYTES];
+    if (!m.has_base_fingerprint || !m.base_fingerprint.has_vo_basis_sha256 ||
+        !decode_mk_str_hex32(m.base_fingerprint.vo_basis_sha256, m_d)) {
+      return MK_ERR_SECURITY;
+    }
+    if (policy->expected_vo_basis_sha256 &&
+        (!decode_cstr_hex32_trimmed(policy->expected_vo_basis_sha256, e_d) ||
+         !mk_ct_eq(m_d, e_d, MK_SHA256_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+  }
+  if (policy->check_is_oscar_rv_folded) {
+    if (!m.has_base_fingerprint || !m.base_fingerprint.has_is_oscar_rv_folded ||
+        (m.base_fingerprint.is_oscar_rv_folded != 0u) != (policy->expected_is_oscar_rv_folded != 0)) {
+      return MK_ERR_SECURITY;
+    }
+  }
+
+  if (have_hyb_env) {
+    uint8_t m_d[MK_FINGERPRINT_BYTES];
+    if (m.has_n_pos && m.n_pos != hyb_env.n_pos) return MK_ERR_SECURITY;
+    if (m.has_tmax && m.tmax != hyb_env.tmax) return MK_ERR_SECURITY;
+    if (m.has_family) {
+      const char *exp_fam = (std::memcmp(hyb_env.magic, "MHSP", 4u) == 0) ? "qwen4" : "cascade";
+      if (!str_ct_eq_cstr(m.family, exp_fam)) return MK_ERR_SECURITY;
+    }
+    if (m.model_fingerprint.len > 0u &&
+        (!decode_mk_str_hex32(m.model_fingerprint, m_d) || !mk_ct_eq(hyb_env.model_fingerprint, m_d, MK_FINGERPRINT_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+    if (m.tokenizer_fingerprint.len > 0u &&
+        (!decode_mk_str_hex32(m.tokenizer_fingerprint, m_d) || !mk_ct_eq(hyb_env.tokenizer_fingerprint, m_d, MK_FINGERPRINT_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+    if (m.has_adapter_fingerprint && m.adapter_fingerprint.len > 0u &&
+        (!decode_mk_str_hex32(m.adapter_fingerprint, m_d) || !mk_ct_eq(hyb_env.adapter_fingerprint, m_d, MK_FINGERPRINT_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+    if (m.has_prefix_token_sha256 &&
+        (!decode_mk_str_hex32(m.prefix_token_sha256, m_d) || !mk_ct_eq(hyb_env.prefix_token_sha256, m_d, MK_FINGERPRINT_BYTES))) {
+      return MK_ERR_SECURITY;
+    }
+  }
+
+  if (policy->expected_model_fingerprint && !str_ct_eq_cstr(m.model_fingerprint, policy->expected_model_fingerprint)) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->expected_tokenizer_fingerprint && !str_ct_eq_cstr(m.tokenizer_fingerprint, policy->expected_tokenizer_fingerprint)) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->expected_adapter_fingerprint &&
+      (!m.has_adapter_fingerprint || !str_ct_eq_cstr(m.adapter_fingerprint, policy->expected_adapter_fingerprint))) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->expected_prefix_token_sha256) {
+    uint8_t m_d[MK_SHA256_BYTES], e_d[MK_SHA256_BYTES];
+    if (!m.has_prefix_token_sha256 || !decode_mk_str_hex32(m.prefix_token_sha256, m_d) ||
+        !decode_cstr_hex32_trimmed(policy->expected_prefix_token_sha256, e_d) ||
+        !mk_ct_eq(m_d, e_d, MK_SHA256_BYTES)) {
+      return MK_ERR_SECURITY;
+    }
+  }
+
+  if (policy->check_principal_scope &&
+      (m.principal_scope[0] != policy->expected_principal_scope[0] ||
+       m.principal_scope[1] != policy->expected_principal_scope[1])) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->check_min_policy_generation && m.policy_generation < policy->min_policy_generation) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->check_min_transaction_generation && m.transaction_generation < policy->min_transaction_generation) {
+    return MK_ERR_SECURITY;
+  }
+  if (policy->check_valid_ts &&
+      (policy->current_unix_ts < m.valid_from_ts ||
+       (m.valid_to_ts > 0 && policy->current_unix_ts > m.valid_to_ts))) {
+    return MK_ERR_SECURITY;
+  }
+
+  if (out_manifest) {
+    *out_manifest = mg.m;
+    mg.valid = false;
+  }
+  return MK_OK;
+}
+
 inline void verify_bundle_security(
     const Policy &policy,
     const PageSpec &spec,
@@ -1194,24 +1490,25 @@ inline void verify_bundle_security(
     bp.check_is_oscar_rv_folded = 1;
     bp.expected_is_oscar_rv_folded = *policy.expected_is_oscar_rv_folded ? 1 : 0;
   }
-  if (b.manifest_bytes) {
+  if (b.has_manifest_bytes) {
     bp.check_valid_ts = 1;
     bp.current_unix_ts = static_cast<int64_t>(std::time(nullptr));
   }
   bp.is_hybrid_page = is_hybrid ? 1 : 0;
 
   mk_manifest_t parsed{};
-  const mk_status_t st = mk_verify_manifest_bundle(
+  const mk_status_t st = verify_manifest_bundle_fast(
       b.blob.data(), b.blob.size(),
-      b.manifest_bytes ? b.manifest_bytes->data() : nullptr,
-      b.manifest_bytes ? b.manifest_bytes->size() : 0u,
-      b.raw_sidecar ? b.raw_sidecar->data() : nullptr,
-      b.raw_sidecar ? b.raw_sidecar->size() : 0u,
-      b.raw_sidecar ? 1 : 0,
+      b.blob_sha256_raw, b.has_blob_crc32, b.blob_crc32,
+      b.has_manifest_bytes ? b.manifest_bytes.data() : nullptr,
+      b.has_manifest_bytes ? b.manifest_bytes.size() : 0u,
+      b.has_raw_sidecar ? b.raw_sidecar.data() : nullptr,
+      b.has_raw_sidecar ? b.raw_sidecar.size() : 0u,
+      b.has_raw_sidecar ? 1 : 0,
       &bp,
-      b.manifest_bytes ? &parsed : nullptr);
+      b.has_manifest_bytes ? &parsed : nullptr);
   if (st != MK_OK) throw_mk(st, "manifest/bundle security verification failed");
-  if (b.manifest_bytes) {
+  if (b.has_manifest_bytes) {
     b.manifest.m = parsed;
     b.manifest.valid = true;
     const auto &m = b.manifest.m;
@@ -1285,29 +1582,9 @@ inline void validate_mhsp_internal(const mk_mhsp_page_t &page) {
       throw Error(ErrorKind::Validation, "MHSP QSA indexer pool_stride exceeds 64");
     }
   }
-  if (page.envelope.n_pos > 0u) {
-    if (!page.tok_hist || page.tok_hist_len != page.envelope.n_pos) {
-      throw Error(ErrorKind::Validation, "MHSP tok_hist length disagrees with envelope n_pos");
-    }
-    mk_sha256_ctx_t ctx;
-    mk_sha256_init(&ctx);
-    for (size_t i = 0; i < page.tok_hist_len; ++i) {
-      if (page.tok_hist[i] < 0 ||
-          (page.header.vocab > 0u && static_cast<uint64_t>(page.tok_hist[i]) >= page.header.vocab)) {
-        throw Error(ErrorKind::Validation, "MHSP tok_hist token id out of [0, vocab) bounds");
-      }
-      const uint32_t u = static_cast<uint32_t>(page.tok_hist[i]);
-      const uint8_t le[4] = {
-          static_cast<uint8_t>(u & 0xFFu), static_cast<uint8_t>((u >> 8u) & 0xFFu),
-          static_cast<uint8_t>((u >> 16u) & 0xFFu), static_cast<uint8_t>((u >> 24u) & 0xFFu),
-      };
-      mk_sha256_update(&ctx, le, sizeof(le));
-    }
-    uint8_t dig[MK_SHA256_BYTES];
-    mk_sha256_final(&ctx, dig);
-    if (!mk_ct_eq(dig, page.envelope.prefix_token_sha256, MK_SHA256_BYTES)) {
-      throw Error(ErrorKind::Security, "MHSP prefix_token_sha256 disagrees with SHA256(le32(tok_hist))");
-    }
+  // mk_mhsp_decode() already validated tok_hist [0, vocab) bounds and SHA256(le32(tok_hist)) == prefix_token_sha256.
+  if (page.envelope.n_pos > 0u && (!page.tok_hist || page.tok_hist_len != page.envelope.n_pos)) {
+    throw Error(ErrorKind::Validation, "MHSP tok_hist length disagrees with envelope n_pos");
   }
 }
 
@@ -1511,15 +1788,17 @@ inline HydratedPrefix load_and_hydrate(
     plan.total_tokens = total_tokens;
     plan.unpopulated_swa_layers = std::move(unpop_swa);
 
-    for (uint16_t li = 0; li < pages[0].page.n_layers; ++li) {
+    const size_t n_lay = pages[0].page.n_layers;
+    plan.layers.resize(n_lay);
+    mk_accel::parallel_for_throwing(n_lay, 16u, [&](size_t li) {
       const auto &meta = pages[0].page.layers[li];
       const size_t n_kv = common_heads, hd = meta.head_dim, tot_t = total_tokens;
       SparseMkkvLayer out;
       out.layer_id = meta.layer_id;
       out.head_dim = meta.head_dim;
       out.is_global = meta.is_global != 0u;
-      out.k_htd.assign(n_kv * tot_t * hd, 0.0f);
-      out.v_htd.assign(n_kv * tot_t * hd, 0.0f);
+      out.k_htd.resize(n_kv * tot_t * hd);
+      out.v_htd.resize(n_kv * tot_t * hd);
 
       size_t tw = 0u;
       for (size_t pi = 0; pi < pages.size(); ++pi) {
@@ -1529,10 +1808,21 @@ inline HydratedPrefix load_and_hydrate(
           if (pg.layers[k].layer_id == meta.layer_id) { match_idx = k; break; }
         }
         if (match_idx >= pg.n_layers) throw Error(ErrorKind::Validation, "composed MKKV layer mismatch");
-        const size_t n = size_t{pg.n_tokens} * n_kv * hd;
-        std::vector<float> kt(n), vt(n);
-        if (mk_status_t st = mk_mkkv_dequantize_layer(&pg, match_idx, kt.data(), vt.data(), n); st != MK_OK) {
-          throw_mk(st, "MKKV dequantize failed");
+        const auto &lv = pg.layers[match_idx];
+        const size_t total_el = size_t{pg.n_tokens} * n_kv * hd;
+        for (size_t t = 0u; t < pg.n_tokens; ++t) {
+          for (size_t h = 0u; h < n_kv; ++h) {
+            const size_t elem_off = (t * n_kv + h) * hd;
+            const size_t dst_off = (h * tot_t + (tw + t)) * hd;
+            const int wk = mk_accel::mkkv_dequant_range_to_f32(
+                lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len,
+                static_cast<int>(lv.quant), total_el, elem_off, hd, out.k_htd.data() + dst_off);
+            if (wk != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(wk), "MKKV dequantize failed");
+            const int wv = mk_accel::mkkv_dequant_range_to_f32(
+                lv.v_data, lv.v_data_len, lv.v_scales_f16, lv.v_scales_len,
+                static_cast<int>(lv.quant), total_el, elem_off, hd, out.v_htd.data() + dst_off);
+            if (wv != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(wv), "MKKV dequantize failed");
+          }
         }
         if (deltas[pi] != 0 && out.is_global && target.global_rope_dim > 0u) {
           mk_rope_params_t rp{};
@@ -1542,17 +1832,18 @@ inline HydratedPrefix load_and_hydrate(
           rp.rope_base = target.global_rope_base;
           rp.freq_scale = 1.0;
           rp.has_k_norm_after_rope = target.has_k_norm_after_rope ? 1 : 0;
-          if (mk_status_t rst = mk_rope_rebase_keys_f32(kt.data(), size_t{pg.n_tokens} * n_kv, deltas[pi], &rp);
-              rst != MK_OK) {
-            throw_mk(rst, "MKKV FP64 RoPE rebasing failed");
+          for (size_t h = 0u; h < n_kv; ++h) {
+            if (mk_status_t rst = mk_rope_rebase_keys_f32(
+                    out.k_htd.data() + (h * tot_t + tw) * hd, pg.n_tokens, deltas[pi], &rp);
+                rst != MK_OK) {
+              throw_mk(rst, "MKKV FP64 RoPE rebasing failed");
+            }
           }
         }
-        detail::transpose_thd_to_htd(kt.data(), out.k_htd.data(), pg.n_tokens, tot_t, tw, n_kv, hd);
-        detail::transpose_thd_to_htd(vt.data(), out.v_htd.data(), pg.n_tokens, tot_t, tw, n_kv, hd);
         tw += pg.n_tokens;
       }
-      plan.layers.push_back(std::move(out));
-    }
+      plan.layers[li] = std::move(out);
+    });
 
     std::vector<std::string> shas;
     for (const auto &b : bundles) shas.push_back(b.blob_sha256);
@@ -1632,8 +1923,16 @@ inline HydratedPrefix load_and_hydrate(
     plan.idx_hd = h.idx_hd;
     plan.ple_ngram = h.ple_ngram;
 
+    struct MhspWork {
+      size_t row_idx = 0u;
+      bool is_gdn = false;
+      size_t out_idx = 0u;
+    };
+    std::vector<MhspWork> mwork;
+    mwork.reserve(g.page.n_layer_rows);
     std::vector<bool> seen_lids(target.num_layers, false);
     uint32_t seen_qsa = 0u, seen_gdn = 0u;
+    size_t qsa_out_cnt = 0u, gdn_out_cnt = 0u;
     bool seen_mtp = false;
     for (size_t i = 0; i < g.page.n_layer_rows; ++i) {
       const auto &l = g.page.layers[i];
@@ -1663,36 +1962,7 @@ inline HydratedPrefix load_and_hydrate(
         if (!is_mtp && (plan.n_pos > 0u || l.row.n_pool > 0u) && !l.indexer_ring) {
           throw Error(ErrorKind::Validation, "MHSP QSA missing required indexer ring");
         }
-        const size_t n = size_t{plan.n_pos} * h.n_kv_heads * h.head_dim;
-        std::vector<float> kt(n), vt(n);
-        if (n > 0u) {
-          if (mk_status_t st = mk_hybrid_kv_dequantize(l.k_bytes, l.kv_bytes_len, h.kv_type,
-                                                       plan.n_pos, h.n_kv_heads, h.head_dim, kt.data(), n);
-              st != MK_OK) throw_mk(st, "MHSP K dequantize failed");
-          if (mk_status_t st = mk_hybrid_kv_dequantize(l.v_bytes, l.kv_bytes_len, h.kv_type,
-                                                       plan.n_pos, h.n_kv_heads, h.head_dim, vt.data(), n);
-              st != MK_OK) throw_mk(st, "MHSP V dequantize failed");
-        }
-        Qwen4QsaLayer q;
-        q.layer_id = l.row.layer_id;
-        q.is_mtp = is_mtp;
-        q.pool_stride = l.row.pool_stride;
-        q.n_pool = l.row.n_pool;
-        q.k_htd.assign(n, 0.0f);
-        q.v_htd.assign(n, 0.0f);
-        if (n > 0u) {
-          detail::transpose_thd_to_htd(kt.data(), q.k_htd.data(), plan.n_pos, plan.n_pos, 0u, h.n_kv_heads, h.head_dim);
-          detail::transpose_thd_to_htd(vt.data(), q.v_htd.data(), plan.n_pos, plan.n_pos, 0u, h.n_kv_heads, h.head_dim);
-        }
-        if (l.indexer_ring) {
-          q.raw_index_tail = extract_mhsp_raw_index_tail(l.indexer_ring, l.indexer_ring_len, plan.n_pos,
-                                                         l.row.pool_stride, h.idx_hd);
-          q.raw_index_tail_len = plan.n_pos % std::max(l.row.pool_stride, uint32_t{1});
-        }
-        if (l.indexer_pooled_keys && l.indexer_pooled_len > 0u) {
-          q.pooled_index_keys.assign(l.indexer_pooled_keys, l.indexer_pooled_keys + l.indexer_pooled_len);
-        }
-        plan.qsa_layers.push_back(std::move(q));
+        mwork.push_back({i, false, qsa_out_cnt++});
       } else if (l.row.layer_type == MK_MHSP_LAYER_TYPE_GDN) {
         if (l.row.layer_id >= target.layer_kinds.size() || target.layer_kinds[l.row.layer_id] != LayerKind::Gdn) {
           throw Error(ErrorKind::UnsupportedArchitecture, "MHSP GDN layer_id disagrees with target schedule");
@@ -1705,11 +1975,7 @@ inline HydratedPrefix load_and_hydrate(
         if (plan.n_pos > 0u && (!l.gdn_conv_state || !l.gdn_state)) {
           throw Error(ErrorKind::Validation, "MHSP GDN missing required conv_state or recurrent_state");
         }
-        Qwen4GdnLayer gd;
-        gd.layer_id = l.row.layer_id;
-        if (l.gdn_conv_state && l.gdn_conv_len > 0u) gd.conv_state.assign(l.gdn_conv_state, l.gdn_conv_state + l.gdn_conv_len);
-        if (l.gdn_state && l.gdn_state_len > 0u) gd.recurrent_state.assign(l.gdn_state, l.gdn_state + l.gdn_state_len);
-        plan.gdn_layers.push_back(std::move(gd));
+        mwork.push_back({i, true, gdn_out_cnt++});
       } else {
         throw Error(ErrorKind::Validation, "unknown MHSP layer_type");
       }
@@ -1718,6 +1984,49 @@ inline HydratedPrefix load_and_hydrate(
       throw Error(ErrorKind::UnsupportedArchitecture,
                   "MHSP layer coverage incomplete for target QSA/GDN schedule");
     }
+    plan.qsa_layers.resize(qsa_out_cnt);
+    plan.gdn_layers.resize(gdn_out_cnt);
+    const size_t total_kv_elems = size_t{plan.n_pos} * h.n_kv_heads * h.head_dim;
+    mk_accel::parallel_for_throwing(mwork.size(), 16u, [&](size_t wi) {
+      const auto &w = mwork[wi];
+      const auto &l = g.page.layers[w.row_idx];
+      if (!w.is_gdn) {
+        Qwen4QsaLayer q;
+        q.layer_id = l.row.layer_id;
+        q.is_mtp = l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP;
+        q.pool_stride = l.row.pool_stride;
+        q.n_pool = l.row.n_pool;
+        q.k_htd.resize(total_kv_elems);
+        q.v_htd.resize(total_kv_elems);
+        for (size_t t = 0u; t < plan.n_pos; ++t) {
+          for (size_t kh = 0u; kh < h.n_kv_heads; ++kh) {
+            const size_t elem_off = (t * h.n_kv_heads + kh) * h.head_dim;
+            const size_t dst_off = (kh * plan.n_pos + t) * h.head_dim;
+            const int wk = mk_accel::hybrid_kv_dequant_range_to_f32(
+                l.k_bytes, l.kv_bytes_len, h.kv_type, total_kv_elems, elem_off, h.head_dim, q.k_htd.data() + dst_off);
+            if (wk != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(wk), "MHSP K dequantize failed");
+            const int wv = mk_accel::hybrid_kv_dequant_range_to_f32(
+                l.v_bytes, l.kv_bytes_len, h.kv_type, total_kv_elems, elem_off, h.head_dim, q.v_htd.data() + dst_off);
+            if (wv != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(wv), "MHSP V dequantize failed");
+          }
+        }
+        if (l.indexer_ring) {
+          q.raw_index_tail = extract_mhsp_raw_index_tail(l.indexer_ring, l.indexer_ring_len, plan.n_pos,
+                                                         l.row.pool_stride, h.idx_hd);
+          q.raw_index_tail_len = plan.n_pos % std::max(l.row.pool_stride, uint32_t{1});
+        }
+        if (l.indexer_pooled_keys && l.indexer_pooled_len > 0u) {
+          q.pooled_index_keys.assign(l.indexer_pooled_keys, l.indexer_pooled_keys + l.indexer_pooled_len);
+        }
+        plan.qsa_layers[w.out_idx] = std::move(q);
+      } else {
+        Qwen4GdnLayer gd;
+        gd.layer_id = l.row.layer_id;
+        if (l.gdn_conv_state && l.gdn_conv_len > 0u) gd.conv_state.assign(l.gdn_conv_state, l.gdn_conv_state + l.gdn_conv_len);
+        if (l.gdn_state && l.gdn_state_len > 0u) gd.recurrent_state.assign(l.gdn_state, l.gdn_state + l.gdn_state_len);
+        plan.gdn_layers[w.out_idx] = std::move(gd);
+      }
+    });
     if (g.page.ple_conv && g.page.ple_conv_len > 0u) {
       plan.ple_conv.assign(g.page.ple_conv, g.page.ple_conv + g.page.ple_conv_len);
     }
@@ -1806,28 +2115,28 @@ inline HydratedPrefix load_and_hydrate(
       out.ssm_state.assign(m.ssm_state, m.ssm_state + m.ssm_len);
       plan.mamba_layers.push_back(std::move(out));
     }
-    for (size_t i = 0; i < g.page.n_attn_layers; ++i) {
+    plan.attn_layers.resize(g.page.n_attn_layers);
+    const size_t chsp_kv_elems = size_t{plan.n_pos} * h.n_kv_heads * h.head_dim;
+    mk_accel::parallel_for_throwing(g.page.n_attn_layers, 16u, [&](size_t i) {
       const auto &a = g.page.attn_layers[i];
-      const size_t n = size_t{plan.n_pos} * h.n_kv_heads * h.head_dim;
-      std::vector<float> kt(n), vt(n);
-      if (n > 0u) {
-        if (mk_status_t st = mk_hybrid_kv_dequantize(a.k_bytes, a.kv_bytes_len, h.kv_type,
-                                                     plan.n_pos, h.n_kv_heads, h.head_dim, kt.data(), n);
-            st != MK_OK) throw_mk(st, "CHSP K dequantize failed");
-        if (mk_status_t st = mk_hybrid_kv_dequantize(a.v_bytes, a.kv_bytes_len, h.kv_type,
-                                                     plan.n_pos, h.n_kv_heads, h.head_dim, vt.data(), n);
-            st != MK_OK) throw_mk(st, "CHSP V dequantize failed");
-      }
       CascadeAttnLayer out;
       out.attn_idx = i;
-      out.k_htd.assign(n, 0.0f);
-      out.v_htd.assign(n, 0.0f);
-      if (n > 0u) {
-        detail::transpose_thd_to_htd(kt.data(), out.k_htd.data(), plan.n_pos, plan.n_pos, 0u, h.n_kv_heads, h.head_dim);
-        detail::transpose_thd_to_htd(vt.data(), out.v_htd.data(), plan.n_pos, plan.n_pos, 0u, h.n_kv_heads, h.head_dim);
+      out.k_htd.resize(chsp_kv_elems);
+      out.v_htd.resize(chsp_kv_elems);
+      for (size_t t = 0u; t < plan.n_pos; ++t) {
+        for (size_t kh = 0u; kh < h.n_kv_heads; ++kh) {
+          const size_t elem_off = (t * h.n_kv_heads + kh) * h.head_dim;
+          const size_t dst_off = (kh * plan.n_pos + t) * h.head_dim;
+          const int wk = mk_accel::hybrid_kv_dequant_range_to_f32(
+              a.k_bytes, a.kv_bytes_len, h.kv_type, chsp_kv_elems, elem_off, h.head_dim, out.k_htd.data() + dst_off);
+          if (wk != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(wk), "CHSP K dequantize failed");
+          const int wv = mk_accel::hybrid_kv_dequant_range_to_f32(
+              a.v_bytes, a.kv_bytes_len, h.kv_type, chsp_kv_elems, elem_off, h.head_dim, out.v_htd.data() + dst_off);
+          if (wv != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(wv), "CHSP V dequantize failed");
+        }
       }
-      plan.attn_layers.push_back(std::move(out));
-    }
+      plan.attn_layers[i] = std::move(out);
+    });
     if (g.page.last_hidden && g.page.last_hidden_len > 0u) {
       plan.last_hidden.assign(g.page.last_hidden, g.page.last_hidden + g.page.last_hidden_len);
     }
@@ -1850,23 +2159,90 @@ inline HydratedPrefix load_and_hydrate(
 
 // Packs a single row of float values into inferd's KV8 (Precision::I8 + float scale per (head, slot)) format.
 inline float pack_kv8_row(const float *src, size_t hd, int8_t *dst) {
-  float amax = 0.0f;
-  for (size_t d = 0; d < hd; ++d) {
-    if (!std::isfinite(src[d])) throw Error(ErrorKind::Validation, "non-finite value during KV8 packing");
-    amax = std::max(amax, std::fabs(src[d]));
-  }
-  const float scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
-  const float inv = scale > 0.0f ? (127.0f / amax) : 0.0f;
-  for (size_t d = 0; d < hd; ++d) {
-    if (scale == 0.0f) {
-      dst[d] = 0;
-    } else {
-      long q = std::lround(src[d] * inv);
-      dst[d] = static_cast<int8_t>(std::clamp<long>(q, -127, 127));
-    }
+  float scale = 0.0f;
+  if (!mk_accel::pack_kv8_row_checked(src, hd, dst, scale)) {
+    throw Error(ErrorKind::Validation, "non-finite value during KV8 packing");
   }
   return scale;
 }
+
+namespace detail {
+
+struct BlockRegMeta final {
+  int spec = 0;
+  bool scale = false;
+  int plane = 0;
+  size_t bytes = 0u;
+  int scale_reg_idx = -1; // paired scale region index for data regions when specs[spec].scales
+};
+
+inline std::vector<BlockRegMeta> build_block_layout_meta(const core::CacheLayout &lay) {
+  std::vector<BlockRegMeta> meta;
+  const int P = lay.pools();
+  for (int p = 0; p < P; ++p) {
+    const int si[2] = {lay.find(p, 0), lay.find(p, 1)};
+    int planes = 0;
+    for (int s : si) if (s >= 0 && lay.specs[s].planes > planes) planes = lay.specs[s].planes;
+    for (int h = 0; h < planes; ++h) {
+      for (int pass = 0; pass < 2; ++pass) {
+        for (int s : si) {
+          if (s < 0 || h >= lay.specs[s].planes || (pass && !lay.specs[s].scales)) continue;
+          const auto &c = lay.specs[s];
+          const size_t n = pass ? c.plane_block_scale_bytes() : c.plane_block_bytes();
+          meta.push_back({s, pass != 0, h, n, -1});
+        }
+      }
+    }
+  }
+  for (size_t ri = 0u; ri < meta.size(); ++ri) {
+    if (meta[ri].scale || !lay.specs[meta[ri].spec].scales) continue;
+    for (size_t sj = 0u; sj < meta.size(); ++sj) {
+      if (meta[sj].scale && meta[sj].spec == meta[ri].spec && meta[sj].plane == meta[ri].plane) {
+        meta[ri].scale_reg_idx = static_cast<int>(sj);
+        break;
+      }
+    }
+  }
+  return meta;
+}
+
+inline std::vector<char *> collect_block_ptrs(core::CacheView &view, int b,
+                                              const std::vector<BlockRegMeta> &meta) {
+  std::vector<char *> ptrs(meta.size(), nullptr);
+  size_t idx = 0u;
+  view.block_regions(b, [&](char *ptr, size_t bytes) {
+    if (idx >= meta.size() || meta[idx].bytes != bytes) {
+      throw Error(ErrorKind::Validation, "CacheView::block_regions disagrees with CacheLayout::walk_block");
+    }
+    ptrs[idx++] = ptr;
+  });
+  if (idx != meta.size()) {
+    throw Error(ErrorKind::Validation, "CacheView::block_regions emitted fewer regions than CacheLayout");
+  }
+  return ptrs;
+}
+
+struct SlotReg final { int spec; size_t bytes; char *ptr; };
+
+inline std::vector<SlotReg> collect_slot_regs(core::CacheView &view, const core::CacheLayout &lay, int s) {
+  std::vector<SlotReg> meta;
+  for (size_t i = 0; i < lay.specs.size(); ++i) {
+    if (!lay.specs[i].paged()) meta.push_back({static_cast<int>(i), lay.specs[i].per_slot, nullptr});
+  }
+  size_t idx = 0u;
+  view.slot_regions(s, [&](char *ptr, size_t bytes) {
+    if (idx >= meta.size() || meta[idx].bytes != bytes) {
+      throw Error(ErrorKind::Validation, "CacheView::slot_regions disagrees with CacheLayout::walk_slot");
+    }
+    meta[idx++].ptr = ptr;
+  });
+  if (idx != meta.size()) {
+    throw Error(ErrorKind::Validation, "CacheView::slot_regions emitted fewer regions than CacheLayout");
+  }
+  return meta;
+}
+
+} // namespace detail
 
 // Direct live hydration into any inferd Model implementing core::CacheView (real Metal Qwen35 + CacheStore dense or
 // Elastic sparse views, and Linux host StubModels). Walks CacheLayout::walk_block / walk_slot in lockstep with
@@ -1881,60 +2257,7 @@ inline void hydrate_into_cache_view(
     int qsa_ratio = 4) {
   const core::CacheLayout &lay = view.layout();
   const int blk_toks = lay.page_tokens > 0 ? lay.page_tokens : KV_BLOCK;
-  const size_t ns_dummy = std::max<size_t>(blocks.size(), 1u) * static_cast<size_t>(blk_toks);
-
-  struct BlockReg { int spec; bool scale; int plane; size_t bytes; char *ptr; };
-  auto collect_block = [&](int b) -> std::vector<BlockReg> {
-    std::vector<BlockReg> meta;
-    // Match exact walk_block order (pool -> plane -> pass(data,scale) -> side(0,1)).
-    const int P = lay.pools();
-    for (int p = 0; p < P; ++p) {
-      const int si[2] = {lay.find(p, 0), lay.find(p, 1)};
-      int planes = 0;
-      for (int s : si) if (s >= 0 && lay.specs[s].planes > planes) planes = lay.specs[s].planes;
-      for (int h = 0; h < planes; ++h) {
-        for (int pass = 0; pass < 2; ++pass) {
-          for (int s : si) {
-            if (s < 0 || h >= lay.specs[s].planes || (pass && !lay.specs[s].scales)) continue;
-            const auto &c = lay.specs[s];
-            const size_t n = pass ? c.plane_block_scale_bytes() : c.plane_block_bytes();
-            meta.push_back({s, pass != 0, h, n, nullptr});
-          }
-        }
-      }
-    }
-    size_t idx = 0u;
-    view.block_regions(b, [&](char *ptr, size_t bytes) {
-      if (idx >= meta.size() || meta[idx].bytes != bytes) {
-        throw Error(ErrorKind::Validation, "CacheView::block_regions disagrees with CacheLayout::walk_block");
-      }
-      meta[idx++].ptr = ptr;
-    });
-    if (idx != meta.size()) {
-      throw Error(ErrorKind::Validation, "CacheView::block_regions emitted fewer regions than CacheLayout");
-    }
-    return meta;
-  };
-
-  struct SlotReg { int spec; size_t bytes; char *ptr; };
-  auto collect_slot = [&](int s) -> std::vector<SlotReg> {
-    std::vector<SlotReg> meta;
-    for (size_t i = 0; i < lay.specs.size(); ++i) {
-      if (!lay.specs[i].paged()) meta.push_back({static_cast<int>(i), lay.specs[i].per_slot, nullptr});
-    }
-    size_t idx = 0u;
-    view.slot_regions(s, [&](char *ptr, size_t bytes) {
-      if (idx >= meta.size() || meta[idx].bytes != bytes) {
-        throw Error(ErrorKind::Validation, "CacheView::slot_regions disagrees with CacheLayout::walk_slot");
-      }
-      meta[idx++].ptr = ptr;
-    });
-    if (idx != meta.size()) {
-      throw Error(ErrorKind::Validation, "CacheView::slot_regions emitted fewer regions than CacheLayout");
-    }
-    return meta;
-  };
-  (void)ns_dummy;
+  const auto meta = detail::build_block_layout_meta(lay);
 
   if (std::holds_alternative<SparseMkkvHydration>(hydrated)) {
     const auto &plan = std::get<SparseMkkvHydration>(hydrated);
@@ -1951,13 +2274,18 @@ inline void hydrate_into_cache_view(
     std::unordered_map<int, const SparseMkkvLayer *> by_layer;
     for (const auto &l : plan.layers) by_layer[l.layer_id] = &l;
 
-    for (size_t bi = 0; bi < need_blocks; ++bi) {
-      auto regs = collect_block(blocks[bi]);
-      // Zero entire block first so untouched PagedWindow SWA layers and partial-block tails never leak stale data.
-      for (auto &r : regs) std::memset(r.ptr, 0, r.bytes);
-      // Pair data and scale regions per (spec, plane).
-      for (size_t ri = 0; ri < regs.size(); ++ri) {
-        const auto &r = regs[ri];
+    // Collect block pointers sequentially (CacheView::block_regions may not be thread-safe), then hydrate in parallel.
+    std::vector<std::vector<char *>> blk_ptrs(need_blocks);
+    for (size_t bi = 0u; bi < need_blocks; ++bi) {
+      blk_ptrs[bi] = detail::collect_block_ptrs(view, blocks[bi], meta);
+    }
+
+    mk_accel::parallel_for_throwing(need_blocks, 16u, [&](size_t bi) {
+      const auto &ptrs = blk_ptrs[bi];
+      for (size_t ri = 0u; ri < meta.size(); ++ri) std::memset(ptrs[ri], 0, meta[ri].bytes);
+      const uint32_t blk_start = static_cast<uint32_t>(bi * static_cast<size_t>(blk_toks));
+      for (size_t ri = 0u; ri < meta.size(); ++ri) {
+        const auto &r = meta[ri];
         if (r.scale) continue;
         const auto &cs = lay.specs[r.spec];
         if (cs.kind != core::CacheKind::PagedKV && cs.kind != core::CacheKind::PagedWindow) continue;
@@ -1969,33 +2297,29 @@ inline void hydrate_into_cache_view(
         }
         float *scale_ptr = nullptr;
         if (cs.scales) {
-          for (const auto &sr : regs) {
-            if (sr.scale && sr.spec == r.spec && sr.plane == r.plane) {
-              scale_ptr = reinterpret_cast<float *>(sr.ptr);
-              break;
-            }
-          }
-          if (!scale_ptr) throw Error(ErrorKind::Validation, "missing KV8 scale region in CacheView");
+          if (r.scale_reg_idx < 0) throw Error(ErrorKind::Validation, "missing KV8 scale region in CacheView");
+          scale_ptr = reinterpret_cast<float *>(ptrs[static_cast<size_t>(r.scale_reg_idx)]);
         }
         const std::vector<float> &vec = (cs.side == 0) ? src.k_htd : src.v_htd;
-        const uint32_t blk_start = static_cast<uint32_t>(bi * static_cast<size_t>(blk_toks));
         for (int off = 0; off < blk_toks; ++off) {
           const uint32_t pos = blk_start + static_cast<uint32_t>(off);
           if (pos < plan.start_pos || pos >= end_pos) continue;
           const size_t t_rel = pos - plan.start_pos;
           const float *row = vec.data() + (size_t{static_cast<size_t>(r.plane)} * plan.total_tokens + t_rel) * src.head_dim;
           if (cs.prec == core::Precision::I8) {
-            auto *dst = reinterpret_cast<int8_t *>(r.ptr) + size_t{static_cast<size_t>(off)} * src.head_dim;
+            auto *dst = reinterpret_cast<int8_t *>(ptrs[ri]) + size_t{static_cast<size_t>(off)} * src.head_dim;
             scale_ptr[off] = pack_kv8_row(row, src.head_dim, dst);
           } else if (cs.prec == core::Precision::BF16) {
-            auto bf = narrow_f32_checked(row, src.head_dim, false);
-            std::memcpy(r.ptr + size_t{static_cast<size_t>(off)} * src.head_dim * 2u, bf.data(), bf.size() * 2u);
+            auto *dst = reinterpret_cast<uint16_t *>(ptrs[ri]) + size_t{static_cast<size_t>(off)} * src.head_dim;
+            if (!mk_accel::narrow_f32_to_bf16_into(row, src.head_dim, dst)) {
+              throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+            }
           } else {
             throw Error(ErrorKind::UnsupportedRuntime, "unsupported KV precision in CacheView for MKKV");
           }
         }
       }
-    }
+    });
     return;
   }
 
@@ -2012,7 +2336,6 @@ inline void hydrate_into_cache_view(
       if (q.is_mtp) mtp_layer = &q;
       else qsa_by_layer[q.layer_id] = &q;
     }
-    // Map QSA layer_id -> ordinal index among QSA layers (for qsa_chunks indexing).
     std::unordered_map<int, int> qsa_ord;
     int ord = 0;
     for (uint16_t lid = 0; lid < target.layer_kinds.size(); ++lid) {
@@ -2027,13 +2350,18 @@ inline void hydrate_into_cache_view(
     std::unordered_map<int, const Qwen4GdnLayer *> gdn_by_layer;
     for (const auto &g : plan.gdn_layers) gdn_by_layer[g.layer_id] = &g;
 
-    for (size_t bi = 0; bi < need_blocks; ++bi) {
-      auto regs = collect_block(blocks[bi]);
-      for (auto &r : regs) std::memset(r.ptr, 0, r.bytes);
+    std::vector<std::vector<char *>> blk_ptrs(need_blocks);
+    for (size_t bi = 0u; bi < need_blocks; ++bi) {
+      blk_ptrs[bi] = detail::collect_block_ptrs(view, blocks[bi], meta);
+    }
+
+    mk_accel::parallel_for_throwing(need_blocks, 16u, [&](size_t bi) {
+      const auto &ptrs = blk_ptrs[bi];
+      for (size_t ri = 0u; ri < meta.size(); ++ri) std::memset(ptrs[ri], 0, meta[ri].bytes);
       const uint32_t blk_start = static_cast<uint32_t>(bi * static_cast<size_t>(blk_toks));
 
-      // 1. PagedKV (QSA + optional MTP K/V).
-      for (const auto &r : regs) {
+      for (size_t ri = 0u; ri < meta.size(); ++ri) {
+        const auto &r = meta[ri];
         if (r.scale) continue;
         const auto &cs = lay.specs[r.spec];
         if (cs.kind != core::CacheKind::PagedKV) continue;
@@ -2047,13 +2375,8 @@ inline void hydrate_into_cache_view(
         if (!src) continue;
         float *scale_ptr = nullptr;
         if (cs.scales) {
-          for (const auto &sr : regs) {
-            if (sr.scale && sr.spec == r.spec && sr.plane == r.plane) {
-              scale_ptr = reinterpret_cast<float *>(sr.ptr);
-              break;
-            }
-          }
-          if (!scale_ptr) throw Error(ErrorKind::Validation, "missing KV8 scale region in CacheView");
+          if (r.scale_reg_idx < 0) throw Error(ErrorKind::Validation, "missing KV8 scale region in CacheView");
+          scale_ptr = reinterpret_cast<float *>(ptrs[static_cast<size_t>(r.scale_reg_idx)]);
         }
         const std::vector<float> &vec = (cs.side == 0) ? src->k_htd : src->v_htd;
         for (int off = 0; off < blk_toks; ++off) {
@@ -2061,18 +2384,19 @@ inline void hydrate_into_cache_view(
           if (pos >= plan.n_pos) break;
           const float *row = vec.data() + (size_t{static_cast<size_t>(r.plane)} * plan.n_pos + pos) * plan.head_dim;
           if (cs.prec == core::Precision::I8) {
-            auto *dst = reinterpret_cast<int8_t *>(r.ptr) + size_t{static_cast<size_t>(off)} * plan.head_dim;
+            auto *dst = reinterpret_cast<int8_t *>(ptrs[ri]) + size_t{static_cast<size_t>(off)} * plan.head_dim;
             scale_ptr[off] = pack_kv8_row(row, plan.head_dim, dst);
           } else if (cs.prec == core::Precision::BF16) {
-            auto bf = narrow_f32_checked(row, plan.head_dim, false);
-            std::memcpy(r.ptr + size_t{static_cast<size_t>(off)} * plan.head_dim * 2u, bf.data(), bf.size() * 2u);
+            auto *dst = reinterpret_cast<uint16_t *>(ptrs[ri]) + size_t{static_cast<size_t>(off)} * plan.head_dim;
+            if (!mk_accel::narrow_f32_to_bf16_into(row, plan.head_dim, dst)) {
+              throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+            }
           } else {
             throw Error(ErrorKind::UnsupportedRuntime, "unsupported KV precision in CacheView for MHSP");
           }
         }
       }
 
-      // 2. PagedIndex (QSA raw indexer ring tail + pooled keys via exact qsa_chunks offsets).
       if (qsa_chunks && !qsa_chunks->empty() && first_qsa_pool >= 0) {
         const size_t n_qsa_lay = qsa_chunks->size() / 2u;
         const int H = static_cast<int>(plan.n_kv_heads);
@@ -2082,10 +2406,11 @@ inline void hydrate_into_cache_view(
           const int side = (reg_idx / H) % 2;
           const int plane = reg_idx % H;
           const int want_pool = first_qsa_pool + pl;
-          for (const auto &r : regs) {
+          for (size_t ri = 0u; ri < meta.size(); ++ri) {
+            const auto &r = meta[ri];
             if (!r.scale && lay.specs[r.spec].pool == want_pool && lay.specs[r.spec].side == side && r.plane == plane) {
               if (ch.second > r.bytes) throw Error(ErrorKind::Validation, "qsa_chunks offset exceeds region");
-              return {r.ptr + ch.second, r.bytes - ch.second};
+              return {ptrs[ri] + ch.second, r.bytes - ch.second};
             }
           }
           return {nullptr, 0u};
@@ -2095,7 +2420,6 @@ inline void hydrate_into_cache_view(
           auto oit = qsa_ord.find(q.layer_id);
           if (oit == qsa_ord.end() || static_cast<size_t>(oit->second) >= n_qsa_lay) continue;
           const size_t qi = static_cast<size_t>(oit->second);
-          // Raw indexer tail keys (in the final block covering [n_pos - tail_len .. n_pos)).
           if (!q.raw_index_tail.empty() && q.raw_index_tail_len > 0u) {
             auto [dst, avail] = find_qsa_ptr((*qsa_chunks)[qi]);
             if (dst) {
@@ -2107,45 +2431,50 @@ inline void hydrate_into_cache_view(
                 if (byte_off + size_t{plan.idx_hd} * 2u > avail) {
                   throw Error(ErrorKind::Validation, "MHSP raw indexer tail exceeds PagedIndex chunk");
                 }
-                auto bf = narrow_f32_checked(q.raw_index_tail.data() + size_t{m} * plan.idx_hd, plan.idx_hd, false);
-                std::memcpy(dst + byte_off, bf.data(), bf.size() * 2u);
+                if (!mk_accel::narrow_f32_to_bf16_into(
+                        q.raw_index_tail.data() + size_t{m} * plan.idx_hd, plan.idx_hd,
+                        reinterpret_cast<uint16_t *>(dst + byte_off))) {
+                  throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+                }
               }
             }
           }
-          // Pooled indexer keys ([n_pool][idx_hd], qsa_ratio tokens per group).
           if (!q.pooled_index_keys.empty() && q.n_pool > 0u && qsa_ratio > 0) {
             auto [dst, avail] = find_qsa_ptr((*qsa_chunks)[n_qsa_lay + qi]);
             if (dst) {
               const uint32_t groups_per_blk = static_cast<uint32_t>(blk_toks / qsa_ratio);
               const uint32_t grp_start = static_cast<uint32_t>(bi) * groups_per_blk;
-              for (uint32_t g = 0; g < groups_per_blk; ++g) {
-                const uint32_t gi = grp_start + g;
-                if (gi >= q.n_pool) break;
-                const size_t byte_off = size_t{g} * plan.idx_hd * 2u;
-                if (byte_off + size_t{plan.idx_hd} * 2u > avail) {
+              if (grp_start < q.n_pool) {
+                const uint32_t g_cnt = std::min(groups_per_blk, q.n_pool - grp_start);
+                const size_t need_bytes = size_t{g_cnt} * plan.idx_hd * 2u;
+                if (need_bytes > avail) {
                   throw Error(ErrorKind::Validation, "MHSP pooled indexer keys exceed PagedIndex chunk");
                 }
-                auto bf = narrow_f32_checked(q.pooled_index_keys.data() + size_t{gi} * plan.idx_hd, plan.idx_hd, false);
-                std::memcpy(dst + byte_off, bf.data(), bf.size() * 2u);
+                if (!mk_accel::narrow_f32_to_bf16_into(
+                        q.pooled_index_keys.data() + size_t{grp_start} * plan.idx_hd,
+                        size_t{g_cnt} * plan.idx_hd, reinterpret_cast<uint16_t *>(dst))) {
+                  throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+                }
               }
             }
           }
         }
       }
-    }
+    });
 
-    // 3. Slot state (PLE history + GDN conv BF16 + GDN SSM FP32).
     if (slot >= 0) {
-      auto sregs = collect_slot(slot);
+      auto sregs = detail::collect_slot_regs(view, lay, slot);
       for (auto &sr : sregs) {
         std::memset(sr.ptr, 0, sr.bytes);
         const auto &cs = lay.specs[sr.spec];
         if (cs.kind == core::CacheKind::SlotFixed && cs.name == "ple") {
           if (!plan.ple_conv.empty()) {
-            auto bf = narrow_f32_checked(plan.ple_conv.data(), plan.ple_conv.size(), false);
-            const size_t nb = bf.size() * 2u;
+            const size_t nb = plan.ple_conv.size() * 2u;
             if (nb > sr.bytes) throw Error(ErrorKind::Validation, "MHSP ple_conv exceeds SlotFixed ple buffer");
-            std::memcpy(sr.ptr, bf.data(), nb);
+            if (!mk_accel::narrow_f32_to_bf16_into(
+                    plan.ple_conv.data(), plan.ple_conv.size(), reinterpret_cast<uint16_t *>(sr.ptr))) {
+              throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+            }
           }
         } else if (cs.kind == core::CacheKind::SlotRecurrent) {
           auto it = gdn_by_layer.find(cs.layer);
@@ -2154,10 +2483,12 @@ inline void hydrate_into_cache_view(
           const bool is_conv = cs.name.size() >= 5u && cs.name.compare(cs.name.size() - 5u, 5u, ".conv") == 0;
           const bool is_ssm = cs.name.size() >= 4u && cs.name.compare(cs.name.size() - 4u, 4u, ".ssm") == 0;
           if (is_conv && !gd.conv_state.empty()) {
-            auto bf = narrow_f32_checked(gd.conv_state.data(), gd.conv_state.size(), false);
-            const size_t nb = bf.size() * 2u;
+            const size_t nb = gd.conv_state.size() * 2u;
             if (nb != sr.bytes) throw Error(ErrorKind::Validation, "MHSP GDN conv_state size disagrees with slot spec");
-            std::memcpy(sr.ptr, bf.data(), nb);
+            if (!mk_accel::narrow_f32_to_bf16_into(
+                    gd.conv_state.data(), gd.conv_state.size(), reinterpret_cast<uint16_t *>(sr.ptr))) {
+              throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+            }
           } else if (is_ssm && !gd.recurrent_state.empty()) {
             for (float v : gd.recurrent_state) {
               if (!std::isfinite(v)) throw Error(ErrorKind::Validation, "non-finite MHSP GDN recurrent_state");
@@ -2178,8 +2509,659 @@ inline void hydrate_into_cache_view(
   throw Error(ErrorKind::UnsupportedArchitecture, "CHSP hydration is unsupported on inferd CacheView");
 }
 
+// Zero-FP32 direct wire -> CacheView live hydration path for Scheduler admission.
+// Validates security, salt, geometry, and wire finiteness/canonicality BEFORE mutating any CacheView memory
+// (100% atomic on error), then hydrates directly from wire bytes into CacheView in parallel across blocks.
+inline void load_and_hydrate_into_cache_view(
+    const Policy &policy,
+    const TargetSpec &target,
+    const std::vector<PageSpec> &specs,
+    const std::optional<std::string> &req_sys_sha,
+    const std::string &expected_salt,
+    core::CacheView &view,
+    const std::vector<int> &blocks,
+    int slot,
+    const std::vector<std::pair<int, size_t>> *qsa_chunks,
+    int qsa_ratio,
+    int &out_end_pos,
+    std::vector<int> &out_prefix_tokens) {
+  if (!policy.enabled()) {
+    throw Error(ErrorKind::Disabled, "MongrelKV page loading is disabled; set INFERD_MONGREL_KV_DIR");
+  }
+  if (specs.empty() || specs.size() > policy.max_pages_per_request) {
+    throw Error(ErrorKind::InvalidRequest, "MongrelKV page count outside [1, max_pages_per_request]");
+  }
+  auto ct_eq_salt = [](const std::string &a, const std::string &b) {
+    return a.size() == b.size() && mk_ct_eq(a.data(), b.data(), a.size()) != 0;
+  };
+
+  auto first = detail::load_bundle(policy, specs[0]);
+  const mk_format_t fmt = mk_detect_format(first.blob.data(), first.blob.size());
+  const core::CacheLayout &lay = view.layout();
+  const int blk_toks = lay.page_tokens > 0 ? lay.page_tokens : KV_BLOCK;
+  const auto meta = detail::build_block_layout_meta(lay);
+
+  if (fmt == MK_FORMAT_MKKV) {
+    if (target.kind != TargetKind::HybridSparseAttention) {
+      detail::verify_bundle_security(policy, specs[0], first, /*is_hybrid=*/false, req_sys_sha);
+      detail::MkkvGuard probe;
+      const mk_status_t st = mk_mkkv_parse(first.blob.data(), first.blob.size(),
+                                           policy.strict_bolt_geometry ? 1 : 0, &probe.page);
+      if (st != MK_OK) throw_mk(st, "MKKV binary parse failed");
+      throw Error(ErrorKind::UnsupportedArchitecture, "MKKV unsupported on inferd family " + target.family);
+    }
+    detail::check_kv_prec(target.kv_prec);
+    std::vector<detail::Bundle> bundles;
+    bundles.reserve(specs.size());
+    bundles.push_back(std::move(first));
+    for (size_t i = 1u; i < specs.size(); ++i) {
+      auto nxt = detail::load_bundle(policy, specs[i]);
+      if (mk_detect_format(nxt.blob.data(), nxt.blob.size()) != MK_FORMAT_MKKV) {
+        throw Error(ErrorKind::InvalidRequest, "cannot mix non-MKKV pages in mongrel_kv_pages");
+      }
+      bundles.push_back(std::move(nxt));
+    }
+
+    const auto &tenant = specs[0].tenant_id;
+    std::vector<detail::MkkvGuard> pages;
+    std::vector<int64_t> deltas;
+    std::vector<uint32_t> page_starts;
+    uint32_t start_pos = 0u, cursor = 0u, total_tokens = 0u;
+    mk_mkkv_scope_t common_scope = MK_SCOPE_FA_5_11_17_23;
+    uint16_t common_heads = 0u;
+    std::vector<uint16_t> common_layer_ids;
+    std::vector<uint16_t> unpop_swa;
+
+    for (size_t i = 0u; i < specs.size(); ++i) {
+      if (specs[i].tenant_id != tenant) {
+        throw Error(ErrorKind::Security, "composed MKKV pages must share identical tenant_id");
+      }
+      detail::verify_bundle_security(policy, specs[i], bundles[i], /*is_hybrid=*/false, req_sys_sha);
+      detail::MkkvGuard g;
+      const mk_status_t st = mk_mkkv_parse(bundles[i].blob.data(), bundles[i].blob.size(),
+                                           policy.strict_bolt_geometry ? 1 : 0, &g.page);
+      if (st != MK_OK) throw_mk(st, "MKKV binary parse failed");
+
+      const uint32_t pos_off = (i == 0u)
+                                   ? specs[0].pos_offset.value_or(0u)
+                                   : [&] {
+                                       if (specs[i].pos_offset && *specs[i].pos_offset != cursor) {
+                                         throw Error(ErrorKind::Validation,
+                                                     "composed MKKV pos_offset must equal contiguous cursor");
+                                       }
+                                       return cursor;
+                                     }();
+      if (i == 0u) start_pos = cursor = pos_off;
+      const uint32_t p_orig =
+          (bundles[i].manifest.valid && bundles[i].manifest.m.has_captured_token_origin)
+              ? bundles[i].manifest.m.captured_token_origin
+              : 0u;
+      const int64_t delta = static_cast<int64_t>(pos_off) - static_cast<int64_t>(p_orig);
+
+      if (target.layer_kinds.size() != target.num_layers) {
+        throw Error(ErrorKind::UnsupportedArchitecture, "MKKV target layer schedule mismatch");
+      }
+      std::vector<uint16_t> populated;
+      populated.reserve(g.page.n_layers);
+      size_t covered_global = 0u, covered_swa = 0u;
+      for (uint16_t li = 0u; li < g.page.n_layers; ++li) {
+        const auto &lv = g.page.layers[li];
+        if (lv.layer_id >= target.num_layers) {
+          throw Error(ErrorKind::UnsupportedArchitecture, "MKKV layer_id exceeds target num_layers");
+        }
+        const bool is_glob = target.layer_kinds[lv.layer_id] == LayerKind::Global;
+        if ((lv.is_global != 0u) != is_glob) {
+          throw Error(ErrorKind::UnsupportedArchitecture, "MKKV layer is_global disagrees with target");
+        }
+        if (g.page.n_kv_heads != target.kv_heads_for_layer(is_glob)) {
+          throw Error(ErrorKind::UnsupportedArchitecture, "MKKV n_kv_heads disagrees with target");
+        }
+        if (lv.head_dim != (is_glob ? target.global_head_dim : target.local_head_dim)) {
+          throw Error(ErrorKind::UnsupportedArchitecture, "MKKV layer head_dim disagrees with target");
+        }
+        if (!is_glob && delta != 0) {
+          throw Error(ErrorKind::Validation, "MKKV local SWA layer cannot be RoPE-rebased with non-zero delta_pos");
+        }
+        if (is_glob && delta != 0 && target.has_k_norm_after_rope) {
+          throw Error(ErrorKind::Validation, "MKKV global layer cannot be rebased when K-norm is post-RoPE");
+        }
+        if (is_glob) ++covered_global;
+        else ++covered_swa;
+        populated.push_back(lv.layer_id);
+      }
+      size_t total_global = 0u, total_swa = 0u;
+      for (uint16_t lid = 0u; lid < target.num_layers; ++lid) {
+        if (target.layer_kinds[lid] == LayerKind::Global) ++total_global;
+        else if (target.layer_kinds[lid] == LayerKind::SlidingWindow) ++total_swa;
+      }
+      if (covered_global != total_global) {
+        throw Error(ErrorKind::UnsupportedArchitecture,
+                    "MKKV page must cover all global attention layers of target model");
+      }
+      if (covered_swa != 0u && covered_swa != total_swa && g.page.scope != MK_SCOPE_FA_PLUS_22) {
+        throw Error(ErrorKind::UnsupportedArchitecture,
+                    "MKKV SWA layers must be either all covered or zero covered (sparse global-only)");
+      }
+      if (specs.size() > 1u && covered_swa > 0u) {
+        throw Error(ErrorKind::Validation,
+                    "multi-page MKKV stacking is forbidden when local SWA layers are present");
+      }
+      std::vector<uint16_t> sorted_pop = populated;
+      std::sort(sorted_pop.begin(), sorted_pop.end());
+      if (std::adjacent_find(sorted_pop.begin(), sorted_pop.end()) != sorted_pop.end()) {
+        throw Error(ErrorKind::Validation, "duplicate layer_id in MKKV page");
+      }
+      if (i == 0u) {
+        common_scope = g.page.scope;
+        common_heads = g.page.n_kv_heads;
+        common_layer_ids = sorted_pop;
+        for (uint16_t lid = 0u; lid < target.num_layers; ++lid) {
+          if (target.layer_kinds[lid] == LayerKind::SlidingWindow &&
+              !std::binary_search(sorted_pop.begin(), sorted_pop.end(), lid)) {
+            unpop_swa.push_back(lid);
+          }
+        }
+      } else if (g.page.scope != common_scope || g.page.n_kv_heads != common_heads ||
+                 sorted_pop != common_layer_ids) {
+        throw Error(ErrorKind::Validation,
+                    "composed MKKV pages must share scope, n_kv_heads, and exact populated layer set");
+      }
+      if (g.page.n_tokens > std::numeric_limits<uint32_t>::max() - cursor ||
+          g.page.n_tokens > std::numeric_limits<uint32_t>::max() - total_tokens) {
+        throw Error(ErrorKind::Validation, "MKKV token offset overflow");
+      }
+      page_starts.push_back(total_tokens);
+      cursor += g.page.n_tokens;
+      total_tokens += g.page.n_tokens;
+      if (cursor > policy.max_total_tokens || cursor > target.max_context_tokens) {
+        throw Error(ErrorKind::Validation, "MKKV composed end position exceeds context limit");
+      }
+      pages.push_back(std::move(g));
+      deltas.push_back(delta);
+    }
+
+    if (start_pos != 0u) {
+      throw Error(ErrorKind::Validation, "live scheduler admission requires pos_offset == 0");
+    }
+    if (!unpop_swa.empty()) {
+      throw Error(ErrorKind::UnsupportedRuntime,
+                  "Metal PagedWindow attention does not yet mask unpopulated SWA prefix slots (full-layer MKKV or CUDA GL required)");
+    }
+
+    std::vector<std::string> shas;
+    shas.reserve(bundles.size());
+    for (const auto &b : bundles) shas.push_back(b.blob_sha256);
+    std::optional<std::string> eff_sys = req_sys_sha ? req_sys_sha : policy.expected_system_prompt_sha256;
+    if (!eff_sys && bundles[0].manifest.valid && bundles[0].manifest.m.has_system_prompt_sha256) {
+      eff_sys = detail::mk_str_opt(bundles[0].manifest.m.system_prompt_sha256);
+    }
+    std::optional<std::string> eff_fp =
+        policy.expected_base_fingerprint ? policy.expected_base_fingerprint : specs[0].expected_base_fingerprint;
+    if (!eff_fp && bundles[0].manifest.valid && bundles[0].manifest.m.has_base_fingerprint &&
+        bundles[0].manifest.m.base_fingerprint.has_vo_basis_sha256) {
+      eff_fp = detail::mk_str_opt(bundles[0].manifest.m.base_fingerprint.vo_basis_sha256);
+    }
+    const auto iso = compute_isolation_token(tenant, shas, eff_sys, eff_fp, start_pos);
+    if (!ct_eq_salt(iso.isolation_key, expected_salt)) {
+      throw Error(ErrorKind::Security, "isolation salt mismatch between frontend and engine");
+    }
+
+    const size_t need_blocks = (static_cast<size_t>(total_tokens) + static_cast<size_t>(blk_toks) - 1u) /
+                               static_cast<size_t>(blk_toks);
+    if (blocks.size() < need_blocks) {
+      throw Error(ErrorKind::Validation, "insufficient allocated KV blocks for MKKV hydration");
+    }
+
+    // Build per-(page, layer_id) index map + validate ALL wire tensors & CacheView shapes BEFORE mutating CacheView!
+    const size_t n_lay = pages[0].page.n_layers;
+    std::unordered_map<int, size_t> lay_ord_by_id;
+    lay_ord_by_id.reserve(n_lay);
+    std::vector<std::vector<const mk_mkkv_layer_view_t *>> page_lv(pages.size(), std::vector<const mk_mkkv_layer_view_t *>(n_lay, nullptr));
+    for (size_t li = 0u; li < n_lay; ++li) {
+      const uint16_t lid = pages[0].page.layers[li].layer_id;
+      lay_ord_by_id[lid] = li;
+      for (size_t pi = 0u; pi < pages.size(); ++pi) {
+        const auto &pg = pages[pi].page;
+        for (size_t k = 0u; k < pg.n_layers; ++k) {
+          if (pg.layers[k].layer_id == lid) { page_lv[pi][li] = &pg.layers[k]; break; }
+        }
+        if (!page_lv[pi][li]) throw Error(ErrorKind::Validation, "composed MKKV layer mismatch");
+      }
+    }
+    for (size_t ri = 0u; ri < meta.size(); ++ri) {
+      const auto &r = meta[ri];
+      if (r.scale) continue;
+      const auto &cs = lay.specs[r.spec];
+      if (cs.kind != core::CacheKind::PagedKV && cs.kind != core::CacheKind::PagedWindow) continue;
+      auto it = lay_ord_by_id.find(cs.layer);
+      if (it == lay_ord_by_id.end()) continue;
+      const auto *lv0 = page_lv[0][it->second];
+      if (cs.row_elems != lv0->head_dim || r.plane >= common_heads) {
+        throw Error(ErrorKind::UnsupportedArchitecture, "CacheView layer shape disagrees with MKKV layer");
+      }
+      if (cs.scales && r.scale_reg_idx < 0) {
+        throw Error(ErrorKind::Validation, "missing KV8 scale region in CacheView");
+      }
+      if (cs.prec != core::Precision::I8 && cs.prec != core::Precision::BF16) {
+        throw Error(ErrorKind::UnsupportedRuntime, "unsupported KV precision in CacheView for MKKV");
+      }
+    }
+    // Parallel zero-allocation wire finiteness & canonicality gate (keeps CacheView 100% atomic on corrupt payloads!).
+    mk_accel::parallel_for_throwing(pages.size() * n_lay, 16u, [&](size_t idx) {
+      const size_t pi = idx / n_lay;
+      const size_t li = idx % n_lay;
+      const auto &pg = pages[pi].page;
+      const auto &lv = *page_lv[pi][li];
+      const size_t nel = static_cast<size_t>(pg.n_tokens) * common_heads * lv.head_dim;
+      const int wk = mk_accel::mkkv_validate_tensor_wire(
+          lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len, static_cast<int>(lv.quant), nel);
+      if (wk != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(wk), "MKKV K wire validation failed");
+      const int wv = mk_accel::mkkv_validate_tensor_wire(
+          lv.v_data, lv.v_data_len, lv.v_scales_f16, lv.v_scales_len, static_cast<int>(lv.quant), nel);
+      if (wv != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(wv), "MKKV V wire validation failed");
+    });
+
+    std::vector<std::vector<char *>> blk_ptrs(need_blocks);
+    for (size_t bi = 0u; bi < need_blocks; ++bi) {
+      blk_ptrs[bi] = detail::collect_block_ptrs(view, blocks[bi], meta);
+    }
+
+    // Parallel direct wire -> CacheView hydration (zero full-layer FP32 buffers!).
+    mk_accel::parallel_for_throwing(need_blocks, 16u, [&](size_t bi) {
+      const auto &ptrs = blk_ptrs[bi];
+      for (size_t ri = 0u; ri < meta.size(); ++ri) std::memset(ptrs[ri], 0, meta[ri].bytes);
+      const uint32_t blk_start = static_cast<uint32_t>(bi * static_cast<size_t>(blk_toks));
+      std::vector<float> row_scratch;
+
+      for (size_t ri = 0u; ri < meta.size(); ++ri) {
+        const auto &r = meta[ri];
+        if (r.scale) continue;
+        const auto &cs = lay.specs[r.spec];
+        if (cs.kind != core::CacheKind::PagedKV && cs.kind != core::CacheKind::PagedWindow) continue;
+        auto it = lay_ord_by_id.find(cs.layer);
+        if (it == lay_ord_by_id.end()) continue;
+        const size_t li = it->second;
+        const size_t hd = page_lv[0][li]->head_dim;
+        const bool is_glob = page_lv[0][li]->is_global != 0u;
+        const bool is_k = (cs.side == 0);
+        float *scale_ptr = cs.scales ? reinterpret_cast<float *>(ptrs[static_cast<size_t>(r.scale_reg_idx)]) : nullptr;
+
+        for (int off = 0; off < blk_toks; ++off) {
+          const uint32_t pos = blk_start + static_cast<uint32_t>(off);
+          if (pos >= total_tokens) break;
+          // Find owning page (typically 1 page; binary search for multi-page).
+          size_t pi = 0u;
+          if (pages.size() > 1u) {
+            auto up = std::upper_bound(page_starts.begin(), page_starts.end(), pos);
+            pi = static_cast<size_t>(std::distance(page_starts.begin(), up) - 1);
+          }
+          const auto &pg = pages[pi].page;
+          const auto &lv = *page_lv[pi][li];
+          const uint32_t local_t = pos - page_starts[pi];
+          const size_t total_el = static_cast<size_t>(pg.n_tokens) * common_heads * hd;
+          const size_t elem_off = (static_cast<size_t>(local_t) * common_heads + static_cast<size_t>(r.plane)) * hd;
+          const uint8_t *src_d = is_k ? lv.k_data : lv.v_data;
+          const size_t src_dl = is_k ? lv.k_data_len : lv.v_data_len;
+          const uint8_t *src_s = is_k ? lv.k_scales_f16 : lv.v_scales_f16;
+          const size_t src_sl = is_k ? lv.k_scales_len : lv.v_scales_len;
+          const bool need_rope = is_k && deltas[pi] != 0 && is_glob && target.global_rope_dim > 0u;
+
+          if (cs.prec == core::Precision::BF16 && !need_rope) {
+            auto *dst = reinterpret_cast<uint16_t *>(ptrs[ri]) + static_cast<size_t>(off) * hd;
+            const int w = mk_accel::mkkv_dequant_range_to_bf16(
+                src_d, src_dl, src_s, src_sl, static_cast<int>(lv.quant), total_el, elem_off, hd, dst);
+            if (w != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(w), "MKKV direct BF16 dequantize failed");
+          } else {
+            if (row_scratch.size() < hd) row_scratch.resize(hd);
+            const int w = mk_accel::mkkv_dequant_range_to_f32(
+                src_d, src_dl, src_s, src_sl, static_cast<int>(lv.quant), total_el, elem_off, hd, row_scratch.data());
+            if (w != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(w), "MKKV row dequantize failed");
+            if (need_rope) {
+              mk_rope_params_t rp{};
+              rp.style = target.rope_style;
+              rp.head_dim = hd;
+              rp.rope_dim = target.global_rope_dim;
+              rp.rope_base = target.global_rope_base;
+              rp.freq_scale = 1.0;
+              rp.has_k_norm_after_rope = target.has_k_norm_after_rope ? 1 : 0;
+              if (mk_status_t rst = mk_rope_rebase_keys_f32(row_scratch.data(), 1u, deltas[pi], &rp); rst != MK_OK) {
+                throw_mk(rst, "MKKV FP64 RoPE rebasing failed");
+              }
+            }
+            if (cs.prec == core::Precision::I8) {
+              auto *dst = reinterpret_cast<int8_t *>(ptrs[ri]) + static_cast<size_t>(off) * hd;
+              scale_ptr[off] = pack_kv8_row(row_scratch.data(), hd, dst);
+            } else {
+              auto *dst = reinterpret_cast<uint16_t *>(ptrs[ri]) + static_cast<size_t>(off) * hd;
+              if (!mk_accel::narrow_f32_to_bf16_into(row_scratch.data(), hd, dst)) {
+                throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+              }
+            }
+          }
+        }
+      }
+    });
+
+    out_end_pos = static_cast<int>(total_tokens);
+    out_prefix_tokens.assign(static_cast<size_t>(out_end_pos), 0);
+    return;
+  }
+
+  if (fmt == MK_FORMAT_MHSP) {
+    if (target.kind != TargetKind::QwenHybrid) {
+      detail::verify_bundle_security(policy, specs[0], first, /*is_hybrid=*/true, req_sys_sha);
+      detail::MhspGuard probe;
+      if (mk_status_t st = mk_mhsp_decode(first.blob.data(), first.blob.size(), &probe.page); st != MK_OK) {
+        throw_mk(st, "MHSP decode failed");
+      }
+      detail::validate_mhsp_internal(probe.page);
+      detail::verify_hybrid_manifest_and_envelope(policy, specs[0], first, probe.page.envelope);
+      throw Error(ErrorKind::UnsupportedArchitecture, "MHSP unsupported on inferd family " + target.family);
+    }
+    if (specs.size() > 1u) throw Error(ErrorKind::InvalidRequest, "MHSP cannot be composed in mongrel_kv_pages");
+    if (specs[0].pos_offset && *specs[0].pos_offset != 0u) {
+      throw Error(ErrorKind::Validation, "MHSP requires pos_offset == 0");
+    }
+    detail::check_kv_prec(target.kv_prec);
+    if (target.state_bf16) {
+      throw Error(ErrorKind::UnsupportedRuntime, "MHSP FP32 recurrent restoration fails closed under STATE_BF16=1");
+    }
+    detail::verify_bundle_security(policy, specs[0], first, /*is_hybrid=*/true, req_sys_sha);
+    detail::MhspGuard g;
+    if (mk_status_t st = mk_mhsp_decode(first.blob.data(), first.blob.size(), &g.page); st != MK_OK) {
+      throw_mk(st, "MHSP decode failed");
+    }
+    detail::validate_mhsp_internal(g.page);
+    detail::verify_hybrid_manifest_and_envelope(policy, specs[0], first, g.page.envelope);
+    const auto &h = g.page.header;
+    auto eq = [](const char *name, uint32_t a, uint32_t b) {
+      if (a != b) throw Error(ErrorKind::UnsupportedArchitecture, std::string("MHSP ") + name + " mismatch");
+    };
+    eq("hidden", h.hidden, target.hidden);
+    eq("n_layers", h.n_layers, target.num_layers);
+    eq("n_qsa", h.n_qsa, target.n_qsa);
+    eq("n_gdn", h.n_gdn, target.n_gdn);
+    eq("n_kv_heads", h.n_kv_heads, target.num_kv_heads);
+    eq("head_dim", h.head_dim, target.global_head_dim);
+    eq("idx_hd", h.idx_hd, target.idx_hd);
+    eq("idx_kpool", h.idx_kpool, target.idx_kpool);
+    eq("ple_index", h.ple_index, target.ple_index);
+    eq("hc", h.hc, target.hc);
+    eq("gdn_nk", h.gdn_nk, target.gdn_nk);
+    eq("gdn_nv", h.gdn_nv, target.gdn_nv);
+    eq("gdn_dk", h.gdn_dk, target.gdn_dk);
+    eq("gdn_dv", h.gdn_dv, target.gdn_dv);
+    eq("gdn_dconv", h.gdn_dconv, target.gdn_dconv);
+    eq("ple_conv_k", h.ple_conv_k, target.ple_conv_k);
+    eq("ple_ngram", h.ple_ngram, target.ple_ngram);
+    eq("vocab", h.vocab, target.vocab);
+    const uint32_t n_pos = g.page.envelope.n_pos;
+    if (n_pos > target.max_context_tokens || n_pos > policy.max_total_tokens) {
+      throw Error(ErrorKind::Validation, "MHSP n_pos exceeds context limit");
+    }
+
+    std::unordered_map<int, const mk_mhsp_layer_t *> qsa_by_layer, gdn_by_layer;
+    const mk_mhsp_layer_t *mtp_layer = nullptr;
+    std::vector<bool> seen_lids(target.num_layers, false);
+    uint32_t seen_qsa = 0u, seen_gdn = 0u;
+    bool seen_mtp = false;
+    for (size_t i = 0u; i < g.page.n_layer_rows; ++i) {
+      const auto &l = g.page.layers[i];
+      if (l.row.layer_type == MK_MHSP_LAYER_TYPE_QSA || l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP) {
+        const bool is_mtp = l.row.layer_type == MK_MHSP_LAYER_TYPE_MTP;
+        if (is_mtp) {
+          if (h.has_mtp == 0u) throw Error(ErrorKind::Validation, "MHSP MTP layer row present while has_mtp == 0");
+          if (seen_mtp) throw Error(ErrorKind::Validation, "duplicate MTP layer row in MHSP page");
+          seen_mtp = true;
+          mtp_layer = &l;
+        } else {
+          if (l.row.layer_id >= target.layer_kinds.size() || target.layer_kinds[l.row.layer_id] != LayerKind::Qsa) {
+            throw Error(ErrorKind::UnsupportedArchitecture, "MHSP QSA layer_id disagrees with target schedule");
+          }
+          if (seen_lids[l.row.layer_id]) throw Error(ErrorKind::Validation, "duplicate layer_id in MHSP page");
+          seen_lids[l.row.layer_id] = true;
+          ++seen_qsa;
+          if ((l.row.presence & MK_MHSP_PRESENCE_INDEXER) != 0u && l.row.pool_stride != target.idx_kpool) {
+            throw Error(ErrorKind::UnsupportedArchitecture, "MHSP QSA pool_stride disagrees with target idx_kpool");
+          }
+          qsa_by_layer[l.row.layer_id] = &l;
+        }
+        if (!l.k_bytes || !l.v_bytes) throw Error(ErrorKind::Validation, "MHSP QSA missing K/V");
+        if (!is_mtp && (n_pos > 0u || l.row.n_pool > 0u) && !l.indexer_ring) {
+          throw Error(ErrorKind::Validation, "MHSP QSA missing required indexer ring");
+        }
+        if (l.indexer_ring && l.indexer_ring_len != MK_MHSP_INDEXER_RING_ENTRIES * size_t{h.idx_hd}) {
+          throw Error(ErrorKind::Validation, "MHSP indexer ring length disagrees with 64 * idx_hd");
+        }
+      } else if (l.row.layer_type == MK_MHSP_LAYER_TYPE_GDN) {
+        if (l.row.layer_id >= target.layer_kinds.size() || target.layer_kinds[l.row.layer_id] != LayerKind::Gdn) {
+          throw Error(ErrorKind::UnsupportedArchitecture, "MHSP GDN layer_id disagrees with target schedule");
+        }
+        if (seen_lids[l.row.layer_id]) throw Error(ErrorKind::Validation, "duplicate layer_id in MHSP page");
+        seen_lids[l.row.layer_id] = true;
+        ++seen_gdn;
+        if (n_pos > 0u && (!l.gdn_conv_state || !l.gdn_state)) {
+          throw Error(ErrorKind::Validation, "MHSP GDN missing required conv_state or recurrent_state");
+        }
+        gdn_by_layer[l.row.layer_id] = &l;
+      } else {
+        throw Error(ErrorKind::Validation, "unknown MHSP layer_type");
+      }
+    }
+    if (seen_qsa != target.n_qsa || seen_gdn != target.n_gdn) {
+      throw Error(ErrorKind::UnsupportedArchitecture, "MHSP layer coverage incomplete for target QSA/GDN schedule");
+    }
+
+    std::optional<std::string> eff_sys = req_sys_sha ? req_sys_sha : policy.expected_system_prompt_sha256;
+    if (!eff_sys && first.manifest.valid && first.manifest.m.has_system_prompt_sha256) {
+      eff_sys = detail::mk_str_opt(first.manifest.m.system_prompt_sha256);
+    }
+    std::optional<std::string> eff_fp =
+        policy.expected_base_fingerprint ? policy.expected_base_fingerprint : specs[0].expected_base_fingerprint;
+    if (!eff_fp && first.manifest.valid && first.manifest.m.has_base_fingerprint &&
+        first.manifest.m.base_fingerprint.has_vo_basis_sha256) {
+      eff_fp = detail::mk_str_opt(first.manifest.m.base_fingerprint.vo_basis_sha256);
+    }
+    const auto iso = compute_isolation_token(specs[0].tenant_id, {first.blob_sha256}, eff_sys, eff_fp, 0u);
+    if (!ct_eq_salt(iso.isolation_key, expected_salt)) {
+      throw Error(ErrorKind::Security, "isolation salt mismatch between frontend and engine");
+    }
+
+    const size_t need_blocks = (static_cast<size_t>(n_pos) + static_cast<size_t>(blk_toks) - 1u) /
+                               static_cast<size_t>(blk_toks);
+    if (blocks.size() < need_blocks) {
+      throw Error(ErrorKind::Validation, "insufficient allocated KV blocks for MHSP hydration");
+    }
+
+    std::unordered_map<int, int> qsa_ord;
+    int ord = 0;
+    for (uint16_t lid = 0u; lid < target.layer_kinds.size(); ++lid) {
+      if (target.layer_kinds[lid] == LayerKind::Qsa) qsa_ord[lid] = ord++;
+    }
+    int first_qsa_pool = -1;
+    for (const auto &cs : lay.specs) {
+      if (cs.kind == core::CacheKind::PagedIndex && (first_qsa_pool < 0 || cs.pool < first_qsa_pool)) {
+        first_qsa_pool = cs.pool;
+      }
+    }
+
+    // Collect block pointers sequentially, then hydrate directly from MHSP wire bytes in parallel!
+    std::vector<std::vector<char *>> blk_ptrs(need_blocks);
+    for (size_t bi = 0u; bi < need_blocks; ++bi) {
+      blk_ptrs[bi] = detail::collect_block_ptrs(view, blocks[bi], meta);
+    }
+    const size_t total_kv_elems = static_cast<size_t>(n_pos) * h.n_kv_heads * h.head_dim;
+
+    mk_accel::parallel_for_throwing(need_blocks, 16u, [&](size_t bi) {
+      const auto &ptrs = blk_ptrs[bi];
+      for (size_t ri = 0u; ri < meta.size(); ++ri) std::memset(ptrs[ri], 0, meta[ri].bytes);
+      const uint32_t blk_start = static_cast<uint32_t>(bi * static_cast<size_t>(blk_toks));
+      std::vector<float> row_scratch;
+
+      for (size_t ri = 0u; ri < meta.size(); ++ri) {
+        const auto &r = meta[ri];
+        if (r.scale) continue;
+        const auto &cs = lay.specs[r.spec];
+        if (cs.kind != core::CacheKind::PagedKV) continue;
+        const mk_mhsp_layer_t *src = nullptr;
+        if (cs.layer >= 0) {
+          auto it = qsa_by_layer.find(cs.layer);
+          if (it != qsa_by_layer.end()) src = it->second;
+        } else if ((cs.name == "mtp.k" || cs.name == "mtp.v") && mtp_layer) {
+          src = mtp_layer;
+        }
+        if (!src) continue;
+        float *scale_ptr = nullptr;
+        if (cs.scales) {
+          if (r.scale_reg_idx < 0) throw Error(ErrorKind::Validation, "missing KV8 scale region in CacheView");
+          scale_ptr = reinterpret_cast<float *>(ptrs[static_cast<size_t>(r.scale_reg_idx)]);
+        }
+        const uint8_t *kv_wire = (cs.side == 0) ? src->k_bytes : src->v_bytes;
+        for (int off = 0; off < blk_toks; ++off) {
+          const uint32_t pos = blk_start + static_cast<uint32_t>(off);
+          if (pos >= n_pos) break;
+          const size_t elem_off = (static_cast<size_t>(pos) * h.n_kv_heads + static_cast<size_t>(r.plane)) * h.head_dim;
+          if (cs.prec == core::Precision::BF16) {
+            auto *dst = reinterpret_cast<uint16_t *>(ptrs[ri]) + static_cast<size_t>(off) * h.head_dim;
+            const int w = mk_accel::hybrid_kv_dequant_range_to_bf16(
+                kv_wire, src->kv_bytes_len, h.kv_type, total_kv_elems, elem_off, h.head_dim, dst);
+            if (w != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(w), "MHSP direct BF16 dequantize failed");
+          } else if (cs.prec == core::Precision::I8) {
+            if (row_scratch.size() < h.head_dim) row_scratch.resize(h.head_dim);
+            const int w = mk_accel::hybrid_kv_dequant_range_to_f32(
+                kv_wire, src->kv_bytes_len, h.kv_type, total_kv_elems, elem_off, h.head_dim, row_scratch.data());
+            if (w != mk_accel::kWireOk) throw_mk(detail::wire_err_to_mk(w), "MHSP row dequantize failed");
+            auto *dst = reinterpret_cast<int8_t *>(ptrs[ri]) + static_cast<size_t>(off) * h.head_dim;
+            scale_ptr[off] = pack_kv8_row(row_scratch.data(), h.head_dim, dst);
+          } else {
+            throw Error(ErrorKind::UnsupportedRuntime, "unsupported KV precision in CacheView for MHSP");
+          }
+        }
+      }
+
+      if (qsa_chunks && !qsa_chunks->empty() && first_qsa_pool >= 0) {
+        const size_t n_qsa_lay = qsa_chunks->size() / 2u;
+        const int H = static_cast<int>(h.n_kv_heads);
+        auto find_qsa_ptr = [&](std::pair<int, size_t> ch) -> std::pair<char *, size_t> {
+          const int reg_idx = ch.first;
+          const int pl = reg_idx / (2 * H);
+          const int side = (reg_idx / H) % 2;
+          const int plane = reg_idx % H;
+          const int want_pool = first_qsa_pool + pl;
+          for (size_t ri = 0u; ri < meta.size(); ++ri) {
+            const auto &r = meta[ri];
+            if (!r.scale && lay.specs[r.spec].pool == want_pool && lay.specs[r.spec].side == side && r.plane == plane) {
+              if (ch.second > r.bytes) throw Error(ErrorKind::Validation, "qsa_chunks offset exceeds region");
+              return {ptrs[ri] + ch.second, r.bytes - ch.second};
+            }
+          }
+          return {nullptr, 0u};
+        };
+        for (const auto &[lid, lp] : qsa_by_layer) {
+          auto oit = qsa_ord.find(lid);
+          if (oit == qsa_ord.end() || static_cast<size_t>(oit->second) >= n_qsa_lay) continue;
+          const size_t qi = static_cast<size_t>(oit->second);
+          if (lp->indexer_ring && lp->row.pool_stride > 0u) {
+            const uint32_t rem = n_pos % lp->row.pool_stride;
+            if (rem > 0u) {
+              auto [dst, avail] = find_qsa_ptr((*qsa_chunks)[qi]);
+              if (dst) {
+                const uint32_t tail_base = n_pos - rem;
+                for (uint32_t m = 0u; m < rem; ++m) {
+                  const uint32_t pos = tail_base + m;
+                  if (pos < blk_start || pos >= blk_start + static_cast<uint32_t>(blk_toks)) continue;
+                  const size_t byte_off = size_t{pos - blk_start} * h.idx_hd * 2u;
+                  if (byte_off + size_t{h.idx_hd} * 2u > avail) {
+                    throw Error(ErrorKind::Validation, "MHSP raw indexer tail exceeds PagedIndex chunk");
+                  }
+                  const size_t rslot = pos & (MK_MHSP_INDEXER_RING_ENTRIES - 1u);
+                  if (!mk_accel::narrow_f32_to_bf16_into(
+                          lp->indexer_ring + rslot * h.idx_hd, h.idx_hd,
+                          reinterpret_cast<uint16_t *>(dst + byte_off))) {
+                    throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+                  }
+                }
+              }
+            }
+          }
+          if (lp->indexer_pooled_keys && lp->row.n_pool > 0u && qsa_ratio > 0) {
+            auto [dst, avail] = find_qsa_ptr((*qsa_chunks)[n_qsa_lay + qi]);
+            if (dst) {
+              const uint32_t groups_per_blk = static_cast<uint32_t>(blk_toks / qsa_ratio);
+              const uint32_t grp_start = static_cast<uint32_t>(bi) * groups_per_blk;
+              if (grp_start < lp->row.n_pool) {
+                const uint32_t g_cnt = std::min(groups_per_blk, lp->row.n_pool - grp_start);
+                const size_t need_bytes = size_t{g_cnt} * h.idx_hd * 2u;
+                if (need_bytes > avail) {
+                  throw Error(ErrorKind::Validation, "MHSP pooled indexer keys exceed PagedIndex chunk");
+                }
+                if (!mk_accel::narrow_f32_to_bf16_into(
+                        lp->indexer_pooled_keys + size_t{grp_start} * h.idx_hd,
+                        size_t{g_cnt} * h.idx_hd, reinterpret_cast<uint16_t *>(dst))) {
+                  throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+                }
+              }
+            }
+          }
+        }
+      }
+    });
+
+    if (slot >= 0) {
+      auto sregs = detail::collect_slot_regs(view, lay, slot);
+      for (auto &sr : sregs) {
+        std::memset(sr.ptr, 0, sr.bytes);
+        const auto &cs = lay.specs[sr.spec];
+        if (cs.kind == core::CacheKind::SlotFixed && cs.name == "ple") {
+          if (g.page.ple_conv && g.page.ple_conv_len > 0u) {
+            const size_t nb = g.page.ple_conv_len * 2u;
+            if (nb > sr.bytes) throw Error(ErrorKind::Validation, "MHSP ple_conv exceeds SlotFixed ple buffer");
+            if (!mk_accel::narrow_f32_to_bf16_into(
+                    g.page.ple_conv, g.page.ple_conv_len, reinterpret_cast<uint16_t *>(sr.ptr))) {
+              throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+            }
+          }
+        } else if (cs.kind == core::CacheKind::SlotRecurrent) {
+          auto it = gdn_by_layer.find(cs.layer);
+          if (it == gdn_by_layer.end()) continue;
+          const mk_mhsp_layer_t &gd = *it->second;
+          const bool is_conv = cs.name.size() >= 5u && cs.name.compare(cs.name.size() - 5u, 5u, ".conv") == 0;
+          const bool is_ssm = cs.name.size() >= 4u && cs.name.compare(cs.name.size() - 4u, 4u, ".ssm") == 0;
+          if (is_conv && gd.gdn_conv_state && gd.gdn_conv_len > 0u) {
+            const size_t nb = gd.gdn_conv_len * 2u;
+            if (nb != sr.bytes) throw Error(ErrorKind::Validation, "MHSP GDN conv_state size disagrees with slot spec");
+            if (!mk_accel::narrow_f32_to_bf16_into(
+                    gd.gdn_conv_state, gd.gdn_conv_len, reinterpret_cast<uint16_t *>(sr.ptr))) {
+              throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
+            }
+          } else if (is_ssm && gd.gdn_state && gd.gdn_state_len > 0u) {
+            const size_t nb = gd.gdn_state_len * sizeof(float);
+            if (nb != sr.bytes) {
+              throw Error(ErrorKind::UnsupportedRuntime,
+                          "MHSP GDN FP32 recurrent_state bytes disagree with slot spec (STATE_BF16 unsupported)");
+            }
+            std::memcpy(sr.ptr, gd.gdn_state, nb);
+          }
+        }
+      }
+    }
+
+    out_end_pos = static_cast<int>(n_pos);
+    out_prefix_tokens.resize(static_cast<size_t>(out_end_pos), 0);
+    for (size_t i = 0u; i < g.page.tok_hist_len && i < out_prefix_tokens.size(); ++i) {
+      out_prefix_tokens[i] = static_cast<int>(g.page.tok_hist[i]);
+    }
+    return;
+  }
+
+  if (fmt == MK_FORMAT_CHSP) {
+    throw Error(ErrorKind::UnsupportedArchitecture, "CHSP is unsupported");
+  }
+  throw Error(ErrorKind::Validation, "unrecognized MongrelKV binary page magic");
+}
+
 // Builds a live Scheduler::mongrel_kv_hydrate callback bound to Policy + TargetSpec (and optional QSA chunk table).
-// Returns a generic callable that converts implicitly to Scheduler::mongrel_kv_hydrate without pulling scheduler.h into this header.
+// Uses the zero-FP32 direct wire -> CacheView path (eliminating full-layer FP32 staging buffers & scrub overhead).
 inline auto make_scheduler_hydrator(Policy policy,
                                     TargetSpec target,
                                     std::vector<std::pair<int, size_t>> qsa_chunks = {},
@@ -2192,38 +3174,10 @@ inline auto make_scheduler_hydrator(Policy policy,
       for (const auto &ps : seq.req.mongrel_kv_pages) specs.push_back(PageSpec::from_request_spec(ps));
       const std::optional<std::string> sys_sha =
           seq.req.mongrel_kv_sys_sha.empty() ? std::nullopt : std::optional<std::string>(seq.req.mongrel_kv_sys_sha);
-      HydratedPrefix hydrated = load_and_hydrate(policy, target, specs, sys_sha);
-      auto ct_eq_salt = [](const std::string &a, const std::string &b) {
-        return a.size() == b.size() && mk_ct_eq(a.data(), b.data(), a.size()) != 0;
-      };
-      // Validate start_pos, isolation salt, and target format BEFORE mutating CacheView memory (atomic failure).
-      if (std::holds_alternative<SparseMkkvHydration>(hydrated)) {
-        const auto &p = std::get<SparseMkkvHydration>(hydrated);
-        if (p.start_pos != 0u) {
-          return "error: invalid_mongrel_kv_page: live scheduler admission requires pos_offset == 0";
-        }
-        if (!ct_eq_salt(p.isolation.isolation_key, seq.req.mongrel_kv_salt)) {
-          return "error: mongrel_kv_security_error: isolation salt mismatch between frontend and engine";
-        }
-        hydrate_into_cache_view(model, seq.blocks, seq.slot, target, hydrated,
-                                qsa_chunks.empty() ? nullptr : &qsa_chunks, qsa_ratio);
-        out_end_pos = static_cast<int>(p.total_tokens);
-        out_prefix_tokens.assign(static_cast<size_t>(out_end_pos), 0);
-      } else if (std::holds_alternative<Qwen4MhspHydration>(hydrated)) {
-        const auto &p = std::get<Qwen4MhspHydration>(hydrated);
-        if (!ct_eq_salt(p.isolation.isolation_key, seq.req.mongrel_kv_salt)) {
-          return "error: mongrel_kv_security_error: isolation salt mismatch between frontend and engine";
-        }
-        hydrate_into_cache_view(model, seq.blocks, seq.slot, target, hydrated,
-                                qsa_chunks.empty() ? nullptr : &qsa_chunks, qsa_ratio);
-        out_end_pos = static_cast<int>(p.n_pos);
-        out_prefix_tokens.resize(static_cast<size_t>(out_end_pos), 0);
-        for (size_t i = 0; i < p.tok_hist.size() && i < out_prefix_tokens.size(); ++i) {
-          out_prefix_tokens[i] = static_cast<int>(p.tok_hist[i]);
-        }
-      } else {
-        return "error: unsupported_mongrel_kv_architecture: CHSP is unsupported";
-      }
+      load_and_hydrate_into_cache_view(
+          policy, target, specs, sys_sha, seq.req.mongrel_kv_salt,
+          model, seq.blocks, seq.slot, qsa_chunks.empty() ? nullptr : &qsa_chunks, qsa_ratio,
+          out_end_pos, out_prefix_tokens);
       return "";
     } catch (const Error &e) {
       return std::string("error: ") + std::string(e.code()) + ": " + e.what();
@@ -2279,6 +3233,9 @@ public:
       if (l.layer_id >= staged.size()) {
         throw Error(ErrorKind::UnsupportedArchitecture, "staged MKKV layer_id out of range");
       }
+    }
+    mk_accel::parallel_for_throwing(plan.layers.size(), 16u, [&](size_t li) {
+      const auto &l = plan.layers[li];
       auto &dst = staged[l.layer_id];
       const size_t n_kv = plan.n_kv_heads, hd = l.head_dim, tot_t = plan.total_tokens;
       for (uint32_t b = 0; b < n_blocks; ++b) dst.block_table[b] = static_cast<int>(b);
@@ -2300,17 +3257,15 @@ public:
         dst.k_bf16.assign(n_kv * slots * hd, 0u);
         dst.v_bf16.assign(n_kv * slots * hd, 0u);
         for (size_t h = 0; h < n_kv; ++h) {
-          for (size_t t = 0; t < tot_t; ++t) {
-            const size_t src_off = (h * tot_t + t) * hd;
-            const size_t dst_off = (h * slots + (plan.start_pos + t)) * hd;
-            auto kb = narrow_f32_checked(l.k_htd.data() + src_off, hd, false);
-            auto vb = narrow_f32_checked(l.v_htd.data() + src_off, hd, false);
-            std::memcpy(dst.k_bf16.data() + dst_off, kb.data(), hd * sizeof(uint16_t));
-            std::memcpy(dst.v_bf16.data() + dst_off, vb.data(), hd * sizeof(uint16_t));
+          const size_t src_off = h * tot_t * hd;
+          const size_t dst_off = (h * slots + plan.start_pos) * hd;
+          if (!mk_accel::narrow_f32_to_bf16_into(l.k_htd.data() + src_off, tot_t * hd, dst.k_bf16.data() + dst_off) ||
+              !mk_accel::narrow_f32_to_bf16_into(l.v_htd.data() + src_off, tot_t * hd, dst.v_bf16.data() + dst_off)) {
+            throw_mk(MK_ERR_NON_FINITE, "non-finite or overflowing activation narrowing");
           }
         }
       }
-    }
+    });
 
     scrub();
     layers_ = std::move(staged);

@@ -1279,6 +1279,393 @@ void test_arch_runtime_kv8_and_live_scheduler_spill_isolation(const std::filesys
   CHECK(escape_standard_cache_salt("MONGRELKV:DEADBEEF") == "MONGRELKV:DEADBEEF");
 }
 
+void test_accel_bit_exact_parity_and_atomic_fast_paths() {
+  namespace accel = inferd::mk_accel;
+
+  // 1. Bit-exact SHA-256 parity (HW SHA-NI / ARM64 SHA2 vs scalar vs upstream v1.0.0 mk_sha256)
+  {
+    const size_t lens[] = {0, 1, 2, 3, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 255, 513, 1024, 4097, 131073};
+    std::vector<uint8_t> buf(131073u + 16u);
+    for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>((i * 173u + 29u) & 0xFFu);
+    for (size_t off : {size_t{0}, size_t{1}, size_t{3}, size_t{7}}) {
+      for (size_t len : lens) {
+        const uint8_t *p = buf.data() + off;
+        uint8_t ref[32]{}, hw[32]{}, sc[32]{};
+        mk_sha256(p, len, ref);
+        accel::sha256(p, len, hw);
+        accel::sha256_scalar(p, len, sc);
+        CHECK(std::memcmp(ref, hw, 32) == 0);
+        CHECK(std::memcmp(ref, sc, 32) == 0);
+      }
+    }
+    // Streaming Sha256Ctx parity with arbitrary chunk splits
+    uint8_t full_ref[32]{}, stream_out[32]{};
+    mk_sha256(buf.data(), 4097u, full_ref);
+    accel::Sha256Ctx st;
+    accel::sha256_init(st);
+    accel::sha256_update(st, buf.data(), 13u);
+    accel::sha256_update(st, buf.data() + 13u, 64u);
+    accel::sha256_update(st, buf.data() + 77u, 51u);
+    accel::sha256_update(st, buf.data() + 128u, 4097u - 128u);
+    accel::sha256_final(st, stream_out);
+    CHECK(std::memcmp(full_ref, stream_out, 32) == 0);
+  }
+
+  // 2. Bit-exact IEEE 802.3 CRC32 (0xEDB88320) parity (PCLMULQDQ / ARM64 HW vs slicing-by-8 vs v1.0.0 mk_crc32)
+  {
+    std::vector<uint8_t> buf(65537u + 32u);
+    for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>((i * 199u + 71u) & 0xFFu);
+    for (size_t off : {size_t{0}, size_t{1}, size_t{3}, size_t{7}, size_t{15}}) {
+      for (size_t len = 0; len <= 130u; ++len) {
+        const uint8_t *p = buf.data() + off;
+        const uint32_t ref = mk_crc32(p, len);
+        const uint32_t hw = accel::crc32(p, len);
+        const uint32_t s8 = accel::crc32_slicing8_update(0u, p, len);
+        CHECK(hw == ref);
+        CHECK(s8 == ref);
+      }
+      for (size_t len : {size_t{255}, size_t{256}, size_t{513}, size_t{1023}, size_t{1024}, size_t{1025}, size_t{4097}, size_t{65537}}) {
+        const uint8_t *p = buf.data() + off;
+        const uint32_t ref = mk_crc32(p, len);
+        CHECK(accel::crc32(p, len) == ref);
+        CHECK(accel::crc32_slicing8_update(0u, p, len) == ref);
+      }
+    }
+    // Non-zero init_crc streaming continuity check
+    const uint32_t full_crc = mk_crc32(buf.data() + 3u, 4097u);
+    const uint32_t c1 = accel::crc32_update(0u, buf.data() + 3u, 1111u);
+    const uint32_t c2 = accel::crc32_update(c1, buf.data() + 3u + 1111u, 4097u - 1111u);
+    CHECK(c2 == full_crc);
+    const uint32_t s1 = accel::crc32_slicing8_update(0u, buf.data() + 3u, 1111u);
+    const uint32_t s2 = accel::crc32_slicing8_update(s1, buf.data() + 3u + 1111u, 4097u - 1111u);
+    CHECK(s2 == full_crc);
+  }
+
+  // 3. HMAC-SHA256, combined_page_checksum, and >=2 MiB parallel_hash_and_crc32 parity
+  {
+    const std::string keys[] = {"short-k", std::string(64, 'K'), std::string(100, 'L')};
+    const std::string msg = "canonical-manifest-signing-bytes-payload-for-hmac-parity";
+    for (const auto &k : keys) {
+      uint8_t ref[32]{}, got[32]{};
+      CHECK(mk_hmac_sha256(reinterpret_cast<const uint8_t *>(k.data()), k.size(),
+                           reinterpret_cast<const uint8_t *>(msg.data()), msg.size(), ref) == MK_OK);
+      accel::hmac_sha256(reinterpret_cast<const uint8_t *>(k.data()), k.size(),
+                         reinterpret_cast<const uint8_t *>(msg.data()), msg.size(), got);
+      CHECK(std::memcmp(ref, got, 32) == 0);
+    }
+    std::vector<uint8_t> big(2u * 1024u * 1024u + 17u);
+    for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<uint8_t>((i * 53u + 9u) & 0xFFu);
+    uint8_t ref_sha[32]{}, got_sha[32]{};
+    mk_sha256(big.data(), big.size(), ref_sha);
+    const uint32_t ref_crc = mk_crc32(big.data(), big.size());
+    uint32_t got_crc = 0u;
+    accel::parallel_hash_and_crc32(big.data(), big.size(), true, got_sha, got_crc);
+    CHECK(std::memcmp(ref_sha, got_sha, 32) == 0);
+    CHECK(got_crc == ref_crc);
+
+    uint8_t ref_comb[32]{}, got_comb[32]{};
+    CHECK(mk_combined_page_checksum(reinterpret_cast<const uint8_t *>(msg.data()), msg.size(),
+                                    big.data(), big.size(), ref_comb) == MK_OK);
+    accel::combined_page_checksum(reinterpret_cast<const uint8_t *>(msg.data()), msg.size(),
+                                  big.data(), big.size(), got_comb);
+    CHECK(std::memcmp(ref_comb, got_comb, 32) == 0);
+  }
+
+  // 4. Bit-exact IEEE-754 SIMD/scalar conversion parity (FP32->BF16, FP16->BF16, FP16->FP32) + non-finite rejection
+  {
+    std::vector<float> vals = {0.0f, -0.0f, 1.0f, -1.0f, 0.5f, -0.125f, 3.38953139e38f, -3.38953139e38f, 1e-38f, -1e-40f};
+    // Include ties-to-even bit patterns across SIMD width + tail (37 elements)
+    const uint32_t edge_bits[] = {0x3F808000u, 0x3F818000u, 0x3F807FFFu, 0x3F808001u, 0xBF808000u, 0xBF818000u,
+                                  0x00000001u, 0x80000001u, 0x7F7F7FFFu, 0xFF7F7FFFu};
+    for (uint32_t b : edge_bits) {
+      float f = 0.0f;
+      std::memcpy(&f, &b, 4);
+      vals.push_back(f);
+    }
+    while (vals.size() < 37u) vals.push_back(static_cast<float>(vals.size()) * 0.375f - 5.0f);
+    std::vector<uint16_t> got_bf(vals.size(), 0u), ref_bf(vals.size(), 0u);
+    CHECK(accel::narrow_f32_to_bf16_into(vals.data(), vals.size(), got_bf.data()));
+    for (size_t i = 0; i < vals.size(); ++i) {
+      CHECK(mk_f32_to_bf16_finite(vals[i], &ref_bf[i]) == MK_OK);
+      CHECK(got_bf[i] == ref_bf[i]);
+    }
+    // Reject NaN, +/-Inf, and RNE-overflow-to-Inf (0x7F7F8000, 0xFF7F8000, 0x7F7FFFFF)
+    for (uint32_t bad_b : {0x7FC00000u, 0x7F800000u, 0xFF800000u, 0x7F7F8000u, 0xFF7F8000u, 0x7F7FFFFFu}) {
+      auto bad = vals;
+      std::memcpy(&bad[19], &bad_b, 4);
+      uint16_t dummy = 0u;
+      CHECK(mk_f32_to_bf16_finite(bad[19], &dummy) != MK_OK);
+      CHECK(!accel::narrow_f32_to_bf16_into(bad.data(), bad.size(), got_bf.data()));
+    }
+
+    // Exhaustive all-finite FP16 -> FP32 & BF16 parity against v1.0.0 mk_f16_to_f32 + mk_f32_to_bf16_finite
+    std::vector<uint8_t> all_f16;
+    std::vector<float> ref_f32;
+    std::vector<uint16_t> ref_f16_bf;
+    all_f16.reserve(65536u * 2u);
+    for (uint32_t h = 0; h < 65536u; ++h) {
+      if ((h & 0x7C00u) == 0x7C00u) {
+        // Non-finite FP16 must be rejected
+        uint8_t two[2] = {static_cast<uint8_t>(h & 0xFFu), static_cast<uint8_t>(h >> 8u)};
+        float dummy_f = 0.0f;
+        uint16_t dummy_b = 0u;
+        CHECK(!accel::f16_bytes_to_f32_into(two, 1u, &dummy_f));
+        CHECK(!accel::f16_bytes_to_bf16_into(two, 1u, &dummy_b));
+        continue;
+      }
+      all_f16.push_back(static_cast<uint8_t>(h & 0xFFu));
+      all_f16.push_back(static_cast<uint8_t>(h >> 8u));
+      float f = mk_f16_to_f32(static_cast<uint16_t>(h));
+      ref_f32.push_back(f);
+      uint16_t b = 0u;
+      CHECK(mk_f32_to_bf16_finite(f, &b) == MK_OK);
+      ref_f16_bf.push_back(b);
+    }
+    std::vector<float> got_f32(ref_f32.size(), 0.0f);
+    std::vector<uint16_t> got_f16_bf(ref_f16_bf.size(), 0u);
+    CHECK(accel::f16_bytes_to_f32_into(all_f16.data(), ref_f32.size(), got_f32.data()));
+    CHECK(accel::f16_bytes_to_bf16_into(all_f16.data(), ref_f16_bf.size(), got_f16_bf.data()));
+    for (size_t i = 0; i < ref_f32.size(); ++i) {
+      uint32_t rb = 0u, gb = 0u;
+      std::memcpy(&rb, &ref_f32[i], 4);
+      std::memcpy(&gb, &got_f32[i], 4);
+      CHECK(rb == gb);
+      CHECK(got_f16_bf[i] == ref_f16_bf[i]);
+    }
+  }
+
+  // 5. Direct hybrid KV (F16 & Q8_0) range decode parity + blocked GDN transpose parity
+  {
+    const size_t n_el = 3u * 2u * 64u; // 3 tokens, 2 heads, 64 dim
+    std::vector<float> src(n_el);
+    for (size_t i = 0; i < n_el; ++i) src[i] = static_cast<float>(static_cast<int>(i % 41) - 20) * 0.125f;
+    for (uint8_t kvt : {static_cast<uint8_t>(MK_HYBRID_KV_F16), static_cast<uint8_t>(MK_HYBRID_KV_Q8_0)}) {
+      std::vector<uint8_t> enc;
+      if (kvt == MK_HYBRID_KV_F16) {
+        enc.resize(n_el * 2u);
+        for (size_t i = 0; i < n_el; ++i) {
+          uint16_t h = 0u;
+          CHECK(mk_f32_to_f16_finite(src[i], &h) == MK_OK);
+          enc[i * 2u] = static_cast<uint8_t>(h & 0xFFu);
+          enc[i * 2u + 1u] = static_cast<uint8_t>(h >> 8u);
+        }
+      } else {
+        uint8_t *qptr = nullptr;
+        size_t qlen = 0u;
+        CHECK(mk_hybrid_kv_quantize_q8_0(src.data(), n_el, &qptr, &qlen) == MK_OK);
+        enc.assign(qptr, qptr + qlen);
+        mk_free(qptr);
+      }
+      std::vector<float> ref_f(n_el);
+      CHECK(mk_hybrid_kv_dequantize(enc.data(), enc.size(), kvt, 3u, 2u, 64u, ref_f.data(), n_el) == MK_OK);
+      // Test misaligned slice [13 .. 13 + 179)
+      const size_t start = 13u, count = 179u;
+      std::vector<uint16_t> got_b(count, 0u);
+      CHECK(accel::hybrid_kv_dequant_range_to_bf16(enc.data(), enc.size(), kvt, n_el, start, count, got_b.data()) ==
+            accel::kWireOk);
+      for (size_t i = 0; i < count; ++i) {
+        uint16_t rb = 0u;
+        CHECK(mk_f32_to_bf16_finite(ref_f[start + i], &rb) == MK_OK);
+        CHECK(got_b[i] == rb);
+      }
+    }
+
+    // Blocked 16x16 GDN transpose parity on non-16-multiple (3x19x23) and 16-multiple (4x32x32)
+    for (auto [nv, dv, dk] : std::vector<std::tuple<size_t, size_t, size_t>>{{3, 19, 23}, {4, 32, 32}}) {
+      std::vector<float> in(nv * dv * dk), out(nv * dk * dv, -1.0f);
+      for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<float>(i) * 0.25f;
+      accel::transpose_gdn_nv_dv_dk_to_nv_dk_dv(in.data(), out.data(), nv, dv, dk);
+      for (size_t h = 0; h < nv; ++h)
+        for (size_t k = 0; k < dk; ++k)
+          for (size_t v = 0; v < dv; ++v)
+            CHECK(out[(h * dk + k) * dv + v] == in[(h * dv + v) * dk + k]);
+    }
+  }
+
+  // 6. Exception-safe JoinAll parallel_for / parallel_for_throwing + coalesce_contiguous_page_runs
+  {
+    std::string perr;
+    const bool ok = accel::parallel_for(
+        64u,
+        4u,
+        [&](size_t i, std::string &e) -> bool {
+          if (i == 17u) {
+            e = "boom-17";
+            return false;
+          }
+          return true;
+        },
+        perr);
+    CHECK(!ok && perr == "boom-17");
+
+    bool caught = false;
+    try {
+      accel::parallel_for_throwing(64u, 4u, [](size_t i) {
+        if (i == 23u) throw std::runtime_error("thrown-23");
+      });
+    } catch (const std::runtime_error &ex) {
+      caught = (std::string(ex.what()) == "thrown-23");
+    }
+    CHECK(caught);
+
+    const std::vector<int> pages = {5, 6, 7, 2, 10, 11};
+    std::vector<std::tuple<size_t, int, size_t>> runs;
+    CHECK(accel::coalesce_contiguous_page_runs(pages, pages.size(), [&](size_t l0, int p0, size_t cnt) {
+      runs.emplace_back(l0, p0, cnt);
+      return true;
+    }));
+    CHECK(runs.size() == 3u);
+    CHECK(runs[0] == std::make_tuple(size_t{0}, 5, size_t{3}));
+    CHECK(runs[1] == std::make_tuple(size_t{3}, 2, size_t{1}));
+    CHECK(runs[2] == std::make_tuple(size_t{4}, 10, size_t{2}));
+  }
+
+  // 7. Bit-exact parity between direct zero-FP32 load_and_hydrate_into_cache_view and reference FP32 path
+  //    (BF16 + KV8, multi-block, mixed BF16/INT8/INT4 layers) + atomic no-mutation on corrupt wire payload!
+  {
+    const auto tmp = std::filesystem::temp_directory_path() / ("inferd_mk_parity_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    const uint32_t n_tok = 40u; // spans 3 KV blocks when KV_BLOCK=16!
+    std::vector<std::vector<float>> f_k(24), f_v(24);
+    std::vector<mk_mkkv_layer_input_t> finp(24);
+    for (int l = 0; l < 24; ++l) {
+      const bool glob = mk_mkkv_is_global_layer(static_cast<uint16_t>(l)) != 0;
+      const uint16_t hd = glob ? 512u : 256u;
+      const size_t ne = size_t{n_tok} * 2u * hd;
+      f_k[l].resize(ne);
+      f_v[l].resize(ne);
+      for (size_t i = 0; i < ne; ++i) {
+        f_k[l][i] = static_cast<float>(static_cast<int>((i + static_cast<size_t>(l) * 11u) % 37) - 18) * 0.125f;
+        f_v[l][i] = static_cast<float>(static_cast<int>((i + static_cast<size_t>(l) * 7u) % 29) - 14) * 0.125f;
+      }
+      mk_mkkv_quant_t q = (l == 23) ? MK_MKKV_QUANT_INT8_G32 : (glob ? MK_MKKV_QUANT_BF16 : MK_MKKV_QUANT_INT4_G32);
+      finp[l] = mk_mkkv_layer_input_t{static_cast<uint16_t>(l), hd, static_cast<uint8_t>(glob ? 1 : 0), q,
+                                      f_k[l].data(), f_v[l].data()};
+    }
+    uint8_t *enc = nullptr;
+    size_t enc_len = 0;
+    CHECK(mk_mkkv_encode_v2(MK_SCOPE_FULL_0_23, n_tok, 2u, finp.data(), 24u, 1, &enc, &enc_len) == MK_OK);
+    {
+      std::ofstream ofs(tmp / "full24.mkkv", std::ios::binary);
+      ofs.write(reinterpret_cast<const char *>(enc), static_cast<std::streamsize>(enc_len));
+    }
+    // Create corrupted copy with NaN BF16 in global layer 17 (last BF16 layer) to test atomic no-mutation!
+    std::vector<uint8_t> corrupt(enc, enc + enc_len);
+    mk_mkkv_page_t parsed{};
+    CHECK(mk_mkkv_parse(enc, enc_len, 1, &parsed) == MK_OK);
+    const size_t k17_off = static_cast<size_t>(parsed.layers[17].k_data - enc);
+    corrupt[k17_off] = 0xC0u;
+    corrupt[k17_off + 1u] = 0x7Fu; // BF16 NaN
+    mk_mkkv_page_free(&parsed);
+    {
+      std::ofstream ofs(tmp / "corrupt.mkkv", std::ios::binary);
+      ofs.write(reinterpret_cast<const char *>(corrupt.data()), static_cast<std::streamsize>(corrupt.size()));
+    }
+    const std::string ok_sha = sha256_hex(enc, enc_len);
+    const std::string bad_sha = sha256_hex(corrupt.data(), corrupt.size());
+    mk_free(enc);
+
+    struct ParityModel final : StubModel {
+      int num_blocks = 0;
+      std::vector<std::vector<char>> data_bufs, scale_bufs;
+      ParityModel(core::CacheLayout lay, int blocks)
+          : StubModel(1, blocks, 2, 2048, [](int, int, std::string &) { return 1; }), num_blocks(blocks) {
+        L = std::move(lay);
+        data_bufs.resize(L.specs.size());
+        scale_bufs.resize(L.specs.size());
+        const size_t ns = static_cast<size_t>(blocks) * KV_BLOCK;
+        for (size_t i = 0; i < L.specs.size(); ++i) {
+          const auto &c = L.specs[i];
+          data_bufs[i].assign(static_cast<size_t>(c.planes) * ns * c.row_bytes(), 0x5A);
+          if (c.scales) scale_bufs[i].assign(static_cast<size_t>(c.planes) * ns * 4u, 0x5A);
+        }
+      }
+      void block_regions(int b, const core::RegionFn &f) override {
+        const size_t ns = static_cast<size_t>(num_blocks) * KV_BLOCK;
+        L.walk_block(b, ns, [&](int s, bool sc, size_t off, size_t n) {
+          f((sc ? scale_bufs[s] : data_bufs[s]).data() + off, n);
+        });
+      }
+      void slot_regions(int s, const core::RegionFn &f) override {
+        L.walk_slot(s, [&](int i, size_t off, size_t n) { f(data_bufs[i].data() + off, n); });
+      }
+    };
+
+    auto make_layout = [](core::Precision p) {
+      core::CacheLayout lay;
+      for (int l = 0; l < 24; ++l) {
+        const bool glob = mk_mkkv_is_global_layer(static_cast<uint16_t>(l)) != 0;
+        for (int side = 0; side < 2; ++side) {
+          core::CacheSpec c;
+          c.kind = glob ? core::CacheKind::PagedKV : core::CacheKind::PagedWindow;
+          c.layer = l;
+          c.name = "L" + std::to_string(l) + (side ? ".v" : ".k");
+          c.pool = l;
+          c.side = side;
+          c.planes = 2;
+          c.row_elems = glob ? 512 : 256;
+          c.prec = p;
+          c.scales = (p == core::Precision::I8);
+          lay.specs.push_back(c);
+        }
+      }
+      return lay;
+    };
+
+    Policy pol;
+    pol.allowed_dirs.push_back(tmp);
+    const int nblk = static_cast<int>((n_tok + KV_BLOCK - 1) / KV_BLOCK);
+    std::vector<int> blocks(nblk);
+    for (int i = 0; i < nblk; ++i) blocks[i] = nblk - 1 - i; // reversed physical order!
+
+    PageSpec sp;
+    sp.path = "full24.mkkv";
+    sp.expected_sha256 = ok_sha;
+    const auto iso_ok = compute_isolation_token(std::nullopt, {ok_sha}, std::nullopt, std::nullopt, 0u);
+
+    for (core::Precision prec : {core::Precision::BF16, core::Precision::I8}) {
+      const auto tgt = TargetSpec::bolt_e4b(prec);
+      ParityModel m_ref(make_layout(prec), nblk);
+      ParityModel m_fast(make_layout(prec), nblk);
+
+      // Reference path: load_and_hydrate -> FP32 HydratedPrefix -> hydrate_into_cache_view
+      const HydratedPrefix hp = load_and_hydrate(pol, tgt, {sp}, std::nullopt);
+      hydrate_into_cache_view(m_ref, blocks, 0, tgt, hp);
+
+      // Fast path: zero-FP32 direct wire -> CacheView
+      int fast_end = 0;
+      std::vector<int> fast_toks;
+      load_and_hydrate_into_cache_view(pol, tgt, {sp}, std::nullopt, iso_ok.isolation_key, m_fast, blocks, 0,
+                                       nullptr, 4, fast_end, fast_toks);
+      CHECK(fast_end == static_cast<int>(n_tok));
+      CHECK(m_ref.data_bufs == m_fast.data_bufs);
+      CHECK(m_ref.scale_bufs == m_fast.scale_bufs);
+
+      // Corrupt wire page must fail closed atomically WITHOUT mutating a single byte of CacheView!
+      ParityModel m_bad(make_layout(prec), nblk);
+      const auto before_data = m_bad.data_bufs;
+      const auto before_scales = m_bad.scale_bufs;
+      PageSpec sp_bad;
+      sp_bad.path = "corrupt.mkkv";
+      sp_bad.expected_sha256 = bad_sha;
+      const auto iso_bad = compute_isolation_token(std::nullopt, {bad_sha}, std::nullopt, std::nullopt, 0u);
+      bool threw = false;
+      try {
+        load_and_hydrate_into_cache_view(pol, tgt, {sp_bad}, std::nullopt, iso_bad.isolation_key, m_bad, blocks, 0,
+                                         nullptr, 4, fast_end, fast_toks);
+      } catch (const Error &) {
+        threw = true;
+      }
+      CHECK(threw);
+      CHECK(m_bad.data_bufs == before_data);
+      CHECK(m_bad.scale_bufs == before_scales);
+    }
+
+    std::filesystem::remove_all(tmp);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1291,6 +1678,7 @@ int main(int argc, char **argv) {
     test_positive_conformance_all_11(conf, vectors);
     test_negative_rope_and_security(conf, vectors);
     test_arch_runtime_kv8_and_live_scheduler_spill_isolation(conf);
+    test_accel_bit_exact_parity_and_atomic_fast_paths();
     std::cout << "inferd mongrelkv C++ host conformance, KV8 & Scheduler/SpillTier isolation tests: ALL PASS\n";
     return 0;
   } catch (const std::exception &e) {
