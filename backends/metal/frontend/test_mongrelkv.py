@@ -197,6 +197,16 @@ class InferdMongrelKvTests(unittest.TestCase):
         self.conf = _conformance_dir()
         if not self.conf.is_dir():
             self.skipTest(f"conformance dir missing: {self.conf}")
+        try:
+            import mongrelkv  # noqa: F401
+        except ModuleNotFoundError:
+            sibling_py = REPO_ROOT.parent / "mongrelkv" / "python"
+            if sibling_py.is_dir() and str(sibling_py) not in sys.path:
+                sys.path.insert(0, str(sibling_py))
+            try:
+                import mongrelkv  # noqa: F401
+            except ModuleNotFoundError:
+                self.skipTest("canonical mongrelkv Python package not available")
         self.vectors = json.loads((self.conf / "vectors.json").read_text())
         self._orig_cfg = S.MONGREL_KV
         self._orig_name = S.args.name
@@ -874,6 +884,194 @@ class InferdMongrelKvTests(unittest.TestCase):
                     max_model_len=131072,
                 )
             self.assertEqual(ctx_eb.exception.code, "invalid_mongrel_kv_request")
+
+    def test_auto_handle_collision_anonymous_vs_default_tenant_and_conflicting_headers(self):
+        mkkv_a = (self.conf / "positive/mkkv_v2_mixed_l23q8_restq4.mkkv").read_bytes()
+        mkkv_b = (self.conf / "positive/mkkv_v1_bf16.mkkv").read_bytes()
+        sha_a = hashlib.sha256(mkkv_a).hexdigest()
+        sha_b = hashlib.sha256(mkkv_b).hexdigest()
+        self.assertNotEqual(sha_a, sha_b)
+
+        with tempfile.TemporaryDirectory(prefix="inferd-mk-coll-") as td:
+            root = Path(td)
+            cfg = mk_mod.MongrelKvConfig(allowed_dirs=(root,), target=self.bolt_tgt, allow_sparse_swa=True)
+            store = mk_mod.MongrelKvPageStore(materialize_root=root)
+
+            # 1. Explicit handle matching Blob B's auto-handle prefix must NEVER be overwritten by auto upload of Blob B!
+            collide_h = f"mk_{sha_b[:24]}"
+            r_exp = mk_mod.put_page_request(
+                cfg,
+                store,
+                mkkv_a,
+                content_type="application/octet-stream",
+                headers={"X-Tenant-Id": "t1", "X-MongrelKV-Handle": collide_h},
+            )
+            self.assertEqual(r_exp["page_handle"], collide_h)
+            self.assertEqual(r_exp["sha256"], sha_a)
+
+            r_auto_b = mk_mod.put_page_request(
+                cfg,
+                store,
+                mkkv_b,
+                content_type="application/octet-stream",
+                headers={"X-Tenant-Id": "t1"},
+            )
+            self.assertNotEqual(r_auto_b["page_handle"], collide_h)
+            self.assertEqual(r_auto_b["page_handle"], f"{collide_h}_1")
+            self.assertEqual(store.get("t1", collide_h).sha256, sha_a)
+            self.assertEqual(store.get("t1", r_auto_b["page_handle"]).sha256, sha_b)
+
+            # 2. Auto upload of SAME sha256 as an explicit handle must NOT alias the explicit handle!
+            same_h = f"mk_{sha_a[:24]}"
+            mk_mod.put_page_request(
+                cfg,
+                store,
+                mkkv_a,
+                content_type="application/octet-stream",
+                headers={"X-Tenant-Id": "t1", "X-MongrelKV-Handle": same_h},
+            )
+            r_auto_a1 = mk_mod.put_page_request(
+                cfg,
+                store,
+                mkkv_a,
+                content_type="application/octet-stream",
+                headers={"X-Tenant-Id": "t1"},
+            )
+            self.assertEqual(r_auto_a1["page_handle"], f"{same_h}_1")
+            # Repeated auto upload of same blob idempotently reuses the non-explicit auto handle!
+            r_auto_a2 = mk_mod.put_page_request(
+                cfg,
+                store,
+                mkkv_a,
+                content_type="application/octet-stream",
+                headers={"X-Tenant-Id": "t1"},
+            )
+            self.assertEqual(r_auto_a2["page_handle"], f"{same_h}_1")
+            # Deleting the auto handle MUST leave the explicit handle & its materialized file intact!
+            exp_mat = store.get("t1", same_h).materialized_path
+            self.assertIsNotNone(exp_mat)
+            self.assertTrue(exp_mat.exists())
+            code_del, _ = mk_mod.delete_page_request(cfg, store, f"{same_h}_1", headers={"X-Tenant-Id": "t1"})
+            self.assertEqual(code_del, 200)
+            self.assertEqual(store.get("t1", same_h).sha256, sha_a)
+            self.assertTrue(exp_mat.exists())
+
+            # 3. Anonymous (omitted X-Tenant-Id -> "") MUST be isolated from explicit tenant "default"!
+            mk_mod.put_page_request(
+                cfg,
+                store,
+                mkkv_a,
+                content_type="application/octet-stream",
+                headers={"X-MongrelKV-Handle": "shared-h"},
+            )
+            mk_mod.put_page_request(
+                cfg,
+                store,
+                mkkv_b,
+                content_type="application/octet-stream",
+                headers={"X-Tenant-Id": "default", "X-MongrelKV-Handle": "shared-h"},
+            )
+            p_anon = mk_mod.validate_chat_request(
+                cfg,
+                {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": {"page_handle": "shared-h"}},
+                max_model_len=131072,
+                page_store=store,
+            )
+            p_def = mk_mod.validate_chat_request(
+                cfg,
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "mongrel_kv_page": {"page_handle": "shared-h", "tenant_id": "default"},
+                },
+                max_model_len=131072,
+                page_store=store,
+            )
+            self.assertEqual(p_anon.page_sha256s, (sha_a,))
+            self.assertEqual(p_def.page_sha256s, (sha_b,))
+            self.assertNotEqual(p_anon.isolation_key, p_def.isolation_key)
+            # Deleting anonymous handle leaves explicit "default" intact!
+            c_del_anon, _ = mk_mod.delete_page_request(cfg, store, "shared-h", headers={})
+            self.assertEqual(c_del_anon, 200)
+            self.assertEqual(store.get("default", "shared-h").sha256, sha_b)
+            with self.assertRaises(mk_mod.MongrelKvHttpError):
+                store.get(None, "shared-h")
+
+            # 4. Duplicate conflicting headers, empty headers, and header-vs-body mismatches fail closed 400!
+            class _MultiHdr:
+                def __init__(self, pairs):
+                    self._pairs = list(pairs)
+
+                def multi_items(self):
+                    return list(self._pairs)
+
+            # Duplicate conflicting X-Tenant-Id on POST, DELETE, and chat
+            dup_t = _MultiHdr([("X-Tenant-Id", "t1"), ("X-Tenant-Id", "t2")])
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_dup_p:
+                mk_mod.put_page_request(cfg, store, mkkv_a, content_type="application/octet-stream", headers=dup_t)
+            self.assertEqual(ctx_dup_p.exception.status, 400)
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_dup_d:
+                mk_mod.delete_page_request(cfg, store, "shared-h", headers=dup_t)
+            self.assertEqual(ctx_dup_d.exception.status, 400)
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_dup_c:
+                mk_mod.validate_chat_request(
+                    cfg,
+                    {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": {"page_handle": "shared-h"}},
+                    max_model_len=131072,
+                    page_store=store,
+                    headers=dup_t,
+                )
+            self.assertEqual(ctx_dup_c.exception.status, 400)
+
+            # Conflicting handle aliases X-MongrelKV-Handle vs X-MongrelKV-Page-Id
+            dup_h = _MultiHdr([("X-MongrelKV-Handle", "h1"), ("X-MongrelKV-Page-Id", "h2")])
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_dup_h:
+                mk_mod.put_page_request(cfg, store, mkkv_a, content_type="application/octet-stream", headers=dup_h)
+            self.assertEqual(ctx_dup_h.exception.status, 400)
+
+            # Empty X-Tenant-Id header rejected fail-closed
+            with self.assertRaises(mk_mod.MongrelKvHttpError):
+                mk_mod.put_page_request(
+                    cfg, store, mkkv_a, content_type="application/octet-stream", headers={"X-Tenant-Id": "   "}
+                )
+
+            # Header vs JSON body conflict (tenant_id & page_handle) rejected fail-closed
+            import base64
+            jbody_t = json.dumps({"page_b64": base64.b64encode(mkkv_a).decode(), "tenant_id": "t2"}).encode()
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_jt:
+                mk_mod.put_page_request(
+                    cfg, store, jbody_t, content_type="application/json", headers={"X-Tenant-Id": "t1"}
+                )
+            self.assertEqual(ctx_jt.exception.code, "mongrel_kv_security_error")
+
+            jbody_h = json.dumps({"page_b64": base64.b64encode(mkkv_a).decode(), "page_handle": "h2"}).encode()
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_jh:
+                mk_mod.put_page_request(
+                    cfg, store, jbody_h, content_type="application/json", headers={"X-MongrelKV-Handle": "h1"}
+                )
+            self.assertEqual(ctx_jh.exception.status, 400)
+
+            # Chat X-Tenant-Id header conflict vs body tenant_id fails closed; matching/propagated header succeeds!
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_ct:
+                mk_mod.validate_chat_request(
+                    cfg,
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv_page": {"page_handle": "shared-h", "tenant_id": "default"},
+                    },
+                    max_model_len=131072,
+                    page_store=store,
+                    headers={"X-Tenant-Id": "t1"},
+                )
+            self.assertEqual(ctx_ct.exception.code, "mongrel_kv_security_error")
+            p_hdr_ok = mk_mod.validate_chat_request(
+                cfg,
+                {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": {"page_handle": "shared-h"}},
+                max_model_len=131072,
+                page_store=store,
+                headers={"X-Tenant-Id": "default"},
+            )
+            self.assertEqual(p_hdr_ok.page_sha256s, (sha_b,))
+            store.clear()
 
 
 if __name__ == "__main__":

@@ -40,6 +40,18 @@ struct CudaMongrelKvPageSpec {
   std::string tenant_id;
 };
 
+// Clamp max_tokens to remaining context room after accounting for eff_prompt (including any
+// hydrated MongrelKV prefix tokens) and the speculative/decode guard margin (block + 1).
+// Returns false only when even 1 generated token cannot fit.
+inline bool cuda_mk_clamp_context_budget(int64_t eff_prompt, int block, int max_ctx, int &max_tokens) noexcept {
+  const int64_t avail = static_cast<int64_t>(max_ctx) - eff_prompt - static_cast<int64_t>(block) - 1;
+  if (avail < 1) return false;
+  if (static_cast<int64_t>(max_tokens) > avail) {
+    max_tokens = static_cast<int>(avail);
+  }
+  return true;
+}
+
 #if defined(__has_include) && __has_include(<mongrelkv.h>)
 #define INFERD_CUDA_HAS_MONGRELKV 1
 #include <mongrelkv.h>
@@ -408,7 +420,7 @@ inline bool narrow_bf16_vec(const float *src, size_t n, std::vector<uint16_t> &d
 // Live CUDA GPU hydration target descriptor for Qwen4 / Flash-Next (fn_model.cu exact layouts).
 struct FnGpuTarget {
   int n_layers = 0, hidden = 0, vocab = 0, page_tokens = 64, max_ctx = 131072;
-  int att_kvh = 2, att_d = 256, idx_d = 128, qsa_ratio = 4, hc = 4, ple_hist = 9, ple_index = 1, eos = 248044;
+  int att_kvh = 2, att_d = 256, idx_d = 128, qsa_ratio = 4, hc = 4, ple_hist = 9, ple_conv_k = 4, ple_ngram = 3, ple_index = 1, eos = 248044;
   int gdn_nk = 16, gdn_nv = 32, gdn_dk = 128, gdn_dv = 128, gdn_dconv = 4;
   int full_attn_interval = 4;
   std::vector<int> qsa_layers; // optional explicit QSA layer IDs (empty -> (lid + 1) % full_attn_interval == 0)
@@ -476,6 +488,9 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
       h.n_kv_heads != static_cast<uint32_t>(t.att_kvh) || h.head_dim != static_cast<uint32_t>(t.att_d) ||
       h.idx_hd != static_cast<uint32_t>(t.idx_d) || h.idx_kpool != static_cast<uint32_t>(t.qsa_ratio) ||
       h.hc != static_cast<uint32_t>(t.hc) || h.ple_index != static_cast<uint32_t>(t.ple_index) ||
+      h.ple_conv_k != static_cast<uint32_t>(t.ple_conv_k) || h.ple_ngram != static_cast<uint32_t>(t.ple_ngram) ||
+      t.ple_hist <= 0 || h.ple_conv_k < 1u ||
+      static_cast<uint64_t>(h.ple_conv_k - 1u) * static_cast<uint64_t>(h.ple_ngram) != static_cast<uint64_t>(t.ple_hist) ||
       h.gdn_nk != static_cast<uint32_t>(t.gdn_nk) || h.gdn_nv != static_cast<uint32_t>(t.gdn_nv) ||
       h.gdn_dk != static_cast<uint32_t>(t.gdn_dk) || h.gdn_dv != static_cast<uint32_t>(t.gdn_dv) ||
       h.gdn_dconv != static_cast<uint32_t>(t.gdn_dconv) || h.vocab != static_cast<uint32_t>(t.vocab)) {
@@ -730,7 +745,7 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     if (pg.ple_conv && pg.ple_conv_len > 0u) {
       std::vector<uint16_t> pc;
       if (!narrow_bf16_vec(pg.ple_conv, pg.ple_conv_len, pc, err)) return false;
-      if (pc.size() > ple_elems) { err = "invalid_mongrel_kv_page: ple_conv exceeds PLE_HIST * HCW"; return false; }
+      if (pc.size() != ple_elems) { err = "invalid_mongrel_kv_page: ple_conv size disagrees with PLE_HIST * HCW"; return false; }
       std::memcpy(ple_buf.data(), pc.data(), pc.size() * 2u);
     }
   }

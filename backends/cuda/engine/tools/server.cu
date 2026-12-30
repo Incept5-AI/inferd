@@ -304,7 +304,7 @@ int main(int argc, char** argv) {
         }
         if (v.has("max_context")) {
           long mc = v["max_context"].i();
-          long eff_p = (long)r->prompt.size() + (r->mongrel_kv ? r->mongrel_kv_prefix_tokens : 0L);
+          long eff_p = (long)r->prompt.size() + (r->mongrel_kv ? std::max(0L, (long)r->mongrel_kv_prefix_tokens) : 0L);
           if (mc > 0 && eff_p + r->max_tokens > mc) r->max_tokens = std::max(1L, mc - eff_p);
         }
 #ifdef GL

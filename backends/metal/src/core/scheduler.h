@@ -1188,6 +1188,7 @@ struct Scheduler {
     wait_hold.clear();
     if (hold_wait <= 0 || stateless) return;
     for (auto& w : waiting) {
+      if (w.req.mongrel_kv) { w.hold_node = -1; continue; }
       const int P = (int)w.tokens.size();
       int parent = -1, best = -1;
       for (int depth = 0; (depth + 1) * KV_BLOCK < P + (int)w.req.prefill_only; depth++) {
@@ -1887,8 +1888,8 @@ struct Scheduler {
     return v;
   }
   void preempt(size_t i) {
-    if (running[i].req.mongrel_kv && running[i].req.mongrel_kv_prefix_tokens > 0) {
-      // Never silently discard an externally injected MongrelKV prefix and re-prefill text only.
+    if (running[i].req.mongrel_kv) {
+      // Never silently discard an externally injected MongrelKV state/prefix or re-read an evicted cache file.
       finish(i, "error: MongrelKV request cannot be preempted below immutable injected prefix");
       return;
     }
@@ -2135,7 +2136,12 @@ struct Scheduler {
           block_ref[n.block]++;
           s.blocks.push_back(n.block);
         }
-        if (cache.nodes[best_node].snapshot >= 0) restores.push_back({cache.nodes[best_node].snapshot, s.slot});
+        if (cache.nodes[best_node].snapshot >= 0) {
+          restores.push_back({cache.nodes[best_node].snapshot, s.slot});
+          // Protect best_node's snapshot slot from eviction/overwrite by later requests admitted in this same step
+          // (especially synchronous host-side MongrelKV hydration) until copy_slot completes on the GPU.
+          pending_nodes.insert(best_node);
+        }
         s.computed = s.cached = best_depth * KV_BLOCK;
         if (s.resumed) s.cached = was_cached;  // report the first admission's hit, not the resume's
         if (s.req.embeds_skip > 0 && s.lazy_pin < 0) {  // its omitted image rows live in this prefix: keep it

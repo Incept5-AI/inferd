@@ -914,10 +914,8 @@ def _parse_single_spec(raw: Any, label: str) -> PageSpec:
                 400, f"{label}.expected_crc32 must be uint32", "invalid_mongrel_kv_request", label
             )
     tenant = raw.get("tenant_id")
-    if tenant is not None and (not isinstance(tenant, str) or not tenant.strip() or "\x00" in tenant):
-        raise MongrelKvHttpError(
-            400, f"{label}.tenant_id must be a non-empty string", "invalid_mongrel_kv_request", label
-        )
+    if tenant is not None:
+        tenant = _normalize_cache_label(tenant, f"{label}.tenant_id", allow_default=False)
     return PageSpec(
         path=clean_path,
         page_handle=clean_handle,
@@ -1232,7 +1230,7 @@ def _load_and_verify_single(
             raise MongrelKvHttpError(
                 400, "MongrelKV page cache is not enabled on this server", "mongrel_kv_disabled"
             )
-        entry = page_store.get(sp.tenant_id or "default", sp.page_handle)
+        entry = page_store.get(sp.tenant_id or "", sp.page_handle)
         raw_blob = entry.blob
         resolved_sp = PageSpec(
             path=entry.materialized_relpath or f"cached:{sp.page_handle}",
@@ -1413,6 +1411,7 @@ def validate_chat_request(
     max_model_len: int,
     target_override: ModelTargetConfig | None = None,
     page_store: MongrelKvPageStore | None = None,
+    headers: Any = None,
 ) -> PreparedMongrelKv | None:
     """Validate & verify opt-in MongrelKV fields on /v1/chat/completions; returns None if omitted."""
     if not has_mongrel_kv_fields(body):
@@ -1446,6 +1445,39 @@ def validate_chat_request(
                     )
 
     specs = parse_page_specs(body, max_pages=config.max_pages_per_request)
+    hdr_tenant_raw = _header_ci_strict(headers, "x-tenant-id", field="X-Tenant-Id")
+    if hdr_tenant_raw is not None:
+        hdr_tenant = _normalize_cache_label(hdr_tenant_raw, "tenant_id", allow_default=False)
+        resolved_specs: list[PageSpec] = []
+        for sp in specs:
+            if sp.tenant_id is not None and sp.tenant_id != hdr_tenant:
+                raise MongrelKvHttpError(
+                    400,
+                    "X-Tenant-Id header disagrees with page tenant_id",
+                    "mongrel_kv_security_error",
+                    "tenant_id",
+                )
+            resolved_specs.append(
+                sp
+                if sp.tenant_id is not None
+                else PageSpec(
+                    path=sp.path,
+                    page_handle=sp.page_handle,
+                    manifest_path=sp.manifest_path,
+                    raw_path=sp.raw_path,
+                    pos_offset=sp.pos_offset,
+                    expected_crc32=sp.expected_crc32,
+                    expected_sha256=sp.expected_sha256,
+                    expected_system_prompt_sha256=sp.expected_system_prompt_sha256,
+                    expected_base_fingerprint=sp.expected_base_fingerprint,
+                    expected_model_fingerprint=sp.expected_model_fingerprint,
+                    expected_tokenizer_fingerprint=sp.expected_tokenizer_fingerprint,
+                    expected_adapter_fingerprint=sp.expected_adapter_fingerprint,
+                    expected_prefix_token_sha256=sp.expected_prefix_token_sha256,
+                    tenant_id=hdr_tenant,
+                )
+            )
+        specs = tuple(resolved_specs)
     eff_sys_sha = extract_effective_system_prompt_sha256(body)
     mk = _load_sdk()
 
@@ -1778,14 +1810,14 @@ _MAX_CACHE_LABEL_LEN = 128
 def _normalize_cache_label(raw: Any, field: str, *, allow_default: bool = False) -> str:
     if raw is None:
         if allow_default:
-            return "default"
+            return ""
         raise MongrelKvHttpError(400, f"{field} must be a non-empty string", "invalid_mongrel_kv_request", field)
     if not isinstance(raw, str):
         raise MongrelKvHttpError(400, f"{field} must be a string", "invalid_mongrel_kv_request", field)
     s = raw.strip()
     if not s:
         if allow_default:
-            return "default"
+            return ""
         raise MongrelKvHttpError(400, f"{field} must not be empty", "invalid_mongrel_kv_request", field)
     if (
         len(s) > _MAX_CACHE_LABEL_LEN
@@ -1810,6 +1842,7 @@ class CachedPageEntry:
     n_layers: int
     materialized_path: Path | None = None
     materialized_relpath: str | None = None
+    handle: str = ""
 
 
 class MongrelKvPageStore:
@@ -1827,6 +1860,7 @@ class MongrelKvPageStore:
         self._materialize_root = materialize_root
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str], CachedPageEntry] = {}
+        self._explicit_keys: set[tuple[str, str]] = set()
         self._order: list[tuple[str, str]] = []
         self._total_bytes = 0
         atexit.register(self.clear)
@@ -1883,28 +1917,61 @@ class MongrelKvPageStore:
                 500, f"failed to materialize cached MongrelKV page: {exc}", "mongrel_kv_io_error"
             ) from exc
 
-    def put(self, tenant_id: str, handle: str, blob: bytes, *, fmt: str, n_tokens: int, n_layers: int) -> CachedPageEntry:
+    def put(
+        self,
+        tenant_id: str | None,
+        handle: str | None,
+        blob: bytes,
+        *,
+        fmt: str,
+        n_tokens: int,
+        n_layers: int,
+        auto_handle: bool = False,
+    ) -> CachedPageEntry:
         tenant = _normalize_cache_label(tenant_id, "tenant_id", allow_default=True)
-        clean_handle = _normalize_cache_label(handle, "page_handle", allow_default=False)
         nbytes = len(blob)
         if nbytes == 0 or nbytes > self._max_total_bytes:
             raise MongrelKvHttpError(
                 400, f"page size {nbytes} outside cache budget [1, {self._max_total_bytes}]", "invalid_mongrel_kv_page"
             )
         sha = hashlib.sha256(blob).hexdigest()
-        mat_path, mat_rel = self._try_materialize(tenant, clean_handle, fmt, sha, blob)
-        entry = CachedPageEntry(
-            blob=blob,
-            sha256=sha,
-            fmt=fmt,
-            n_tokens=n_tokens,
-            n_layers=n_layers,
-            materialized_path=mat_path,
-            materialized_relpath=mat_rel,
-        )
-        key = (tenant, clean_handle)
+        is_auto = auto_handle or handle is None
+        clean_handle = "" if is_auto else _normalize_cache_label(handle, "page_handle", allow_default=False)
         to_unlink: list[CachedPageEntry] = []
         with self._lock:
+            if is_auto:
+                base = f"mk_{sha[:24]}"
+                suffix = 0
+                while True:
+                    if suffix == 0:
+                        cand = base
+                    else:
+                        suf = f"_{suffix}"
+                        cand = f"{base[: _MAX_CACHE_LABEL_LEN - len(suf)]}{suf}"
+                    key = (tenant, cand)
+                    existing = self._entries.get(key)
+                    if existing is None:
+                        clean_handle = cand
+                        break
+                    if key not in self._explicit_keys and existing.sha256 == sha:
+                        self._order = [k for k in self._order if k != key]
+                        self._order.append(key)
+                        return existing
+                    suffix += 1
+            else:
+                key = (tenant, clean_handle)
+
+            mat_path, mat_rel = self._try_materialize(tenant, clean_handle, fmt, sha, blob)
+            entry = CachedPageEntry(
+                blob=blob,
+                sha256=sha,
+                fmt=fmt,
+                n_tokens=n_tokens,
+                n_layers=n_layers,
+                materialized_path=mat_path,
+                materialized_relpath=mat_rel,
+                handle=clean_handle,
+            )
             prev = self._entries.pop(key, None)
             if prev is not None:
                 self._total_bytes -= len(prev.blob)
@@ -1916,17 +1983,22 @@ class MongrelKvPageStore:
             ):
                 oldest = self._order.pop(0)
                 removed = self._entries.pop(oldest, None)
+                self._explicit_keys.discard(oldest)
                 if removed is not None:
                     self._total_bytes -= len(removed.blob)
                     to_unlink.append(removed)
             self._entries[key] = entry
+            if is_auto:
+                self._explicit_keys.discard(key)
+            else:
+                self._explicit_keys.add(key)
             self._order.append(key)
             self._total_bytes += nbytes
         for old in to_unlink:
             self._unlink_entry(old)
         return entry
 
-    def get(self, tenant_id: str, handle: str) -> CachedPageEntry:
+    def get(self, tenant_id: str | None, handle: str) -> CachedPageEntry:
         tenant = _normalize_cache_label(tenant_id, "tenant_id", allow_default=True)
         clean_handle = _normalize_cache_label(handle, "page_handle", allow_default=False)
         with self._lock:
@@ -1937,12 +2009,13 @@ class MongrelKvPageStore:
             )
         return entry
 
-    def delete(self, tenant_id: str, handle: str) -> bool:
+    def delete(self, tenant_id: str | None, handle: str) -> bool:
         tenant = _normalize_cache_label(tenant_id, "tenant_id", allow_default=True)
         clean_handle = _normalize_cache_label(handle, "page_handle", allow_default=False)
         key = (tenant, clean_handle)
         with self._lock:
             removed = self._entries.pop(key, None)
+            self._explicit_keys.discard(key)
             if removed is None:
                 return False
             self._total_bytes -= len(removed.blob)
@@ -1954,6 +2027,7 @@ class MongrelKvPageStore:
         with self._lock:
             removed = list(self._entries.values())
             self._entries.clear()
+            self._explicit_keys.clear()
             self._order.clear()
             self._total_bytes = 0
         for item in removed:
@@ -1986,19 +2060,25 @@ def props_payload(
     return out
 
 
-def _header_ci(headers: Any, *names: str) -> str | None:
+def _header_ci_strict(headers: Any, *names: str, field: str) -> str | None:
     if not headers:
         return None
-    for name in names:
-        val = headers.get(name) if hasattr(headers, "get") else None
-        if val is not None and str(val).strip():
-            return str(val).strip()
-    lower_map = {str(k).lower(): str(v).strip() for k, v in headers.items() if v is not None}
-    for name in names:
-        val = lower_map.get(name.lower())
-        if val:
-            return val
-    return None
+    if hasattr(headers, "multi_items"):
+        pairs = headers.multi_items()
+    elif hasattr(headers, "items"):
+        pairs = headers.items()
+    else:
+        pairs = headers
+    want = {n.lower() for n in names}
+    vals = [str(v) for k, v in pairs if str(k).lower() in want and v is not None]
+    if not vals:
+        return None
+    stripped = [v.strip() for v in vals]
+    if any(not v for v in stripped):
+        raise MongrelKvHttpError(400, f"{field} header must not be empty", "invalid_mongrel_kv_request", field)
+    if len(set(stripped)) > 1:
+        raise MongrelKvHttpError(400, f"conflicting duplicate {field} headers", "invalid_mongrel_kv_request", field)
+    return stripped[0]
 
 
 def put_page_request(
@@ -2017,15 +2097,17 @@ def put_page_request(
         )
     mk = _load_sdk()
     max_blob = int(mk.MAX_MONGREL_KV_BLOB_BYTES)
-    hdr_tenant = _header_ci(headers, "x-tenant-id")
-    hdr_handle = _header_ci(headers, "x-mongrelkv-handle", "x-mongrelkv-page-id")
+    hdr_tenant_raw = _header_ci_strict(headers, "x-tenant-id", field="X-Tenant-Id")
+    hdr_handle_raw = _header_ci_strict(headers, "x-mongrelkv-handle", "x-mongrelkv-page-id", field="X-MongrelKV-Handle")
+    hdr_tenant = _normalize_cache_label(hdr_tenant_raw, "tenant_id", allow_default=False) if hdr_tenant_raw is not None else None
+    hdr_handle = _normalize_cache_label(hdr_handle_raw, "page_handle", allow_default=False) if hdr_handle_raw is not None else None
     ct = (content_type or "").split(";", 1)[0].strip().lower()
 
     if ct == "application/octet-stream":
         if not raw_body or len(raw_body) > max_blob:
             raise MongrelKvHttpError(400, f"binary page size {len(raw_body)} outside [1, {max_blob}]", "invalid_mongrel_kv_page")
         blob = raw_body
-        tenant = _normalize_cache_label(hdr_tenant, "tenant_id", allow_default=True)
+        tenant = hdr_tenant if hdr_tenant is not None else ""
         req_handle = hdr_handle
     else:
         try:
@@ -2053,10 +2135,27 @@ def put_page_request(
             raise MongrelKvHttpError(400, f"invalid base64 in {b64_keys[0]}: {exc}", "invalid_mongrel_kv_request") from exc
         if not blob or len(blob) > max_blob:
             raise MongrelKvHttpError(400, f"decoded page size {len(blob)} outside [1, {max_blob}]", "invalid_mongrel_kv_page")
-        tenant = _normalize_cache_label(
-            obj.get("tenant_id") if obj.get("tenant_id") is not None else hdr_tenant, "tenant_id", allow_default=True
+        body_tenant = (
+            _normalize_cache_label(obj["tenant_id"], "tenant_id", allow_default=False)
+            if obj.get("tenant_id") is not None
+            else None
         )
-        req_handle = obj.get("page_handle") if obj.get("page_handle") is not None else hdr_handle
+        if body_tenant is not None and hdr_tenant is not None and body_tenant != hdr_tenant:
+            raise MongrelKvHttpError(
+                400, "X-Tenant-Id header disagrees with body tenant_id", "mongrel_kv_security_error", "tenant_id"
+            )
+        tenant = body_tenant if body_tenant is not None else (hdr_tenant if hdr_tenant is not None else "")
+
+        body_handle = (
+            _normalize_cache_label(obj["page_handle"], "page_handle", allow_default=False)
+            if obj.get("page_handle") is not None
+            else None
+        )
+        if body_handle is not None and hdr_handle is not None and body_handle != hdr_handle:
+            raise MongrelKvHttpError(
+                400, "X-MongrelKV-Handle header disagrees with body page_handle", "invalid_mongrel_kv_request", "page_handle"
+            )
+        req_handle = body_handle if body_handle is not None else hdr_handle
 
     try:
         page = mk.parse_mongrelkv_page(blob, strict_bolt_geometry=config.strict_bolt_geometry)
@@ -2079,16 +2178,12 @@ def put_page_request(
     else:
         raise MongrelKvHttpError(400, "unrecognized MongrelKV page type", "invalid_mongrel_kv_page")
 
-    sha = hashlib.sha256(blob).hexdigest()
-    handle = (
-        _normalize_cache_label(req_handle, "page_handle", allow_default=False)
-        if req_handle is not None
-        else f"mk_{sha[:24]}"
+    entry = page_store.put(
+        tenant, req_handle, blob, fmt=fmt, n_tokens=n_tokens, n_layers=n_layers, auto_handle=(req_handle is None)
     )
-    entry = page_store.put(tenant, handle, blob, fmt=fmt, n_tokens=n_tokens, n_layers=n_layers)
     return {
         "stored": True,
-        "page_handle": handle,
+        "page_handle": entry.handle,
         "sha256": entry.sha256,
         "format": entry.fmt,
         "n_tokens": entry.n_tokens,
@@ -2109,7 +2204,8 @@ def delete_page_request(
         raise MongrelKvHttpError(
             400, "MongrelKV page loading is disabled; restart inferd with --enable-mongrel-kv-dir", "mongrel_kv_disabled"
         )
-    tenant = _normalize_cache_label(_header_ci(headers, "x-tenant-id"), "tenant_id", allow_default=True)
+    hdr_tenant = _header_ci_strict(headers, "x-tenant-id", field="X-Tenant-Id")
+    tenant = _normalize_cache_label(hdr_tenant, "tenant_id", allow_default=True)
     deleted = page_store.delete(tenant, handle)
     if not deleted:
         return 404, {

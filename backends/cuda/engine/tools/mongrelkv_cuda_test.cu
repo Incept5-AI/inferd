@@ -45,6 +45,26 @@ int main(int argc, char **argv) {
                  : std::filesystem::path("../../../../mongrelkv/conformance"));
   CHECK(std::filesystem::is_directory(conf));
 
+  // ---- 0. Pure-CPU CUDA context-budget clamping regression test (accounts for hydrated prefix n_pos) ----
+  {
+    int mt = 4096;
+    // Default max_tokens=4096 with eff_p=576 (n_pos=512 + suffix=64), block=1, max_ctx=4096 -> clamps to 3518!
+    CHECK(cuda_mk_clamp_context_budget(/*eff_prompt=*/576, /*block=*/1, /*max_ctx=*/4096, mt));
+    CHECK(mt == 3518);
+    // max_context == max_ctx after server.cu clamp (4096 - 576 = 3520) still clamps cleanly to 3518!
+    mt = 3520;
+    CHECK(cuda_mk_clamp_context_budget(/*eff_prompt=*/576, /*block=*/1, /*max_ctx=*/4096, mt));
+    CHECK(mt == 3518);
+    // Tighter client max_tokens stays untouched!
+    mt = 128;
+    CHECK(cuda_mk_clamp_context_budget(/*eff_prompt=*/576, /*block=*/1, /*max_ctx=*/4096, mt));
+    CHECK(mt == 128);
+    // When eff_prompt leaves < 1 token after (block + 1) margin, reject cleanly!
+    mt = 16;
+    CHECK(!cuda_mk_clamp_context_budget(/*eff_prompt=*/4094, /*block=*/1, /*max_ctx=*/4096, mt));
+    CHECK(!cuda_mk_clamp_context_budget(/*eff_prompt=*/4096, /*block=*/1, /*max_ctx=*/4096, mt));
+  }
+
   int dev_count = 0;
   CHECK(cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0);
   cudaStream_t st = nullptr;
@@ -72,7 +92,9 @@ int main(int argc, char **argv) {
     tgt.idx_d = static_cast<int>(h.idx_hd);
     tgt.qsa_ratio = static_cast<int>(h.idx_kpool);
     tgt.hc = static_cast<int>(h.hc);
-    tgt.ple_hist = 9;
+    tgt.ple_conv_k = static_cast<int>(h.ple_conv_k);
+    tgt.ple_ngram = static_cast<int>(h.ple_ngram);
+    tgt.ple_hist = static_cast<int>((h.ple_conv_k - 1u) * h.ple_ngram);
     tgt.ple_index = static_cast<int>(h.ple_index);
     tgt.gdn_nk = static_cast<int>(h.gdn_nk);
     tgt.gdn_nv = static_cast<int>(h.gdn_nv);
@@ -163,6 +185,15 @@ int main(int argc, char **argv) {
       t_bad.state_dtype = 1;
       CHECK(!inferd::cuda_mk::hydrate_fn_gpu(pol, t_bad, 1, {1}, {sp}, "", mhsp_salt, end_pos, toks, ple_t, mtp_h, err));
       CHECK(err.find("unsupported_mongrel_kv_runtime") != std::string::npos);
+      // Verify mismatched PLE conv geometry fails closed!
+      t_bad.state_dtype = 0;
+      t_bad.ple_conv_k = static_cast<int>(h.ple_conv_k) + 1;
+      CHECK(!inferd::cuda_mk::hydrate_fn_gpu(pol, t_bad, 1, {1}, {sp}, "", mhsp_salt, end_pos, toks, ple_t, mtp_h, err));
+      CHECK(err.find("unsupported_mongrel_kv_architecture") != std::string::npos);
+      t_bad.ple_conv_k = static_cast<int>(h.ple_conv_k);
+      t_bad.ple_hist = tgt.ple_hist + 1;
+      CHECK(!inferd::cuda_mk::hydrate_fn_gpu(pol, t_bad, 1, {1}, {sp}, "", mhsp_salt, end_pos, toks, ple_t, mtp_h, err));
+      CHECK(err.find("unsupported_mongrel_kv_architecture") != std::string::npos);
     }
 
     // Real GPU upload into slot=1, physical page=1!

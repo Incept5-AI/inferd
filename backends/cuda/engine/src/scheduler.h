@@ -212,6 +212,7 @@ class Scheduler {
     for (int i = m.n_snap - 1; i >= 0; i--) free_sslots.push_back(m.max_slots + i);
     min_snap = env_int("MIN_SNAP", 256);
 #ifdef FN
+    max_ctx = std::min(max_ctx, m.max_ctx);
     end_snap = env_int("END_SNAP", 1);
 #else
     end_snap = env_int("END_SNAP", 0);  // the DFlash2 ring is not position-addressed like the MTP state
@@ -249,6 +250,13 @@ class Scheduler {
         sink.done(r->id, "error: bad request: invalid MongrelKV page metadata", (int)r->prompt.size(), 0, 0);
         return;
       }
+#ifdef FN
+      if (m.ep > 1) {
+        sink.done(r->id, "error: unsupported_mongrel_kv_runtime: CUDA FN MongrelKV requires EP=1",
+                  (int)r->prompt.size() + std::max(0, r->mongrel_kv_prefix_tokens), 0, 0);
+        return;
+      }
+#endif
 #if !defined(FN) && !defined(GL)
       sink.done(r->id, "error: unsupported_mongrel_kv_architecture: CUDA MongrelKV requires FN (Qwen4/Flash-Next) or GL (Muse-Glimmer)",
                 (int)r->prompt.size() + r->mongrel_kv_prefix_tokens, 0, 0);
@@ -257,7 +265,7 @@ class Scheduler {
     }
     const int64_t eff_p = static_cast<int64_t>(r->prompt.size()) +
                           (r->mongrel_kv ? static_cast<int64_t>(r->mongrel_kv_prefix_tokens) : 0);
-    if (eff_p + static_cast<int64_t>(r->max_tokens) + static_cast<int64_t>(block) + 1 > static_cast<int64_t>(max_ctx)) {
+    if (!cuda_mk_clamp_context_budget(eff_p, block, max_ctx, r->max_tokens)) {
       sink.done(r->id, "error: prompt too long (max_context)", (int)std::min<int64_t>(eff_p, max_ctx), 0, 0);
       return;
     }
@@ -796,6 +804,7 @@ class Scheduler {
   // hash matches the prompt's prefix hash; admit() also compares tokens, a hash match is enough to decide what to spare)
   void wait_holds(std::unordered_set<const Snapshot*>& held) {
     for (auto& r : waiting) {
+      if (r->mongrel_kv) continue;
       const int P = (int)r->prompt.size();
       if ((int)r->phash.size() != P + 1) {
         r->phash.resize(P + 1);
@@ -1179,12 +1188,20 @@ class Scheduler {
       while ((int)r->pages.size() < need) r->pages.push_back(alloc_page());
       int* bt = m.h_block_table.data() + (size_t)r->slot * m.max_pages;
       for (int i = 0; i < need; i++) bt[i] = r->pages[i];
+      bool synthetic_prefix_toks = false;
       if (r->mongrel_kv) {
         if (dr) {
           release(r.get());
           sink.done(r->id, "error: unsupported_mongrel_kv_runtime: speculative drafter must be disabled for MongrelKV requests", P + mk_pfx, 0, 0);
           continue;
         }
+#if defined(INFERD_CUDA_HAS_MONGRELKV) && defined(FN)
+        if (m.ep > 1) {
+          release(r.get());
+          sink.done(r->id, "error: unsupported_mongrel_kv_runtime: CUDA FN MongrelKV requires EP=1", P + mk_pfx, 0, 0);
+          continue;
+        }
+#endif
         // Always scrub slot state before hydrating so no prior-tenant GDN/conv/PLE/MTP/SWA state can leak.
         m.reset_slot(r->slot);
         std::string herr;
@@ -1203,7 +1220,12 @@ class Scheduler {
         tgt.qsa_ratio = QSA_RATIO;
         tgt.hc = HC;
         tgt.ple_hist = PLE_HIST;
+        tgt.ple_conv_k = 4;
+        tgt.ple_ngram = 3;
         tgt.ple_index = 1;
+        for (int li = 0; li < m.n_layers; ++li) {
+          if (m.L[li].ple) { tgt.ple_index = li; break; }
+        }
         tgt.eos = m.eos_id();
         tgt.gdn_nk = GDN_KH;
         tgt.gdn_nv = GDN_VH;
@@ -1258,6 +1280,7 @@ class Scheduler {
         }
         m.slot_len[r->slot] = actual_end_pos;
         m.set_mongrel_kv_swa_min(r->slot, swa_min_pos);
+        synthetic_prefix_toks = true;
 #else
         release(r.get());
         sink.done(r->id, "error: unsupported_mongrel_kv_runtime: CUDA engine built without <mongrelkv.h>", P + mk_pfx, 0, 0);
@@ -1300,7 +1323,11 @@ class Scheduler {
       } else {
         m.reset_slot(r->slot);
       }
-      if (r->pen()) smp.reset_slot(r->slot, r->prompt.data(), r->rep != 1.f ? (int)r->prompt.size() : 0);
+      if (r->pen()) {
+        const int pfx_skip = (r->mongrel_kv && synthetic_prefix_toks) ? r->cached : 0;
+        const int pen_n = r->rep != 1.f ? std::max(0, (int)r->prompt.size() - pfx_skip) : 0;
+        smp.reset_slot(r->slot, pen_n > 0 ? r->prompt.data() + pfx_skip : nullptr, pen_n);
+      }
       r->state = Req::PREFILL;
       running.push_back(r);
     }

@@ -1421,7 +1421,7 @@ def v_sampling_extras(b):
         raise _bad("stop_token_ids", f"at most 64 token ids in [0, {VOCAB_N})")
 
 
-def check_chat(b):
+def check_chat(b, headers=None):
     """Validate a /v1/chat/completions body (in place; raises ApiError)."""
     b.pop("_grammar", None)  # internal (structured_chat -> complete): never from a client
     b.pop("_mongrel_kv", None)  # internal (validated MongrelKV prefix): never from a client
@@ -1454,7 +1454,11 @@ def check_chat(b):
     if _mongrelkv.has_mongrel_kv_fields(b):
         try:
             b["_mongrel_kv"] = _mongrelkv.validate_chat_request(
-                MONGREL_KV, b, max_model_len=args.max_model_len or LIM.prompt_tokens, page_store=MONGREL_KV_PAGES
+                MONGREL_KV,
+                b,
+                max_model_len=args.max_model_len or LIM.prompt_tokens,
+                page_store=MONGREL_KV_PAGES,
+                headers=headers,
             )
         except _mongrelkv.MongrelKvHttpError as e:
             raise ApiError(e.status, e.message, e.code, param=e.param) from None
@@ -1881,7 +1885,7 @@ async def _expire_loop():
 @app.post("/v1/chat/completions")
 async def chat(req: Request):
     try:
-        body = check_chat(await read_json(req))  # one validation boundary (Codex review R03)
+        body = check_chat(await read_json(req), headers=req.headers)  # one validation boundary (Codex review R03)
     except ApiError as e:
         return e.response()
     if body.get("response_format") is not None:

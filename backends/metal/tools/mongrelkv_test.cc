@@ -857,7 +857,7 @@ void test_arch_runtime_kv8_and_live_scheduler_spill_isolation(const std::filesys
 
   // LIVE end-to-end Metal CacheView + sched_srv::engine JSON-lines socket hydration tests (MKKV KV8 + MHSP QSA/GDN/PLE)!
   {
-    struct MultiLayerCacheModel final : StubModel {
+    struct MultiLayerCacheModel : StubModel {
       int num_blocks = 0;
       std::vector<std::vector<char>> data_bufs, scale_bufs;
       std::vector<int> observed_ctx0;
@@ -1075,6 +1075,112 @@ void test_arch_runtime_kv8_and_live_scheduler_spill_isolation(const std::filesys
     CHECK(!q4_bad_ev.empty() && q4_bad_ev[0].done && q4_bad_ev[0].reason.find("isolation salt mismatch") != std::string::npos);
     for (const auto &buf : q4_clean.data_bufs) {
       for (char b : buf) CHECK(b == static_cast<char>(0x5A));
+    }
+
+    // 3b. Multi-slot concurrency regression test: pending snapshot slot queued in restores MUST NOT be
+    //     evicted and overwritten by synchronous MongrelKV hydration of a subsequent request in the same admit()!
+    {
+      struct SnapshotGuardModel : MultiLayerCacheModel {
+        int watched_slot = -1;
+        size_t ssm_spec_idx = 6;
+        size_t ssm_slot_bytes = 0;
+        bool saw_watched_copy = false;
+        bool watched_intact = true;
+        using MultiLayerCacheModel::MultiLayerCacheModel;
+        void copy_slot(ops::StepRecorder &, int src, int dst) override {
+          const size_t n = ssm_slot_bytes;
+          if (src == watched_slot && n > 0u) {
+            saw_watched_copy = true;
+            const char *p = data_bufs[ssm_spec_idx].data() + static_cast<size_t>(src) * n;
+            for (size_t i = 0; i < n; ++i) {
+              if (p[i] != static_cast<char>(0x3C)) { watched_intact = false; break; }
+            }
+          }
+          if (src >= 0 && dst >= 0 && n > 0u) {
+            std::memcpy(data_bufs[ssm_spec_idx].data() + static_cast<size_t>(dst) * n,
+                        data_bufs[ssm_spec_idx].data() + static_cast<size_t>(src) * n, n);
+          }
+        }
+      };
+
+      SnapshotGuardModel q4_conc(q4_lay, /*slots=*/2, /*blocks=*/16);
+      q4_conc.ssm_slot_bytes = ssm_bytes;
+      Scheduler q4_csch(q4_conc, backend, /*slots=*/2, 256);
+      q4_csch.mongrel_kv_hydrate = make_scheduler_hydrator(pol, mhsp_bf16_kv, qsa_ch, static_cast<int>(mhsp_bf16_kv.idx_kpool));
+      std::vector<Event> c_ev;
+      q4_csch.emit = [&](const Event &e) { c_ev.push_back(e); };
+
+      // Step 1: prime one KV_BLOCK-long prefix snapshot holding 1 of the 2 slots (leaving 1 free slot).
+      Request prime;
+      prime.id = 100;
+      prime.prompt.assign(KV_BLOCK, 11);
+      prime.prefill_only = true;
+      prime.max_tokens = 1;
+      q4_csch.submit(std::move(prime));
+      for (int it = 0; it < 4 && (!q4_csch.running.empty() || !q4_csch.waiting.empty()); ++it) q4_csch.step();
+
+      int snap_slot = -1;
+      for (const auto &[nid, node] : q4_csch.cache.nodes) {
+        if (node.snapshot >= 0) { snap_slot = node.snapshot; break; }
+      }
+      CHECK(snap_slot >= 0);
+      CHECK(q4_csch.free_slots.size() == 1u);
+      // Paint sentinel 0x3C into the cached snapshot slot so any premature overwrite by MongrelKV is detected!
+      std::memset(q4_conc.data_bufs[6].data() + static_cast<size_t>(snap_slot) * ssm_bytes, 0x3C, ssm_bytes);
+      q4_conc.watched_slot = snap_slot;
+      c_ev.clear();
+
+      // Step 2: submit standard request A (hits cached snapshot, consumes last free slot) followed by
+      //         MongrelKV request B in the SAME step. Without pending_nodes protection, B evicts snap_slot
+      //         and synchronously overwrites 0x3C before A's copy_slot executes!
+      Request req_a;
+      req_a.id = 101;
+      req_a.prompt.assign(KV_BLOCK, 11);
+      req_a.prompt.push_back(21);
+      req_a.prompt.push_back(22);
+      req_a.max_tokens = 1;
+      q4_csch.submit(std::move(req_a));
+
+      Request req_b;
+      req_b.id = 102;
+      req_b.prompt = {5, 6};
+      req_b.max_tokens = 1;
+      req_b.no_cache = true;
+      req_b.mongrel_kv = true;
+      req_b.mongrel_kv_prefix_tokens = static_cast<int>(h_mhsp.n_pos);
+      req_b.mongrel_kv_salt = h_mhsp.isolation.isolation_key;
+      MongrelKvPageSpec mks;
+      mks.path = mhsp_sp.path;
+      req_b.mongrel_kv_pages.push_back(mks);
+      q4_csch.submit(std::move(req_b));
+
+      q4_csch.step();
+      CHECK(q4_conc.saw_watched_copy);
+      CHECK(q4_conc.watched_intact);
+      // B must have waited cleanly rather than stealing A's pending snapshot slot; finish remaining steps.
+      for (int it = 0; it < 6 && (!q4_csch.running.empty() || !q4_csch.waiting.empty()); ++it) q4_csch.step();
+      bool done_a = false, done_b = false;
+      for (const auto &e : c_ev) {
+        if (e.done && e.id == 101) { CHECK(e.reason.rfind("error:", 0) != 0); done_a = true; }
+        if (e.done && e.id == 102) { CHECK(e.reason.rfind("error:", 0) != 0); done_b = true; }
+      }
+      CHECK(done_a && done_b);
+
+      // 0-token MongrelKV preemption MUST also fail closed (never re-queue into waiting)!
+      c_ev.clear();
+      Scheduler::Seq zseq;
+      zseq.req.id = 103;
+      zseq.req.mongrel_kv = true;
+      zseq.req.mongrel_kv_prefix_tokens = 0;
+      zseq.req.prompt = {5, 6};
+      zseq.tokens = {5, 6};
+      zseq.slot = q4_csch.free_slots.back();
+      q4_csch.free_slots.pop_back();
+      q4_csch.running.push_back(std::move(zseq));
+      q4_csch.preempt(0);
+      CHECK(q4_csch.running.empty() && q4_csch.waiting.empty());
+      CHECK(!c_ev.empty() && c_ev.back().done && c_ev.back().id == 103 &&
+            c_ev.back().reason.find("cannot be preempted") != std::string::npos);
     }
 
     // 4. MHSP manifest-only base_fingerprint & system_prompt_sha256 fallback in isolation salt + CHSP geometry mismatch!
