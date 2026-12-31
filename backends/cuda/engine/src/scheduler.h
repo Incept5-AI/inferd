@@ -1207,6 +1207,7 @@ class Scheduler {
         std::string herr;
         int actual_end_pos = 0;
         std::vector<int> pfx_toks;
+        bool hydrate_ok = false;
 #if defined(INFERD_CUDA_HAS_MONGRELKV) && defined(FN)
         inferd::cuda_mk::FnGpuTarget tgt;
         tgt.n_layers = m.n_layers;
@@ -1246,14 +1247,10 @@ class Scheduler {
         tgt.st = m.st;
         int ple_t[2] = {tgt.eos, tgt.eos};
         std::vector<uint16_t> mtp_h;
-        if (!inferd::cuda_mk::hydrate_fn_gpu(inferd::cuda_mk::global_policy(), tgt, r->slot, r->pages,
-                                             r->mongrel_kv_pages, r->mongrel_kv_sys_sha, r->mongrel_kv_salt,
-                                             actual_end_pos, pfx_toks, ple_t, mtp_h, herr)) {
-          release(r.get());
-          sink.done(r->id, "error: " + herr, P + mk_pfx, 0, 0);
-          continue;
-        }
-        m.set_mongrel_kv_ple_tokens(r->slot, ple_t[0], ple_t[1]);
+        hydrate_ok = inferd::cuda_mk::hydrate_fn_gpu(
+            inferd::cuda_mk::global_policy(), tgt, r->slot, r->pages,
+            r->mongrel_kv_pages, r->mongrel_kv_sys_sha, r->mongrel_kv_salt,
+            actual_end_pos, pfx_toks, ple_t, mtp_h, herr);
 #elif defined(INFERD_CUDA_HAS_MONGRELKV) && defined(GL)
         inferd::cuda_mk::GlGpuTarget tgt;
         tgt.n_layers = gl::NL;
@@ -1271,26 +1268,33 @@ class Scheduler {
         tgt.ringv = m.ringv;
         tgt.st = m.st;
         int swa_min_pos = 0;
-        if (!inferd::cuda_mk::hydrate_gl_gpu(inferd::cuda_mk::global_policy(), tgt, r->slot, r->pages,
-                                             r->mongrel_kv_pages, r->mongrel_kv_sys_sha, r->mongrel_kv_salt,
-                                             actual_end_pos, pfx_toks, swa_min_pos, herr)) {
+        hydrate_ok = inferd::cuda_mk::hydrate_gl_gpu(
+            inferd::cuda_mk::global_policy(), tgt, r->slot, r->pages,
+            r->mongrel_kv_pages, r->mongrel_kv_sys_sha, r->mongrel_kv_salt,
+            actual_end_pos, pfx_toks, swa_min_pos, herr);
+#else
+        herr = "unsupported_mongrel_kv_runtime: CUDA engine built without <mongrelkv.h>";
+#endif
+        if (!hydrate_ok) {
+          m.reset_slot(r->slot);
           release(r.get());
           sink.done(r->id, "error: " + herr, P + mk_pfx, 0, 0);
           continue;
         }
-        m.slot_len[r->slot] = actual_end_pos;
-        m.set_mongrel_kv_swa_min(r->slot, swa_min_pos);
-        synthetic_prefix_toks = true;
-#else
-        release(r.get());
-        sink.done(r->id, "error: unsupported_mongrel_kv_runtime: CUDA engine built without <mongrelkv.h>", P + mk_pfx, 0, 0);
-        continue;
-#endif
         if (actual_end_pos != mk_pfx || (int)pfx_toks.size() != actual_end_pos) {
+          m.reset_slot(r->slot);
           release(r.get());
           sink.done(r->id, "error: MongrelKV hydrated prefix length disagrees with request metadata", P + mk_pfx, 0, 0);
           continue;
         }
+        // F2: Commit per-slot metadata (ple_tok / slot_len / swa_min) ONLY AFTER verifying actual_end_pos == mk_pfx.
+#if defined(INFERD_CUDA_HAS_MONGRELKV) && defined(FN)
+        m.set_mongrel_kv_ple_tokens(r->slot, ple_t[0], ple_t[1]);
+#elif defined(INFERD_CUDA_HAS_MONGRELKV) && defined(GL)
+        m.slot_len[r->slot] = actual_end_pos;
+        m.set_mongrel_kv_swa_min(r->slot, swa_min_pos);
+        synthetic_prefix_toks = true;
+#endif
         if (!pfx_toks.empty()) r->prompt.insert(r->prompt.begin(), pfx_toks.begin(), pfx_toks.end());
         r->prefilled = r->cached = actual_end_pos;
       } else if (best) {

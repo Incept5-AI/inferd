@@ -644,8 +644,15 @@ struct TargetSpec final {
       if (!c.has("layer_types") || c["layer_types"].a.size() != t.num_layers) {
         return TargetSpec::unsupported(mt);
       }
-      t.layer_kinds.reserve(t.num_layers);
-      for (const auto &lt : c["layer_types"].a) {
+      const int n_shared = c.has("num_kv_shared_layers") ? c["num_kv_shared_layers"].i() : 0;
+      const uint16_t concrete_layers =
+          (n_shared > 0 && n_shared < static_cast<int>(t.num_layers))
+              ? static_cast<uint16_t>(static_cast<int>(t.num_layers) - n_shared)
+              : t.num_layers;
+      t.num_layers = concrete_layers;
+      t.layer_kinds.reserve(concrete_layers);
+      for (uint16_t lid = 0; lid < concrete_layers; ++lid) {
+        const auto &lt = c["layer_types"].a[lid];
         t.layer_kinds.push_back(lt.s == "full_attention" ? LayerKind::Global : LayerKind::SlidingWindow);
       }
       return t;
@@ -669,8 +676,15 @@ struct TargetSpec final {
       if (!c.has("layer_types") || c["layer_types"].a.size() != t.num_layers) {
         return TargetSpec::unsupported(mt);
       }
-      t.layer_kinds.reserve(t.num_layers);
-      for (const auto &lt : c["layer_types"].a) {
+      const int n_shared = c.has("num_kv_shared_layers") ? c["num_kv_shared_layers"].i() : 0;
+      const uint16_t concrete_layers =
+          (n_shared > 0 && n_shared < static_cast<int>(t.num_layers))
+              ? static_cast<uint16_t>(static_cast<int>(t.num_layers) - n_shared)
+              : t.num_layers;
+      t.num_layers = concrete_layers;
+      t.layer_kinds.reserve(concrete_layers);
+      for (uint16_t lid = 0; lid < concrete_layers; ++lid) {
+        const auto &lt = c["layer_types"].a[lid];
         t.layer_kinds.push_back(lt.s == "full_attention" ? LayerKind::Global : LayerKind::SlidingWindow);
       }
       return t;

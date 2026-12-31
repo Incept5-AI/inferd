@@ -277,7 +277,18 @@ class InferdMongrelKvTests(unittest.TestCase):
                 self.assertEqual(g["mongrel_kv_prefix_tokens"], 4)
                 self.assertTrue(g["mongrel_kv_salt"].startswith("mongrelkv:"))
                 self.assertEqual(len(g["mongrel_kv_sys_sha"]), 64)
-                self.assertEqual(g["mongrel_kv_pages"], [{"path": "positive/mhsp_v2_int8_g32.mhsp"}])
+                import zlib
+                mhsp_raw = (self.conf / "positive/mhsp_v2_int8_g32.mhsp").read_bytes()
+                self.assertEqual(
+                    g["mongrel_kv_pages"],
+                    [
+                        {
+                            "path": "positive/mhsp_v2_int8_g32.mhsp",
+                            "expected_sha256": hashlib.sha256(mhsp_raw).hexdigest(),
+                            "expected_crc32": zlib.crc32(mhsp_raw) & 0xFFFFFFFF,
+                        }
+                    ],
+                )
                 self.assertNotIn("session", g)
                 self.assertNotIn("gen_snap", g)
                 self.assertNotIn("snap_at", g)
@@ -1288,6 +1299,167 @@ class InferdMongrelKvTests(unittest.TestCase):
                     page_store=store,
                 )
             self.assertEqual(ctx_sb.exception.code, "invalid_mongrel_kv_page")
+            store.clear()
+
+    def test_wave2_ipc_pins_scope8_zero_fp32_mhsp_and_f5_accounting(self):
+        """Wave 2: IPC (sha256, crc32) pins, scope_id=8 30L/E2B coverage, zero CPU FP32 MHSP decode, F5 accounting."""
+        import numpy as np
+        import zlib
+        import mongrelkv as mk
+        import mongrel_kv_bridge as mk_mod
+
+        mk_mod._DIGEST_META_CACHE.clear()
+        conf = _conformance_dir()
+        mhsp_src = conf / "positive" / "mhsp_v2_int8_g32.mhsp"
+        self.assertTrue(mhsp_src.is_file())
+        mhsp_bytes = mhsp_src.read_bytes()
+        mhsp_sha = hashlib.sha256(mhsp_bytes).hexdigest()
+        mhsp_crc = zlib.crc32(mhsp_bytes) & 0xFFFFFFFF
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "q4.mhsp").write_bytes(mhsp_bytes)
+
+            # 1. I6 + I3: Zero Python CPU FP32 recurrent decode on MHSP + pinned (sha256, crc32) on IPC PageSpec!
+            cfg_q4 = mk_mod.MongrelKvConfig(
+                allowed_dirs=(root,),
+                target=mk_mod.ModelTargetConfig.from_config_dict(_qwen4_conformance_config_dict()),
+            )
+            with (
+                mock.patch.object(mk, "dequantize_recurrent_state", side_effect=AssertionError("CPU FP32 MHSP decode called")),
+                mock.patch.object(mk, "dequantize_mkkv_tensor", side_effect=AssertionError("CPU FP32 MKKV decode called")),
+            ):
+                prep1 = mk_mod.validate_chat_request(
+                    cfg_q4,
+                    {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": "q4.mhsp"},
+                    max_model_len=8192,
+                )
+                self.assertIsNotNone(prep1)
+                assert prep1 is not None
+                wire = prep1.to_engine_fields()
+                self.assertEqual(len(wire["mongrel_kv_pages"]), 1)
+                self.assertEqual(wire["mongrel_kv_pages"][0]["expected_sha256"], mhsp_sha)
+                self.assertEqual(wire["mongrel_kv_pages"][0]["expected_crc32"], mhsp_crc)
+                self.assertFalse(prep1.decoded_pages[0].tensors_decoded)
+
+                # Second disk request hits TOCTOU-safe digest cache!
+                hits_before = mk_mod._DIGEST_META_CACHE.hits
+                prep2 = mk_mod.validate_chat_request(
+                    cfg_q4,
+                    {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": "q4.mhsp"},
+                    max_model_len=8192,
+                )
+                self.assertIsNotNone(prep2)
+                self.assertEqual(mk_mod._DIGEST_META_CACHE.hits, hits_before + 1)
+
+            # 2. scope_id=8 ('generic_global') on Gemma 4 30L & E2B + complete global coverage validation!
+            cfg_30l_dict = {
+                "model_type": "gemma4",
+                "num_hidden_layers": 30,
+                "num_key_value_heads": 4,
+                "num_global_key_value_heads": 2,
+                "head_dim": 256,
+                "global_head_dim": 512,
+                "layer_types": ["full_attention" if i in (5, 11, 17, 23, 29) else "sliding_attention" for i in range(30)],
+            }
+            cfg_e2b_dict = {
+                "model_type": "gemma4",
+                "num_hidden_layers": 35,
+                "num_kv_shared_layers": 20,
+                "num_key_value_heads": 4,
+                "num_global_key_value_heads": 1,
+                "head_dim": 256,
+                "global_head_dim": 512,
+                "layer_types": ["full_attention" if (i % 5 == 4) else "sliding_attention" for i in range(35)],
+            }
+            tgt_30l = mk_mod.ModelTargetConfig.from_config_dict(cfg_30l_dict)
+            tgt_e2b = mk_mod.ModelTargetConfig.from_config_dict(cfg_e2b_dict)
+            self.assertEqual(tgt_30l.global_layers, frozenset({5, 11, 17, 23, 29}))
+            self.assertEqual(tgt_e2b.num_layers, 15)
+            self.assertEqual(tgt_e2b.global_layers, frozenset({4, 9, 14}))
+
+            s8_30l_layers = {
+                lid: (np.full((4, 2, 512), 0.25, dtype=np.float32), np.full((4, 2, 512), -0.25, dtype=np.float32))
+                for lid in (5, 11, 17, 23, 29)
+            }
+            s8_30l_blob = mk.encode_mkkv_v2(
+                scope="generic_global",
+                n_tokens=4,
+                layers_kv=s8_30l_layers,
+                layer_quants={lid: ("int8_g32" if lid == 29 else "bf16") for lid in (5, 11, 17, 23, 29)},
+                n_kv_heads=2,
+            )
+            (root / "g30_s8.mkkv").write_bytes(s8_30l_blob)
+
+            # 24L page missing layer 29 MUST fail closed on 30L target!
+            p24_blob = mk.encode_mkkv_v1(
+                scope="fa_5_11_17_23",
+                quant="bf16",
+                n_tokens=4,
+                layers_kv={lid: s8_30l_layers[lid] for lid in (5, 11, 17, 23)},
+                n_kv_heads=2,
+            )
+            (root / "g24_partial.mkkv").write_bytes(p24_blob)
+
+            cfg_30l = mk_mod.MongrelKvConfig(allowed_dirs=(root,), target=tgt_30l)
+            prep_30 = mk_mod.validate_chat_request(
+                cfg_30l,
+                {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": "g30_s8.mkkv"},
+                max_model_len=8192,
+            )
+            self.assertIsNotNone(prep_30)
+            assert prep_30 is not None
+            wire30 = prep_30.to_engine_fields()
+            self.assertEqual(wire30["mongrel_kv_pages"][0]["expected_sha256"], hashlib.sha256(s8_30l_blob).hexdigest())
+            self.assertEqual(wire30["mongrel_kv_pages"][0]["expected_crc32"], zlib.crc32(s8_30l_blob) & 0xFFFFFFFF)
+
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_part:
+                mk_mod.validate_chat_request(
+                    cfg_30l,
+                    {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": "g24_partial.mkkv"},
+                    max_model_len=8192,
+                )
+            self.assertEqual(ctx_part.exception.code, "unsupported_mongrel_kv_architecture")
+
+            cfg_30l_strict = mk_mod.MongrelKvConfig(allowed_dirs=(root,), target=tgt_30l, strict_bolt_geometry=True)
+            with self.assertRaises(mk_mod.MongrelKvHttpError) as ctx_s8_strict:
+                mk_mod.validate_chat_request(
+                    cfg_30l_strict,
+                    {"messages": [{"role": "user", "content": "hi"}], "mongrel_kv_page": "g30_s8.mkkv"},
+                    max_model_len=8192,
+                )
+            self.assertEqual(ctx_s8_strict.exception.code, "invalid_mongrel_kv_page")
+
+            # 3. F5: MongrelKvPageStore accounts expanded parsed_page array bytes in _total_bytes!
+            decoded_full = mk.parse_mongrelkv_page(mhsp_bytes, decode_tensors=True, decode_recurrent_states=True)
+            exp_full = mk.estimate_parsed_page_expanded_bytes(decoded_full)
+            self.assertGreater(exp_full, 0)
+            store = mk_mod.MongrelKvPageStore(max_entries=4, max_total_bytes=len(mhsp_bytes) + exp_full + 4096)
+            ent = store.put(
+                "t1",
+                "mhsp-full",
+                mhsp_bytes,
+                fmt="mhsp",
+                n_tokens=decoded_full.envelope.n_pos,
+                n_layers=len(decoded_full.layers),
+                parsed_page=decoded_full,
+            )
+            self.assertEqual(ent.expanded_bytes, exp_full)
+            self.assertEqual(store.total_bytes, len(mhsp_bytes) + exp_full)
+            # Tight budget smaller than blob + expanded MUST reject fail-closed!
+            tight_store = mk_mod.MongrelKvPageStore(max_entries=4, max_total_bytes=len(mhsp_bytes) + max(0, exp_full - 1))
+            with self.assertRaises(mk_mod.MongrelKvHttpError):
+                tight_store.put(
+                    "t1",
+                    "mhsp-too-big",
+                    mhsp_bytes,
+                    fmt="mhsp",
+                    n_tokens=decoded_full.envelope.n_pos,
+                    n_layers=len(decoded_full.layers),
+                    parsed_page=decoded_full,
+                )
+            self.assertTrue(store.delete("t1", "mhsp-full"))
+            self.assertEqual(store.total_bytes, 0)
             store.clear()
 
 

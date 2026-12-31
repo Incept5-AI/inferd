@@ -196,11 +196,40 @@ int main(int argc, char **argv) {
       CHECK(err.find("unsupported_mongrel_kv_architecture") != std::string::npos);
     }
 
-    // Real GPU upload into slot=1, physical page=1!
+    // Real GPU upload into slot=1, physical page=1 (cold miss -> 1 pinned H2D slab + GPU cache store)!
+    inferd::cuda_mk::clear_gpu_hydrated_cache();
+    inferd::cuda_mk::reset_gpu_hydrated_cache_stats();
     CHECK(inferd::cuda_mk::hydrate_fn_gpu(pol, tgt, /*slot=*/1, /*pages=*/{1}, {sp}, "", mhsp_salt,
                                           end_pos, toks, ple_t, mtp_h, err));
     CHECK(end_pos == static_cast<int>(ref.envelope.n_pos));
     CHECK(toks.size() == ref.tok_hist_len);
+    {
+      auto st_fn1 = inferd::cuda_mk::gpu_hydrated_cache_stats();
+      CHECK(st_fn1.misses == 1u && st_fn1.hits == 0u && st_fn1.pinned_h2d_slabs == 1u && st_fn1.entries == 1u);
+    }
+
+    // Warm FN MHSP GPU cache hit into slot=0, physical page=0 (pure D2D, zero extra H2D slabs)!
+    {
+      int end_pos2 = 0;
+      std::vector<int> toks2;
+      int ple_t2[2] = {0, 0};
+      std::vector<uint16_t> mtp_h2;
+      CHECK(inferd::cuda_mk::hydrate_fn_gpu(pol, tgt, /*slot=*/0, /*pages=*/{0}, {sp}, "", mhsp_salt,
+                                            end_pos2, toks2, ple_t2, mtp_h2, err));
+      CHECK(end_pos2 == end_pos && toks2 == toks);
+      CHECK(ple_t2[0] == ple_t[0] && ple_t2[1] == ple_t[1] && mtp_h2 == mtp_h);
+      auto st_fn2 = inferd::cuda_mk::gpu_hydrated_cache_stats();
+      CHECK(st_fn2.misses == 1u && st_fn2.hits == 1u && st_fn2.pinned_h2d_slabs == 1u && st_fn2.d2d_hydrations == 1u);
+      // Verify bit-exact parity between cold slot=1/page=1 and warm D2D slot=0/page=0!
+      std::vector<uint8_t> k_p0(kv_bytes / n_pages), k_p1(kv_bytes / n_pages);
+      CHECK(cudaMemcpy(k_p0.data(), d_kc, k_p0.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(k_p1.data(), static_cast<uint8_t *>(d_kc) + k_p1.size(), k_p1.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(k_p0 == k_p1);
+      std::vector<uint8_t> g_s0(gdn_s_bytes), g_s1(gdn_s_bytes);
+      CHECK(cudaMemcpy(g_s0.data(), d_gs, g_s0.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(g_s1.data(), static_cast<uint8_t *>(d_gs) + g_s1.size(), g_s1.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(g_s0 == g_s1);
+    }
 
     // Identify GDN & QSA layer rows in ref (L0=QSA, L1=GDN in conformance fixture).
     size_t ref_qsa_i = ref.n_layer_rows, ref_gdn_i = ref.n_layer_rows;
@@ -691,6 +720,159 @@ int main(int argc, char **argv) {
     cudaFree(gt.ringv);
     mk_mkkv_page_free(&ref);
     mk_free(enc);
+    std::filesystem::remove_all(tmp_dir);
+  }
+
+  // ---- 4. Wave 2: scope_id=8 ('generic_global') 30L coverage + Pinned Staging Slab + GPU Hydrated Cache ----
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / ("inferd_cuda_mk_w2_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    inferd::cuda_mk::clear_gpu_hydrated_cache();
+    inferd::cuda_mk::reset_gpu_hydrated_cache_stats();
+    inferd::cuda_mk::set_gpu_hydrated_cache_limits(64u * 1024u * 1024u, 4u);
+
+    // Build Gemma 4 30L-style scope_id=8 (generic_global: [5, 11, 17, 23, 29]) MKKV v2 page.
+    const uint32_t n_tok = 20u;
+    const uint16_t hkv = 2u, dh = 128u;
+    const size_t kvc = size_t{hkv} * dh;
+    const size_t ne = size_t{n_tok} * kvc;
+    const std::vector<uint16_t> glob30 = {5u, 11u, 17u, 23u, 29u};
+    std::vector<std::vector<float>> gk(glob30.size()), gv(glob30.size());
+    std::vector<mk_mkkv_layer_input_t> ginp(glob30.size());
+    for (size_t i = 0; i < glob30.size(); ++i) {
+      gk[i].resize(ne);
+      gv[i].resize(ne);
+      for (size_t j = 0; j < ne; ++j) {
+        gk[i][j] = static_cast<float>(static_cast<int>((j + i * 17u) % 29) - 14) * 0.125f;
+        gv[i][j] = static_cast<float>(static_cast<int>((j + i * 13u) % 23) - 11) * 0.125f;
+      }
+      mk_mkkv_quant_t q = (i == glob30.size() - 1u) ? MK_MKKV_QUANT_INT8_G32 : MK_MKKV_QUANT_BF16;
+      ginp[i] = mk_mkkv_layer_input_t{glob30[i], dh, 1u, q, gk[i].data(), gv[i].data()};
+    }
+    uint8_t *enc8 = nullptr;
+    size_t enc8_len = 0u;
+    CHECK(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_GLOBAL, n_tok, hkv, ginp.data(), glob30.size(), 0, &enc8, &enc8_len) == MK_OK);
+    {
+      std::ofstream ofs(tmp_dir / "g4_30l_s8.mkkv", std::ios::binary);
+      ofs.write(reinterpret_cast<const char *>(enc8), static_cast<std::streamsize>(enc8_len));
+    }
+
+    // Also build a 24L fa_5_11_17_23 page (missing global layer 29!) to verify fail-closed rejection on 30L target.
+    uint8_t *enc24 = nullptr;
+    size_t enc24_len = 0u;
+    CHECK(mk_mkkv_encode_v2(MK_SCOPE_FA_5_11_17_23, n_tok, hkv, ginp.data(), 4u, 0, &enc24, &enc24_len) == MK_OK);
+    {
+      std::ofstream ofs(tmp_dir / "g4_24l_partial.mkkv", std::ios::binary);
+      ofs.write(reinterpret_cast<const char *>(enc24), static_cast<std::streamsize>(enc24_len));
+    }
+
+    auto make_spec_and_salt = [&](const std::string &name, const uint8_t *bytes, size_t len, const std::string &tenant) {
+      uint8_t dig[MK_SHA256_BYTES];
+      mk_sha256(bytes, len, dig);
+      char hex[MK_SHA256_HEX_LEN + 1u];
+      mk_hex_encode(dig, MK_SHA256_BYTES, hex);
+      const char *shas[1] = {hex};
+      char sbuf[MK_CACHE_SALT_BUF_LEN];
+      CHECK(mk_derive_cache_salt(tenant.c_str(), 0u, nullptr, nullptr, shas, 1u, sbuf) == MK_OK);
+      CudaMongrelKvPageSpec sp;
+      sp.path = name;
+      sp.tenant_id = tenant;
+      sp.has_expected_crc32 = true;
+      sp.expected_crc32 = mk_crc32(bytes, len);
+      sp.expected_sha256 = hex;
+      return std::make_pair(sp, std::string(sbuf));
+    };
+
+    inferd::cuda_mk::Policy pol30;
+    pol30.allowed_dirs.push_back(tmp_dir);
+
+    inferd::cuda_mk::GlGpuTarget gt30;
+    gt30.n_layers = 30;
+    gt30.hkv = hkv;
+    gt30.dh = dh;
+    gt30.kpage = 16;
+    gt30.max_ctx = 4096;
+    gt30.max_slots = 2;
+    gt30.ring_cap = 32;
+    gt30.max_rows = 16;
+    gt30.st = st;
+    gt30.kc.assign(30, nullptr);
+    gt30.vc.assign(30, nullptr);
+    gt30.sidx.assign(30, -1);
+
+    const int n_phys = 4;
+    const size_t pg_bytes = static_cast<size_t>(gt30.kpage) * kvc * 2u;
+    const size_t ring_app =
+        (static_cast<size_t>(gt30.max_slots) * static_cast<size_t>(gt30.ring_cap) + static_cast<size_t>(gt30.max_rows)) * kvc * 2u;
+    CHECK(cudaMalloc(&gt30.ringk, 25u * ring_app) == cudaSuccess);
+    CHECK(cudaMalloc(&gt30.ringv, 25u * ring_app) == cudaSuccess);
+    int ns = 0;
+    for (int l = 0; l < 30; ++l) {
+      const bool is_g = (l == 5 || l == 11 || l == 17 || l == 23 || l == 29);
+      if (is_g) {
+        CHECK(cudaMalloc(&gt30.kc[l], static_cast<size_t>(n_phys) * pg_bytes) == cudaSuccess);
+        CHECK(cudaMalloc(&gt30.vc[l], static_cast<size_t>(n_phys) * pg_bytes) == cudaSuccess);
+      } else {
+        gt30.sidx[l] = ns++;
+      }
+    }
+
+    auto [sp_s8, salt_s8] = make_spec_and_salt("g4_30l_s8.mkkv", enc8, enc8_len, "tenant-a");
+    int end_pos = 0, swa_min = -1;
+    std::vector<int> toks;
+    std::string err;
+
+    // 4a. Cold hydrate (cache miss -> 1 pinned H2D slab + GPU cache store).
+    CHECK(inferd::cuda_mk::hydrate_gl_gpu(pol30, gt30, 0, {0, 1}, {sp_s8}, "", salt_s8, end_pos, toks, swa_min, err));
+    CHECK(end_pos == static_cast<int>(n_tok));
+    CHECK(swa_min == static_cast<int>(n_tok));
+    auto st1 = inferd::cuda_mk::gpu_hydrated_cache_stats();
+    CHECK(st1.misses == 1u && st1.hits == 0u && st1.pinned_h2d_slabs == 1u && st1.entries == 1u);
+
+    // 4b. Warm hydrate on DIFFERENT slot & DIFFERENT physical pages {3, 2}: pure GPU D2D hit!
+    CHECK(inferd::cuda_mk::hydrate_gl_gpu(pol30, gt30, 1, {3, 2}, {sp_s8}, "", salt_s8, end_pos, toks, swa_min, err));
+    CHECK(end_pos == static_cast<int>(n_tok));
+    CHECK(swa_min == static_cast<int>(n_tok));
+    auto st2 = inferd::cuda_mk::gpu_hydrated_cache_stats();
+    CHECK(st2.misses == 1u && st2.hits == 1u && st2.pinned_h2d_slabs == 1u && st2.d2d_hydrations == 1u);
+
+    // Verify bit-exact parity between cold pages {0,1} and warm D2D pages {3,2} on global layer 29!
+    std::vector<uint16_t> h_k(static_cast<size_t>(n_phys) * static_cast<size_t>(gt30.kpage) * kvc);
+    CHECK(cudaMemcpy(h_k.data(), gt30.kc[29], static_cast<size_t>(n_phys) * pg_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(std::memcmp(h_k.data() + 0u * gt30.kpage * kvc, h_k.data() + 3u * gt30.kpage * kvc, pg_bytes) == 0);
+    CHECK(std::memcmp(h_k.data() + 1u * gt30.kpage * kvc, h_k.data() + 2u * gt30.kpage * kvc, pg_bytes) == 0);
+
+    // 4c. Cross-tenant isolation: tenant-b MUST miss tenant-a's GPU cache entry!
+    auto [sp_s8_b, salt_s8_b] = make_spec_and_salt("g4_30l_s8.mkkv", enc8, enc8_len, "tenant-b");
+    CHECK(inferd::cuda_mk::hydrate_gl_gpu(pol30, gt30, 0, {0, 1}, {sp_s8_b}, "", salt_s8_b, end_pos, toks, swa_min, err));
+    auto st3 = inferd::cuda_mk::gpu_hydrated_cache_stats();
+    CHECK(st3.misses == 2u && st3.hits == 1u && st3.entries == 2u);
+
+    // 4d. Partial-global 24L page missing layer 29 MUST fail closed on 30L target!
+    auto [sp_24, salt_24] = make_spec_and_salt("g4_24l_partial.mkkv", enc24, enc24_len, "tenant-a");
+    CHECK(!inferd::cuda_mk::hydrate_gl_gpu(pol30, gt30, 0, {0, 1}, {sp_24}, "", salt_24, end_pos, toks, swa_min, err));
+
+    // 4e. strict_bolt_geometry=true MUST reject scope_id=8!
+    inferd::cuda_mk::Policy pol_strict = pol30;
+    pol_strict.strict_bolt_geometry = true;
+    CHECK(!inferd::cuda_mk::hydrate_gl_gpu(pol_strict, gt30, 0, {0, 1}, {sp_s8}, "", salt_s8, end_pos, toks, swa_min, err));
+
+    // 4f. Bounded LRU eviction works cleanly.
+    inferd::cuda_mk::set_gpu_hydrated_cache_limits(64u * 1024u * 1024u, 1u);
+    auto st4 = inferd::cuda_mk::gpu_hydrated_cache_stats();
+    CHECK(st4.entries == 1u && st4.evictions >= 1u);
+    inferd::cuda_mk::clear_gpu_hydrated_cache();
+    inferd::cuda_mk::clear_pinned_staging_slab();
+
+    for (int l = 0; l < 30; ++l) {
+      if (gt30.sidx[l] < 0) { cudaFree(gt30.kc[l]); cudaFree(gt30.vc[l]); }
+    }
+    cudaFree(gt30.ringk);
+    cudaFree(gt30.ringv);
+    mk_free(enc8);
+    mk_free(enc24);
     std::filesystem::remove_all(tmp_dir);
   }
 

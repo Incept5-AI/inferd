@@ -2105,6 +2105,8 @@ struct Scheduler {
           if (blocked()) continue;
           break;
         }
+        // Always scrub slot state before hydrating so no prior-tenant state can leak.
+        m.slot_regions(s.slot, [](char* p, size_t n) { if (p && n) std::memset(p, 0, n); });
         int actual_end_pos = 0;
         std::vector<int> pfx_toks;
         std::string herr = mongrel_kv_hydrate(s, m, actual_end_pos, pfx_toks);
@@ -2112,7 +2114,12 @@ struct Scheduler {
           herr = "error: MongrelKV hydrated prefix length disagrees with request metadata";
         }
         if (!herr.empty()) {
-          for (int b : s.blocks) unref_block(b);
+          // F2: Synchronously scrub any dirty slot and block state on failure before returning to free pools.
+          m.slot_regions(s.slot, [](char* p, size_t n) { if (p && n) std::memset(p, 0, n); });
+          for (int b : s.blocks) {
+            m.block_regions(b, [](char* p, size_t n) { if (p && n) std::memset(p, 0, n); });
+            unref_block(b);
+          }
           s.blocks.clear();
           free_slots.push_back(s.slot);
           s.slot = -1;

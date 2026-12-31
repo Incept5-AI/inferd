@@ -1054,15 +1054,31 @@ void test_arch_runtime_kv8_and_live_scheduler_spill_isolation(const std::filesys
       CHECK(pool_exact);
     }
 
-    // 3. Atomic salt-mismatch check: wrong mongrel_kv_salt fails BEFORE mutating CacheView memory!
+    // 3. Atomic salt-mismatch check:
+    //    (a) Direct load_and_hydrate_into_cache_view fails BEFORE mutating a single byte (100% 0x5A).
+    //    (b) Live Scheduler::admit F2 error path scrubs the failed request's allocated slot & blocks to 0x00
+    //        before returning them to free pools while leaving all other slots/blocks untouched (0x5A)!
     MultiLayerCacheModel q4_clean(q4_lay, 2, 8);
     for (auto &buf : q4_clean.data_bufs) std::fill(buf.begin(), buf.end(), static_cast<char>(0x5A));
+    const std::string bad_salt = "mongrelkv:" + std::string(64, '0');
+    {
+      int dummy_end = 0;
+      std::vector<int> dummy_toks;
+      std::vector<int> blk0 = {0};
+      CHECK_THROWS_KIND(
+          load_and_hydrate_into_cache_view(pol, mhsp_bf16_kv, {mhsp_sp}, std::nullopt, bad_salt,
+                                           q4_clean, blk0, 0, &qsa_ch, static_cast<int>(mhsp_bf16_kv.idx_kpool),
+                                           dummy_end, dummy_toks),
+          ErrorKind::Security);
+      for (const auto &buf : q4_clean.data_bufs) {
+        for (char b : buf) CHECK(b == static_cast<char>(0x5A));
+      }
+    }
     Scheduler q4_bad_sch(q4_clean, backend, 2, 256);
     q4_bad_sch.mongrel_kv_hydrate = make_scheduler_hydrator(pol, mhsp_bf16_kv, qsa_ch, static_cast<int>(mhsp_bf16_kv.idx_kpool));
     auto q4_bad_eng = sched_srv::engine(q4_bad_sch, 2048, mu, stop, 1 << 20, 1 << 20);
     std::vector<Event> q4_bad_ev;
     q4_bad_sch.emit = [&](const Event &e) { q4_bad_ev.push_back(e); };
-    const std::string bad_salt = "mongrelkv:" + std::string(64, '0');
     const std::string q4_bad_line =
         "{\"op\":\"gen\",\"id\":9,\"tokens\":[5,6],\"max_tokens\":1,\"no_cache\":1,"
         "\"mongrel_kv\":1,\"mongrel_kv_prefix_tokens\":" + std::to_string(h_mhsp.n_pos) +
@@ -1071,11 +1087,22 @@ void test_arch_runtime_kv8_and_live_scheduler_spill_isolation(const std::filesys
     srv::In q4_bad_in;
     CHECK(sched_srv::prep_line(q4_bad_line, q4_bad_in));
     CHECK(q4_bad_eng.op(q4_bad_in, dummy_tok));
+    const int failed_slot = q4_bad_sch.free_slots.back();
+    const int untouched_slot = 1 - failed_slot;
     q4_bad_sch.step();
     CHECK(!q4_bad_ev.empty() && q4_bad_ev[0].done && q4_bad_ev[0].reason.find("isolation salt mismatch") != std::string::npos);
+    // Other slots/blocks stay 0x5A; failed request's allocated slot/blocks were F2-scrubbed to 0x00!
     for (const auto &buf : q4_clean.data_bufs) {
-      for (char b : buf) CHECK(b == static_cast<char>(0x5A));
+      for (char b : buf) CHECK(b == static_cast<char>(0x5A) || b == static_cast<char>(0x00));
     }
+    // Untouched slot must remain 100% 0x5A.
+    q4_clean.slot_regions(untouched_slot, [](char *p, size_t n) {
+      for (size_t i = 0; i < n; ++i) CHECK(p[i] == static_cast<char>(0x5A));
+    });
+    // Failed request's allocated slot must be 100% F2-scrubbed to 0x00.
+    q4_clean.slot_regions(failed_slot, [](char *p, size_t n) {
+      for (size_t i = 0; i < n; ++i) CHECK(p[i] == static_cast<char>(0x00));
+    });
 
     // 3b. Multi-slot concurrency regression test: pending snapshot slot queued in restores MUST NOT be
     //     evicted and overwritten by synchronous MongrelKV hydration of a subsequent request in the same admit()!
@@ -1666,6 +1693,132 @@ void test_accel_bit_exact_parity_and_atomic_fast_paths() {
   }
 }
 
+void test_wave2_f2_metal_scrub_and_scope8_coverage() {
+  // 1. F2: Metal Scheduler error paths must synchronously scrub dirty slot & block regions before returning them.
+  {
+    SpillStubModel model(/*slots=*/2, /*blocks=*/8);
+    StubBackend be;
+    Scheduler sched(model, be, /*max_running=*/2, /*step_tokens=*/256);
+
+    std::vector<Event> events;
+    sched.emit = [&](Event e) { events.push_back(std::move(e)); };
+
+    // Case A: Hydrator writes dirty 0xAB bytes into slot and block, then returns an error.
+    sched.mongrel_kv_hydrate = [](Scheduler::Seq &seq, Model &m, int &end_pos, std::vector<int> &toks) -> std::string {
+      m.slot_regions(seq.slot, [](char *p, size_t n) { if (p && n) std::memset(p, 0xAB, n); });
+      for (int b : seq.blocks) {
+        m.block_regions(b, [](char *p, size_t n) { if (p && n) std::memset(p, 0xCD, n); });
+      }
+      end_pos = 16;
+      toks.assign(16, 1);
+      return "error: simulated_mid_hydration_failure";
+    };
+
+    Request r1;
+    r1.id = 7001;
+    r1.prompt = {42, 43};
+    r1.max_tokens = 4;
+    r1.no_cache = true;
+    r1.mongrel_kv = true;
+    r1.mongrel_kv_prefix_tokens = 16;
+    r1.mongrel_kv_salt = "mongrelkv:" + std::string(64, 'a');
+    MongrelKvPageSpec ps;
+    ps.path = "dummy.mkkv";
+    r1.mongrel_kv_pages.push_back(ps);
+    CHECK(sched.invalid(r1).empty());
+    sched.submit(r1);
+    sched.step();
+    CHECK(!events.empty() && events.back().done && events.back().reason.find("simulated_mid_hydration_failure") != std::string::npos);
+
+    // Every byte of slot and allocated blocks MUST be scrubbed to 0!
+    bool any_dirty = false;
+    for (char c : model.slot_mem) { if (c == static_cast<char>(0xAB)) any_dirty = true; }
+    for (char c : model.blk_mem) { if (c == static_cast<char>(0xCD)) any_dirty = true; }
+    CHECK(!any_dirty);
+
+    // Case B: Hydrator returns "" (success) with dirty bytes, but actual_end_pos != mongrel_kv_prefix_tokens!
+    events.clear();
+    sched.mongrel_kv_hydrate = [](Scheduler::Seq &seq, Model &m, int &end_pos, std::vector<int> &toks) -> std::string {
+      m.slot_regions(seq.slot, [](char *p, size_t n) { if (p && n) std::memset(p, 0xEF, n); });
+      for (int b : seq.blocks) {
+        m.block_regions(b, [](char *p, size_t n) { if (p && n) std::memset(p, 0xFE, n); });
+      }
+      end_pos = 12; // disagrees with r1.mongrel_kv_prefix_tokens == 16!
+      toks.assign(12, 1);
+      return "";
+    };
+    r1.id = 7002;
+    CHECK(sched.invalid(r1).empty());
+    sched.submit(r1);
+    sched.step();
+    CHECK(!events.empty() && events.back().done && events.back().reason.find("disagrees with request metadata") != std::string::npos);
+    for (char c : model.slot_mem) { CHECK(c != static_cast<char>(0xEF)); }
+    for (char c : model.blk_mem) { CHECK(c != static_cast<char>(0xFE)); }
+  }
+
+  // 2. scope_id=8 ('generic_global') + Gemma 4 30L/60L/E2B (num_kv_shared_layers) complete global coverage.
+  {
+    TempDir tmp;
+    const std::string cfg_e2b = R"({
+      "model_type": "gemma4",
+      "num_hidden_layers": 35,
+      "num_kv_shared_layers": 20,
+      "num_key_value_heads": 4,
+      "num_global_key_value_heads": 1,
+      "head_dim": 256,
+      "global_head_dim": 512,
+      "layer_types": [
+        "sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+        "sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+        "sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+        "sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+        "sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+        "sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+        "sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"
+      ]
+    })";
+    const auto tgt_e2b = TargetSpec::from_config_json(json::parse(cfg_e2b), false, false, false);
+    CHECK(tgt_e2b.kind == TargetKind::HybridSparseAttention);
+    CHECK(tgt_e2b.num_layers == 15u);
+    CHECK(tgt_e2b.num_kv_heads == 1u);
+
+    const uint32_t n_tok = 4u;
+    const size_t ne = size_t{n_tok} * 1u * 512u;
+    std::vector<float> k(ne, 0.25f), v(ne, -0.25f);
+    std::vector<mk_mkkv_layer_input_t> inps = {
+        {4u, 512u, 1u, MK_MKKV_QUANT_BF16, k.data(), v.data()},
+        {9u, 512u, 1u, MK_MKKV_QUANT_BF16, k.data(), v.data()},
+        {14u, 512u, 1u, MK_MKKV_QUANT_INT8_G32, k.data(), v.data()},
+    };
+    uint8_t *enc = nullptr;
+    size_t enc_len = 0u;
+    CHECK(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_GLOBAL, n_tok, 1u, inps.data(), 3u, 0, &enc, &enc_len) == MK_OK);
+    write_all(tmp.path / "e2b_s8.mkkv", std::vector<uint8_t>(enc, enc + enc_len));
+    mk_free(enc);
+
+    // Partial (missing layer 14) must fail closed!
+    uint8_t *enc_bad = nullptr;
+    size_t enc_bad_len = 0u;
+    CHECK(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_GLOBAL, n_tok, 1u, inps.data(), 2u, 0, &enc_bad, &enc_bad_len) == MK_OK);
+    write_all(tmp.path / "e2b_partial.mkkv", std::vector<uint8_t>(enc_bad, enc_bad + enc_bad_len));
+    mk_free(enc_bad);
+
+    Policy pol;
+    pol.allowed_dirs.push_back(tmp.path);
+    PageSpec sp;
+    sp.path = "e2b_s8.mkkv";
+    const auto hp = load_and_hydrate(pol, tgt_e2b, {sp}, std::nullopt);
+    CHECK(std::holds_alternative<SparseMkkvHydration>(hp));
+    const auto &mkkv_e2b = std::get<SparseMkkvHydration>(hp);
+    CHECK(mkkv_e2b.scope == MK_SCOPE_GENERIC_GLOBAL);
+    CHECK(mkkv_e2b.layers.size() == 3u);
+
+    PageSpec sp_bad;
+    sp_bad.path = "e2b_partial.mkkv";
+    CHECK_THROWS_KIND(load_and_hydrate(pol, tgt_e2b, {sp_bad}, std::nullopt), ErrorKind::UnsupportedArchitecture);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1679,6 +1832,7 @@ int main(int argc, char **argv) {
     test_negative_rope_and_security(conf, vectors);
     test_arch_runtime_kv8_and_live_scheduler_spill_isolation(conf);
     test_accel_bit_exact_parity_and_atomic_fast_paths();
+    test_wave2_f2_metal_scrub_and_scope8_coverage();
     std::cout << "inferd mongrelkv C++ host conformance, KV8 & Scheduler/SpillTier isolation tests: ALL PASS\n";
     return 0;
   } catch (const std::exception &e) {
