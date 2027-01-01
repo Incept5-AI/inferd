@@ -1235,6 +1235,16 @@ def _validate_mkkv_tensor_wire(
                 )
 
 
+def _resolve_sdk_max_blob_bytes(mk: Any) -> int:
+    fn = getattr(mk, "resolve_max_blob_bytes", None)
+    return int(fn()) if callable(fn) else int(mk.MAX_MONGREL_KV_BLOB_BYTES)
+
+
+def _resolve_sdk_max_decoded_bytes(mk: Any) -> int:
+    fn = getattr(mk, "resolve_max_decoded_bytes", None)
+    return int(fn()) if callable(fn) else int(mk.MAX_DECODED_BYTES)
+
+
 def _validate_mkkv_no_f32_decode(blob: bytes, mk: Any, *, strict_bolt_geometry: bool = False) -> Any:
     """Parse and validate MKKV v1/v2 wire bytes with full v1.0.0 parity and zero FP32 tensor unpack."""
     import numpy as np
@@ -1242,9 +1252,12 @@ def _validate_mkkv_no_f32_decode(blob: bytes, mk: Any, *, strict_bolt_geometry: 
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         raise mk.MongrelKVValidationError("MKKV payload must be bytes")
     data = blob if isinstance(blob, bytes) else bytes(blob)
-    if len(data) > mk.MAX_MONGREL_KV_BLOB_BYTES:
+    max_blob = _resolve_sdk_max_blob_bytes(mk)
+    max_decoded = _resolve_sdk_max_decoded_bytes(mk)
+    if len(data) > max_blob:
         raise mk.MongrelKVValidationError(
-            f"MKKV blob length {len(data)} exceeds {mk.MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            f"MKKV blob length {len(data)} exceeds {max_blob} bytes "
+            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
         )
     if len(data) < mk.MKKV_HEADER_BYTES:
         raise mk.MongrelKVValidationError(
@@ -1372,9 +1385,10 @@ def _validate_mkkv_no_f32_decode(blob: bytes, mk: Any, *, strict_bolt_geometry: 
                 f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
             )
         total_decoded_bytes += n_el * 8
-        if total_decoded_bytes > mk.MAX_DECODED_BYTES:
+        if total_decoded_bytes > max_decoded:
             raise mk.MongrelKVValidationError(
-                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {mk.MAX_DECODED_BYTES} bytes"
+                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes "
+                f"(set MONGRELKV_MAX_DECODED_BYTES to override)"
             )
         k_start = pos
         v_start = k_start + k_len
@@ -1626,10 +1640,11 @@ def _load_and_verify_single(
                 parent_fd, leaf = _open_confined_parent_dirfd(root, sp.path)
             except FileNotFoundError:
                 continue
+            max_blob = _resolve_sdk_max_blob_bytes(mk)
             try:
                 try:
                     raw_blob = _read_confined_leaf(
-                        parent_fd, leaf, mk.MAX_MONGREL_KV_BLOB_BYTES, sp.path, optional=False
+                        parent_fd, leaf, max_blob, sp.path, optional=False
                     )
                 except FileNotFoundError:
                     continue
@@ -1646,11 +1661,11 @@ def _load_and_verify_single(
                         manifest_label = f"{leaf}.manifest.json"
                 if sp.raw_path is None:
                     raw_sidecar_bytes = _read_confined_leaf(
-                        parent_fd, f"{stem}.raw", mk.MAX_MONGREL_KV_BLOB_BYTES, f"{stem}.raw", optional=True
+                        parent_fd, f"{stem}.raw", max_blob, f"{stem}.raw", optional=True
                     )
                     if raw_sidecar_bytes is None:
                         raw_sidecar_bytes = _read_confined_leaf(
-                            parent_fd, f"{leaf}.raw", mk.MAX_MONGREL_KV_BLOB_BYTES, f"{leaf}.raw", optional=True
+                            parent_fd, f"{leaf}.raw", max_blob, f"{leaf}.raw", optional=True
                         )
                 break
             finally:
@@ -1664,7 +1679,7 @@ def _load_and_verify_single(
             manifest_bytes = _read_confined_across_dirs(config.allowed_dirs, sp.manifest_path, _MAX_MANIFEST_BYTES)
             manifest_label = sp.manifest_path
         if sp.raw_path is not None:
-            raw_sidecar_bytes = _read_confined_across_dirs(config.allowed_dirs, sp.raw_path, mk.MAX_MONGREL_KV_BLOB_BYTES)
+            raw_sidecar_bytes = _read_confined_across_dirs(config.allowed_dirs, sp.raw_path, _resolve_sdk_max_blob_bytes(mk))
 
     # Compute cryptographic digests once (or reuse cached page_handle digests) for
     # TOCTOU-safe metadata caching AND mandatory IPC (expected_sha256, expected_crc32) pinning (I3).
@@ -2673,7 +2688,7 @@ def put_page_request(
             400, "MongrelKV page loading is disabled; restart inferd with --enable-mongrel-kv-dir", "mongrel_kv_disabled"
         )
     mk = _load_sdk()
-    max_blob = int(mk.MAX_MONGREL_KV_BLOB_BYTES)
+    max_blob = _resolve_sdk_max_blob_bytes(mk)
     hdr_tenant_raw = _header_ci_strict(headers, "x-tenant-id", field="X-Tenant-Id")
     hdr_handle_raw = _header_ci_strict(headers, "x-mongrelkv-handle", "x-mongrelkv-page-id", field="X-MongrelKV-Handle")
     hdr_tenant = _normalize_cache_label(hdr_tenant_raw, "tenant_id", allow_default=False) if hdr_tenant_raw is not None else None
