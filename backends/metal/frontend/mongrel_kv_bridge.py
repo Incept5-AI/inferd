@@ -1255,9 +1255,14 @@ def _validate_mkkv_no_f32_decode(blob: bytes, mk: Any, *, strict_bolt_geometry: 
     max_blob = _resolve_sdk_max_blob_bytes(mk)
     max_decoded = _resolve_sdk_max_decoded_bytes(mk)
     if len(data) > max_blob:
+        hard_max = int(getattr(mk, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        hint = (
+            f"exceeds hard maximum {hard_max} bytes"
+            if len(data) > hard_max
+            else f"set MONGRELKV_MAX_BLOB_BYTES to at least {len(data)} to override"
+        )
         raise mk.MongrelKVValidationError(
-            f"MKKV blob length {len(data)} exceeds {max_blob} bytes "
-            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
+            f"MKKV blob length {len(data)} exceeds {max_blob} bytes ({hint})"
         )
     if len(data) < mk.MKKV_HEADER_BYTES:
         raise mk.MongrelKVValidationError(
@@ -1385,11 +1390,6 @@ def _validate_mkkv_no_f32_decode(blob: bytes, mk: Any, *, strict_bolt_geometry: 
                 f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
             )
         total_decoded_bytes += n_el * 8
-        if total_decoded_bytes > max_decoded:
-            raise mk.MongrelKVValidationError(
-                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes "
-                f"(set MONGRELKV_MAX_DECODED_BYTES to override)"
-            )
         k_start = pos
         v_start = k_start + k_len
         ks_start = v_start + v_len
@@ -1400,6 +1400,16 @@ def _validate_mkkv_no_f32_decode(blob: bytes, mk: Any, *, strict_bolt_geometry: 
     if pos != data_len:
         raise mk.MongrelKVValidationError(
             f"MKKV trailing bytes after payload: {data_len - pos} unexpected byte(s)"
+        )
+    if total_decoded_bytes > max_decoded:
+        hard_max = int(getattr(mk, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        hint = (
+            f"exceeds hard maximum {hard_max} bytes"
+            if total_decoded_bytes > hard_max
+            else f"set MONGRELKV_MAX_DECODED_BYTES to at least {total_decoded_bytes} to override"
+        )
+        raise mk.MongrelKVValidationError(
+            f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes ({hint})"
         )
 
     mv = memoryview(data)
