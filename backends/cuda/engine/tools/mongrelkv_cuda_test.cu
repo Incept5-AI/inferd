@@ -878,6 +878,229 @@ int main(int argc, char **argv) {
     std::filesystem::remove_all(tmp_dir);
   }
 
+  // ---- 5. Fix #2: TOCTOU-Safe Stat-Verified Hydrated-First Fast Path under default immutable_page_cache=false ----
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / ("inferd_cuda_mk_fix2_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    inferd::cuda_mk::clear_gpu_hydrated_cache();
+    inferd::cuda_mk::reset_gpu_hydrated_cache_stats();
+    inferd::cuda_mk::set_gpu_hydrated_cache_limits(64u * 1024u * 1024u, 8u);
+    CHECK(inferd::cuda_mk::kDefaultPathMetaCacheEntries == 1024u);
+
+    const uint32_t n_tok = 16u;
+    const uint16_t hkv = 2u, dh = 128u;
+    const size_t kvc = size_t{hkv} * dh;
+    const size_t ne = size_t{n_tok} * kvc;
+    const std::vector<uint16_t> glob_lids = {5u, 11u, 17u, 23u};
+    std::vector<std::vector<float>> gk(glob_lids.size()), gv(glob_lids.size());
+    std::vector<mk_mkkv_layer_input_t> ginp(glob_lids.size());
+    for (size_t i = 0; i < glob_lids.size(); ++i) {
+      gk[i].resize(ne);
+      gv[i].resize(ne);
+      for (size_t j = 0; j < ne; ++j) {
+        gk[i][j] = static_cast<float>(static_cast<int>((j + i * 19u) % 27) - 13) * 0.125f;
+        gv[i][j] = static_cast<float>(static_cast<int>((j + i * 11u) % 21) - 10) * 0.125f;
+      }
+      ginp[i] = mk_mkkv_layer_input_t{glob_lids[i], dh, 1u, MK_MKKV_QUANT_BF16, gk[i].data(), gv[i].data()};
+    }
+    uint8_t *enc = nullptr;
+    size_t enc_len = 0u;
+    CHECK(mk_mkkv_encode_v2(MK_SCOPE_FA_5_11_17_23, n_tok, hkv, ginp.data(), glob_lids.size(), 0, &enc, &enc_len) == MK_OK);
+    const auto page_file = tmp_dir / "warm.mkkv";
+    {
+      std::ofstream ofs(page_file, std::ios::binary);
+      ofs.write(reinterpret_cast<const char *>(enc), static_cast<std::streamsize>(enc_len));
+    }
+
+    uint8_t dig[MK_SHA256_BYTES];
+    mk_sha256(enc, enc_len, dig);
+    char good_sha[MK_SHA256_HEX_LEN + 1u];
+    mk_hex_encode(dig, MK_SHA256_BYTES, good_sha);
+    const uint32_t good_crc = mk_crc32(enc, enc_len);
+
+    auto derive_salt = [&](const std::string &tenant) {
+      const char *shas[1] = {good_sha};
+      char sbuf[MK_CACHE_SALT_BUF_LEN];
+      CHECK(mk_derive_cache_salt(tenant.c_str(), 0u, nullptr, nullptr, shas, 1u, sbuf) == MK_OK);
+      return std::string(sbuf);
+    };
+
+    inferd::cuda_mk::Policy pol;
+    pol.allowed_dirs.push_back(tmp_dir);
+    CHECK(!pol.immutable_page_cache);
+    CHECK(!pol.strict_disk_reverify);
+
+    inferd::cuda_mk::GlGpuTarget gt;
+    gt.n_layers = 24;
+    gt.hkv = hkv;
+    gt.dh = dh;
+    gt.kpage = 16;
+    gt.max_ctx = 4096;
+    gt.max_slots = 2;
+    gt.ring_cap = 32;
+    gt.max_rows = 16;
+    gt.st = st;
+    gt.kc.assign(24, nullptr);
+    gt.vc.assign(24, nullptr);
+    gt.sidx.assign(24, -1);
+
+    const int n_phys = 4;
+    const size_t pg_bytes = static_cast<size_t>(gt.kpage) * kvc * 2u;
+    const size_t ring_app =
+        (static_cast<size_t>(gt.max_slots) * static_cast<size_t>(gt.ring_cap) + static_cast<size_t>(gt.max_rows)) * kvc * 2u;
+    CHECK(cudaMalloc(&gt.ringk, 20u * ring_app) == cudaSuccess);
+    CHECK(cudaMalloc(&gt.ringv, 20u * ring_app) == cudaSuccess);
+    int ns = 0;
+    for (int l = 0; l < 24; ++l) {
+      if (mk_mkkv_is_global_layer(static_cast<uint16_t>(l))) {
+        CHECK(cudaMalloc(&gt.kc[l], static_cast<size_t>(n_phys) * pg_bytes) == cudaSuccess);
+        CHECK(cudaMalloc(&gt.vc[l], static_cast<size_t>(n_phys) * pg_bytes) == cudaSuccess);
+      } else {
+        gt.sidx[l] = ns++;
+      }
+    }
+
+    CudaMongrelKvPageSpec sp;
+    sp.path = "warm.mkkv";
+    sp.tenant_id = "tenant-a";
+    sp.has_expected_crc32 = true;
+    sp.expected_crc32 = good_crc;
+    sp.expected_sha256 = good_sha;
+    const std::string salt_a = derive_salt("tenant-a");
+
+    int end_pos = 0, swa_min = -1;
+    std::vector<int> toks;
+    std::string err;
+
+    // 5a. Cold hydrate -> 1 disk read, populates GPU cache + lightweight path_meta.
+    CHECK(inferd::cuda_mk::hydrate_gl_gpu(pol, gt, 0, {0}, {sp}, "", salt_a, end_pos, toks, swa_min, err));
+    auto st1 = inferd::cuda_mk::gpu_hydrated_cache_stats();
+    CHECK(st1.disk_reads == 1u);
+    CHECK(st1.path_meta_entries == 1u);
+    CHECK(st1.stat_path_hits == 0u);
+    CHECK(st1.hits == 0u && st1.misses == 1u);
+
+    // 5b. Warm hydrate under default `immutable_page_cache=false` -> ZERO disk read, ZERO re-hash, exact GPU state!
+    CHECK(inferd::cuda_mk::hydrate_gl_gpu(pol, gt, 1, {2}, {sp}, "", salt_a, end_pos, toks, swa_min, err));
+    auto st2 = inferd::cuda_mk::gpu_hydrated_cache_stats();
+    CHECK(st2.disk_reads == 1u);
+    CHECK(st2.stat_path_hits == 1u);
+    CHECK(st2.hits == 1u && st2.d2d_hydrations == 1u);
+    std::vector<uint16_t> h_k(static_cast<size_t>(n_phys) * static_cast<size_t>(gt.kpage) * kvc);
+    CHECK(cudaMemcpy(h_k.data(), gt.kc[23], static_cast<size_t>(n_phys) * pg_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(std::memcmp(h_k.data() + 0u * gt.kpage * kvc, h_k.data() + 2u * gt.kpage * kvc, pg_bytes) == 0);
+
+    // 5c. Fail-closed digest-pin mismatch on warm stat-verified hit (ZERO disk read!).
+    {
+      CudaMongrelKvPageSpec bad_sha = sp;
+      bad_sha.expected_sha256[0] = (bad_sha.expected_sha256[0] == '0') ? '1' : '0';
+      CHECK(!inferd::cuda_mk::hydrate_gl_gpu(pol, gt, 1, {2}, {bad_sha}, "", salt_a, end_pos, toks, swa_min, err));
+
+      CudaMongrelKvPageSpec bad_crc = sp;
+      bad_crc.expected_crc32 ^= 1u;
+      CHECK(!inferd::cuda_mk::hydrate_gl_gpu(pol, gt, 1, {2}, {bad_crc}, "", salt_a, end_pos, toks, swa_min, err));
+
+      CHECK(inferd::cuda_mk::gpu_hydrated_cache_stats().disk_reads == 1u);
+    }
+
+    // 5d. `strict_disk_reverify=true` forces full disk re-read on every hit.
+    {
+      inferd::cuda_mk::Policy pol_strict = pol;
+      pol_strict.strict_disk_reverify = true;
+      CHECK(inferd::cuda_mk::hydrate_gl_gpu(pol_strict, gt, 1, {3}, {sp}, "", salt_a, end_pos, toks, swa_min, err));
+      CHECK(inferd::cuda_mk::hydrate_gl_gpu(pol_strict, gt, 1, {3}, {sp}, "", salt_a, end_pos, toks, swa_min, err));
+      auto sts = inferd::cuda_mk::gpu_hydrated_cache_stats();
+      CHECK(sts.disk_reads == 3u);
+      CHECK(sts.stat_path_hits == 1u);
+    }
+
+    // 5e. Symlink rejection (`O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`) on leaf AND directory component.
+    {
+      const auto sym_page = tmp_dir / "warm_sym.mkkv";
+      CHECK(::symlink(page_file.c_str(), sym_page.c_str()) == 0);
+      CudaMongrelKvPageSpec sp_sym = sp;
+      sp_sym.path = "warm_sym.mkkv";
+      CHECK(!inferd::cuda_mk::hydrate_gl_gpu(pol, gt, 0, {0}, {sp_sym}, "", salt_a, end_pos, toks, swa_min, err));
+
+      const auto real_sub = tmp_dir / "real_sub";
+      std::filesystem::create_directories(real_sub);
+      {
+        std::ofstream ofs(real_sub / "inner.mkkv", std::ios::binary);
+        ofs.write(reinterpret_cast<const char *>(enc), static_cast<std::streamsize>(enc_len));
+      }
+      const auto sym_sub = tmp_dir / "sym_sub";
+      CHECK(::symlink(real_sub.c_str(), sym_sub.c_str()) == 0);
+      CudaMongrelKvPageSpec sp_sub = sp;
+      sp_sub.path = "sym_sub/inner.mkkv";
+      CHECK(!inferd::cuda_mk::hydrate_gl_gpu(pol, gt, 0, {0}, {sp_sub}, "", salt_a, end_pos, toks, swa_min, err));
+    }
+
+    // 5f. Per-tenant invalidation evicts only target tenant while keeping sibling tenant warm.
+    {
+      CudaMongrelKvPageSpec sp_b = sp;
+      sp_b.tenant_id = "tenant-b";
+      const std::string salt_b = derive_salt("tenant-b");
+      CHECK(inferd::cuda_mk::hydrate_gl_gpu(pol, gt, 0, {0}, {sp_b}, "", salt_b, end_pos, toks, swa_min, err));
+      const uint64_t reads_after_b = inferd::cuda_mk::gpu_hydrated_cache_stats().disk_reads;
+      inferd::cuda_mk::invalidate_path_meta_for_tenant("tenant-b");
+      CHECK(inferd::cuda_mk::hydrate_gl_gpu(pol, gt, 1, {2}, {sp}, "", salt_a, end_pos, toks, swa_min, err));
+      CHECK(inferd::cuda_mk::gpu_hydrated_cache_stats().disk_reads == reads_after_b);
+    }
+
+    // 5g. Same-size in-place O_WRONLY overwrite + mtime restore (`utimensat`) changing `ctime`
+    //     MUST evict stale metadata and detect corrupted bytes fail-closed!
+    {
+      struct stat st_before{};
+      CHECK(::stat(page_file.c_str(), &st_before) == 0);
+      struct timespec ts_sleep{0, 20000000L}; // 20 ms
+      ::nanosleep(&ts_sleep, nullptr);
+
+      std::vector<uint8_t> tampered(enc, enc + enc_len);
+      tampered.back() ^= 0x01u;
+      const int wfd = ::open(page_file.c_str(), O_WRONLY | O_NOFOLLOW);
+      CHECK(wfd >= 0);
+      size_t off = 0u;
+      while (off < tampered.size()) {
+        const ssize_t n = ::write(wfd, tampered.data() + off, tampered.size() - off);
+        CHECK(n > 0);
+        off += static_cast<size_t>(n);
+      }
+      CHECK(::fsync(wfd) == 0);
+      ::close(wfd);
+
+      struct timespec restore[2] = {st_before.st_atim, st_before.st_mtim};
+      CHECK(::utimensat(AT_FDCWD, page_file.c_str(), restore, 0) == 0);
+
+      struct stat st_after{};
+      CHECK(::stat(page_file.c_str(), &st_after) == 0);
+      CHECK(st_before.st_dev == st_after.st_dev);
+      CHECK(st_before.st_ino == st_after.st_ino);
+      CHECK(st_before.st_size == st_after.st_size);
+      CHECK(st_before.st_mtim.tv_sec == st_after.st_mtim.tv_sec);
+      CHECK(st_before.st_mtim.tv_nsec == st_after.st_mtim.tv_nsec);
+      CHECK(st_before.st_ctim.tv_sec != st_after.st_ctim.tv_sec ||
+            st_before.st_ctim.tv_nsec != st_after.st_ctim.tv_nsec);
+
+      const auto pre_t = inferd::cuda_mk::gpu_hydrated_cache_stats();
+      CHECK(!inferd::cuda_mk::hydrate_gl_gpu(pol, gt, 1, {2}, {sp}, "", salt_a, end_pos, toks, swa_min, err));
+      const auto post_t = inferd::cuda_mk::gpu_hydrated_cache_stats();
+      CHECK(post_t.stat_path_stale_evictions > pre_t.stat_path_stale_evictions);
+      CHECK(post_t.disk_reads > pre_t.disk_reads);
+    }
+
+    inferd::cuda_mk::clear_gpu_hydrated_cache();
+    inferd::cuda_mk::clear_pinned_staging_slab();
+    for (int l = 0; l < 24; ++l) {
+      if (gt.sidx[l] < 0) { cudaFree(gt.kc[l]); cudaFree(gt.vc[l]); }
+    }
+    cudaFree(gt.ringk);
+    cudaFree(gt.ringv);
+    mk_free(enc);
+    std::filesystem::remove_all(tmp_dir);
+  }
+
   cudaStreamDestroy(st);
   std::cout << "inferd mongrelkv CUDA GPU (FN MHSP + GL MKKV) live hydration tests: ALL PASS\n";
   return 0;

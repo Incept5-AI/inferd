@@ -77,6 +77,8 @@ struct Policy {
   bool require_system_prompt_sha256 = false;
   bool require_base_fingerprint = false;
   bool strict_bolt_geometry = false;
+  bool immutable_page_cache = false;
+  bool strict_disk_reverify = false;
 
   bool enabled() const noexcept { return !allowed_dirs.empty(); }
   bool manifest_required() const noexcept {
@@ -174,7 +176,12 @@ inline bool init_policy_from_env(const std::string &model_dir, Policy &p, std::s
   p.require_system_prompt_sha256 = flag_on("INFERD_MONGREL_KV_REQUIRE_SYS_SHA");
   p.require_base_fingerprint = flag_on("INFERD_MONGREL_KV_REQUIRE_BASE_FP");
   p.strict_bolt_geometry = flag_on("INFERD_MONGREL_KV_STRICT_BOLT");
-  if (!p.enabled() && (p.manifest_required() || p.strict_bolt_geometry || has_henv || has_hfile)) {
+  p.immutable_page_cache = flag_on("INFERD_MONGREL_KV_IMMUTABLE_CACHE");
+  p.strict_disk_reverify = flag_on("INFERD_MONGREL_KV_STRICT_DISK_REVERIFY") ||
+                           flag_on("MONGRELKV_STRICT_DISK_REVERIFY");
+  if (!p.enabled() &&
+      (p.manifest_required() || p.strict_bolt_geometry || p.immutable_page_cache ||
+       p.strict_disk_reverify || has_henv || has_hfile)) {
     err = "INFERD_MONGREL_KV_* policy env vars require INFERD_MONGREL_KV_DIR";
     return false;
   }
@@ -253,27 +260,297 @@ struct MkOwnedBuf {
   bool empty() const noexcept { return len == 0u; }
 };
 
-inline bool read_confined_multi_owned(const std::vector<std::filesystem::path> &dirs, const std::string &rel,
-                                      size_t max_bytes, bool opt_missing, MkOwnedBuf &out,
-                                      std::filesystem::path &found_root, bool &found, std::string &err) {
+inline bool effective_strict_disk_reverify(const Policy &pol) noexcept {
+  return pol.strict_disk_reverify ||
+         flag_on("INFERD_MONGREL_KV_STRICT_DISK_REVERIFY") ||
+         flag_on("MONGRELKV_STRICT_DISK_REVERIFY");
+}
+
+struct FileStatIdentity {
+  bool valid = false;
+  uint64_t dev = 0u;
+  uint64_t ino = 0u;
+  uint64_t size = 0u;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  int64_t ctime_sec = 0;
+  int64_t ctime_nsec = 0;
+
+  bool operator==(const FileStatIdentity &o) const noexcept {
+    return valid == o.valid && dev == o.dev && ino == o.ino && size == o.size &&
+           mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec &&
+           ctime_sec == o.ctime_sec && ctime_nsec == o.ctime_nsec;
+  }
+  bool operator!=(const FileStatIdentity &o) const noexcept { return !(*this == o); }
+};
+
+struct BundleStatIdentity {
+  FileStatIdentity page;
+  bool has_manifest = false;
+  FileStatIdentity manifest;
+  bool has_raw = false;
+  FileStatIdentity raw;
+
+  bool operator==(const BundleStatIdentity &o) const noexcept {
+    if (page != o.page) return false;
+    if (has_manifest != o.has_manifest) return false;
+    if (has_manifest && manifest != o.manifest) return false;
+    if (has_raw != o.has_raw) return false;
+    if (has_raw && raw != o.raw) return false;
+    return true;
+  }
+  bool operator!=(const BundleStatIdentity &o) const noexcept { return !(*this == o); }
+};
+
+inline FileStatIdentity stat_to_identity(const struct stat &st) noexcept {
+  FileStatIdentity id;
+  id.valid = true;
+  id.dev = static_cast<uint64_t>(st.st_dev);
+  id.ino = static_cast<uint64_t>(st.st_ino);
+  id.size = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+  id.mtime_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+  id.mtime_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+  id.ctime_sec = static_cast<int64_t>(st.st_ctimespec.tv_sec);
+  id.ctime_nsec = static_cast<int64_t>(st.st_ctimespec.tv_nsec);
+#else
+  id.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+  id.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+  id.ctime_sec = static_cast<int64_t>(st.st_ctim.tv_sec);
+  id.ctime_nsec = static_cast<int64_t>(st.st_ctim.tv_nsec);
+#endif
+  return id;
+}
+
+inline mk_status_t open_confined_parent_dirfd(const std::string &allowed_dir, const std::string &req_path,
+                                              int &out_dir_fd, std::string &out_leaf) noexcept {
+  out_dir_fd = -1;
+  out_leaf.clear();
+  if (allowed_dir.empty() || req_path.empty() ||
+      allowed_dir.find('\0') != std::string::npos || req_path.find('\0') != std::string::npos) {
+    return MK_ERR_INVALID_ARG;
+  }
+  if (req_path[0] == '~' || req_path.find('\\') != std::string::npos || req_path.back() == '/') {
+    return MK_ERR_SECURITY;
+  }
+  const int dir_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+  int dir_fd = ::open(allowed_dir.c_str(), dir_flags);
+  if (dir_fd < 0) {
+    return (errno == ENOTDIR || errno == EACCES || errno == ELOOP) ? MK_ERR_SECURITY : MK_ERR_IO;
+  }
+  struct stat st{};
+  if (::fstat(dir_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    ::close(dir_fd);
+    return MK_ERR_SECURITY;
+  }
+
+  std::string_view rel;
+  if (req_path[0] == '/') {
+    size_t rlen = allowed_dir.size();
+    while (rlen > 1u && allowed_dir[rlen - 1u] == '/') --rlen;
+    if (rlen == 1u && allowed_dir[0] == '/') {
+      rel = std::string_view(req_path).substr(1u);
+    } else if (allowed_dir[0] == '/' && req_path.size() > rlen &&
+               std::memcmp(req_path.data(), allowed_dir.data(), rlen) == 0 && req_path[rlen] == '/') {
+      rel = std::string_view(req_path).substr(rlen + 1u);
+    } else {
+      ::close(dir_fd);
+      return MK_ERR_SECURITY;
+    }
+    if (rel.empty()) {
+      ::close(dir_fd);
+      return MK_ERR_SECURITY;
+    }
+  } else {
+    rel = req_path;
+  }
+
+  size_t pos = 0u;
+  while (pos < rel.size()) {
+    const size_t slash = rel.find('/', pos);
+    const bool is_last = (slash == std::string_view::npos);
+    const std::string_view comp = is_last ? rel.substr(pos) : rel.substr(pos, slash - pos);
+    if (comp.empty() || comp.size() >= 256u || comp == "." || comp == "..") {
+      ::close(dir_fd);
+      return MK_ERR_SECURITY;
+    }
+    std::string comp_s(comp);
+    if (!is_last) {
+      const int next_fd = ::openat(dir_fd, comp_s.c_str(), dir_flags | O_NOFOLLOW);
+      if (next_fd < 0) {
+        const mk_status_t st_err = (errno == ELOOP || errno == ENOTDIR || errno == EACCES)
+                                       ? MK_ERR_SECURITY
+                                       : MK_ERR_IO;
+        ::close(dir_fd);
+        return st_err;
+      }
+      ::close(dir_fd);
+      dir_fd = next_fd;
+      pos = slash + 1u;
+      if (pos >= rel.size()) {
+        ::close(dir_fd);
+        return MK_ERR_SECURITY;
+      }
+    } else {
+      out_dir_fd = dir_fd;
+      out_leaf = std::move(comp_s);
+      return MK_OK;
+    }
+  }
+  ::close(dir_fd);
+  return MK_ERR_SECURITY;
+}
+
+inline mk_status_t stat_confined_leaf_fd(int dir_fd, const std::string &leaf, size_t max_bytes,
+                                         bool optional, FileStatIdentity &out_id, bool &out_found) noexcept {
+  out_id = FileStatIdentity{};
+  out_found = false;
+  struct stat st{};
+  if (::fstatat(dir_fd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (optional && errno == ENOENT) return MK_OK;
+    return (errno == ELOOP || errno == EACCES || errno == ENOTDIR) ? MK_ERR_SECURITY : MK_ERR_IO;
+  }
+  if (!S_ISREG(st.st_mode)) return MK_ERR_SECURITY;
+  if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(max_bytes)) {
+    return MK_ERR_SIZE_LIMIT;
+  }
+  out_id = stat_to_identity(st);
+  out_found = true;
+  return MK_OK;
+}
+
+inline mk_status_t read_confined_leaf_fd_with_id(int dir_fd, const std::string &leaf, size_t max_bytes,
+                                                 bool optional, MkOwnedBuf &out_buf,
+                                                 FileStatIdentity &out_stable_id, bool &out_found) noexcept {
+  out_buf.reset();
+  out_stable_id = FileStatIdentity{};
+  out_found = false;
+  const int leaf_fd = ::openat(dir_fd, leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (leaf_fd < 0) {
+    if (optional && errno == ENOENT) return MK_OK;
+    return (errno == ELOOP || errno == EACCES || errno == EISDIR) ? MK_ERR_SECURITY : MK_ERR_IO;
+  }
+  struct stat st_pre{};
+  if (::fstat(leaf_fd, &st_pre) != 0) {
+    ::close(leaf_fd);
+    return MK_ERR_IO;
+  }
+  if (!S_ISREG(st_pre.st_mode)) {
+    ::close(leaf_fd);
+    return MK_ERR_SECURITY;
+  }
+  if (st_pre.st_size < 0 || static_cast<uint64_t>(st_pre.st_size) > static_cast<uint64_t>(max_bytes)) {
+    ::close(leaf_fd);
+    return MK_ERR_SIZE_LIMIT;
+  }
+  const FileStatIdentity id_pre = stat_to_identity(st_pre);
+  size_t cap = std::max<size_t>(64u, static_cast<size_t>(st_pre.st_size));
+  uint8_t *buf = static_cast<uint8_t *>(std::malloc(cap));
+  if (!buf) {
+    ::close(leaf_fd);
+    return MK_ERR_ALLOC;
+  }
+  size_t total = 0u;
+  for (;;) {
+    uint8_t chunk[16384];
+    const ssize_t n = ::read(leaf_fd, chunk, sizeof(chunk));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      std::free(buf);
+      ::close(leaf_fd);
+      return MK_ERR_IO;
+    }
+    if (n == 0) break;
+    const size_t nu = static_cast<size_t>(n);
+    if (nu > max_bytes - total) {
+      std::free(buf);
+      ::close(leaf_fd);
+      return MK_ERR_SIZE_LIMIT;
+    }
+    if (total + nu > cap) {
+      size_t ncap = std::min(max_bytes, std::max(cap * 2u, total + nu));
+      uint8_t *nb = static_cast<uint8_t *>(std::realloc(buf, ncap));
+      if (!nb) {
+        std::free(buf);
+        ::close(leaf_fd);
+        return MK_ERR_ALLOC;
+      }
+      buf = nb;
+      cap = ncap;
+    }
+    std::memcpy(buf + total, chunk, nu);
+    total += nu;
+  }
+  struct stat st_post{};
+  if (::fstat(leaf_fd, &st_post) == 0 && S_ISREG(st_post.st_mode) && st_post.st_size >= 0) {
+    const FileStatIdentity id_post = stat_to_identity(st_post);
+    if (id_pre == id_post && static_cast<uint64_t>(total) == id_post.size) {
+      out_stable_id = id_post;
+    }
+  }
+  ::close(leaf_fd);
+  out_buf = MkOwnedBuf(buf, total);
+  out_found = true;
+  return MK_OK;
+}
+
+inline bool stat_confined_multi(const std::vector<std::filesystem::path> &dirs, const std::string &rel,
+                                size_t max_bytes, bool opt_missing, FileStatIdentity &out_id,
+                                std::filesystem::path &found_root, bool &found, std::string &err) {
   found = false;
-  out.reset();
+  out_id = FileStatIdentity{};
   if (rel.empty() || rel.find('\0') != std::string::npos) { err = "invalid MongrelKV relative path"; return false; }
   mk_status_t last_st = MK_ERR_IO;
   for (const auto &d : dirs) {
     std::error_code ec;
     auto canon = std::filesystem::canonical(d, ec);
     if (ec || !std::filesystem::is_directory(canon, ec)) continue;
-    uint8_t *raw = nullptr;
-    size_t len = 0u;
-    const mk_status_t st = mk_read_file_confined(canon.string().c_str(), rel.c_str(), max_bytes, &raw, &len);
+    int dir_fd = -1;
+    std::string leaf;
+    mk_status_t st = open_confined_parent_dirfd(canon.string(), rel, dir_fd, leaf);
     if (st == MK_OK) {
-      out = MkOwnedBuf(raw, len);
-      found_root = canon;
-      found = true;
-      return true;
+      st = stat_confined_leaf_fd(dir_fd, leaf, max_bytes, false, out_id, found);
+      ::close(dir_fd);
+      if (st == MK_OK && found) {
+        found_root = canon;
+        return true;
+      }
     }
-    mk_free(raw);
+    if (st == MK_ERR_SECURITY || st == MK_ERR_SIZE_LIMIT) {
+      err = std::string("confined MongrelKV stat rejected: ") + mk_status_str(st);
+      return false;
+    }
+    last_st = st;
+  }
+  if (opt_missing && last_st == MK_ERR_IO) return true;
+  err = "MongrelKV file not accessible inside INFERD_MONGREL_KV_DIR: " + rel;
+  return false;
+}
+
+inline bool read_confined_multi_owned_with_id(const std::vector<std::filesystem::path> &dirs, const std::string &rel,
+                                              size_t max_bytes, bool opt_missing, MkOwnedBuf &out,
+                                              FileStatIdentity &out_stable_id, std::filesystem::path &found_root,
+                                              bool &found, std::string &err) {
+  found = false;
+  out.reset();
+  out_stable_id = FileStatIdentity{};
+  if (rel.empty() || rel.find('\0') != std::string::npos) { err = "invalid MongrelKV relative path"; return false; }
+  mk_status_t last_st = MK_ERR_IO;
+  for (const auto &d : dirs) {
+    std::error_code ec;
+    auto canon = std::filesystem::canonical(d, ec);
+    if (ec || !std::filesystem::is_directory(canon, ec)) continue;
+    int dir_fd = -1;
+    std::string leaf;
+    mk_status_t st = open_confined_parent_dirfd(canon.string(), rel, dir_fd, leaf);
+    if (st == MK_OK) {
+      st = read_confined_leaf_fd_with_id(dir_fd, leaf, max_bytes, false, out, out_stable_id, found);
+      ::close(dir_fd);
+      if (st == MK_OK && found) {
+        found_root = canon;
+        return true;
+      }
+    }
     if (st == MK_ERR_SECURITY || st == MK_ERR_SIZE_LIMIT) {
       err = std::string("confined MongrelKV read rejected: ") + mk_status_str(st);
       return false;
@@ -283,6 +560,58 @@ inline bool read_confined_multi_owned(const std::vector<std::filesystem::path> &
   if (opt_missing && last_st == MK_ERR_IO) return true;
   err = "MongrelKV file not accessible inside INFERD_MONGREL_KV_DIR: " + rel;
   return false;
+}
+
+inline bool stat_confined_bundle_multi(const Policy &pol, const CudaMongrelKvPageSpec &sp,
+                                       BundleStatIdentity &out_bid, std::string &err) {
+  out_bid = BundleStatIdentity{};
+  std::filesystem::path root;
+  bool ok = false;
+  if (!stat_confined_multi(pol.allowed_dirs, sp.path, MK_MAX_PAGE_BYTES, false, out_bid.page, root, ok, err)) {
+    return false;
+  }
+  if (!ok || !out_bid.page.valid || out_bid.page.size == 0u) {
+    err = "MongrelKV page file empty or unreadable: " + sp.path;
+    return false;
+  }
+  std::filesystem::path dummy_root;
+  const std::vector<std::filesystem::path> single{root};
+  if (!sp.manifest_path.empty()) {
+    if (!stat_confined_multi(pol.allowed_dirs, sp.manifest_path, kMaxManifestBytes, false, out_bid.manifest, dummy_root, out_bid.has_manifest, err)) {
+      return false;
+    }
+  } else {
+    std::filesystem::path alt(sp.path);
+    alt.replace_extension(".manifest.json");
+    for (const std::string &cand : {sp.path + ".manifest.json", alt.string()}) {
+      if (!stat_confined_multi(single, cand, kMaxManifestBytes, true, out_bid.manifest, dummy_root, out_bid.has_manifest, err)) {
+        return false;
+      }
+      if (out_bid.has_manifest) break;
+    }
+  }
+  if (!sp.raw_path.empty()) {
+    if (!stat_confined_multi(pol.allowed_dirs, sp.raw_path, MK_MAX_PAGE_BYTES, false, out_bid.raw, dummy_root, out_bid.has_raw, err)) {
+      return false;
+    }
+  } else if (out_bid.has_manifest) {
+    std::filesystem::path alt(sp.path);
+    alt.replace_extension(".raw");
+    for (const std::string &cand : {sp.path + ".raw", alt.string()}) {
+      if (!stat_confined_multi(single, cand, MK_MAX_PAGE_BYTES, true, out_bid.raw, dummy_root, out_bid.has_raw, err)) {
+        return false;
+      }
+      if (out_bid.has_raw) break;
+    }
+  }
+  return true;
+}
+
+inline bool read_confined_multi_owned(const std::vector<std::filesystem::path> &dirs, const std::string &rel,
+                                      size_t max_bytes, bool opt_missing, MkOwnedBuf &out,
+                                      std::filesystem::path &found_root, bool &found, std::string &err) {
+  FileStatIdentity ignored_id;
+  return read_confined_multi_owned_with_id(dirs, rel, max_bytes, opt_missing, out, ignored_id, found_root, found, err);
 }
 
 inline bool read_confined_multi(const std::vector<std::filesystem::path> &dirs, const std::string &rel,
@@ -578,11 +907,20 @@ inline mk_status_t verify_manifest_bundle_fast(
 
 } // namespace detail
 
+// Forward declaration so load_and_verify_bundle can record disk_reads telemetry.
+class GpuHydratedCache;
+inline GpuHydratedCache &global_gpu_hydrated_cache();
+inline void record_global_disk_read() noexcept;
+
 inline bool load_and_verify_bundle(const Policy &pol, const CudaMongrelKvPageSpec &sp, bool is_hybrid,
-                                   const std::string &req_sys_sha, VerifiedBundle &out, std::string &err) {
+                                   const std::string &req_sys_sha, VerifiedBundle &out, std::string &err,
+                                   BundleStatIdentity *out_stable_id = nullptr) {
+  if (out_stable_id) *out_stable_id = BundleStatIdentity{};
   std::filesystem::path root;
   bool ok = false;
-  if (!read_confined_multi_owned(pol.allowed_dirs, sp.path, MK_MAX_PAGE_BYTES, false, out.blob, root, ok, err)) return false;
+  FileStatIdentity page_id;
+  if (!read_confined_multi_owned_with_id(pol.allowed_dirs, sp.path, MK_MAX_PAGE_BYTES, false, out.blob, page_id, root, ok, err)) return false;
+  record_global_disk_read();
 
   uint32_t blob_crc32 = 0u;
   mk_accel::parallel_hash_and_crc32(out.blob.data(), out.blob.size(), /*compute_crc=*/true,
@@ -593,26 +931,27 @@ inline bool load_and_verify_bundle(const Policy &pol, const CudaMongrelKvPageSpe
   out.sha256.assign(hex, MK_SHA256_HEX_LEN);
 
   MkOwnedBuf mbytes, rbytes;
+  FileStatIdentity m_id, r_id;
   bool has_m = false, has_r = false;
   std::filesystem::path dummy_root;
   const std::vector<std::filesystem::path> single{root};
   if (!sp.manifest_path.empty()) {
-    if (!read_confined_multi_owned(pol.allowed_dirs, sp.manifest_path, kMaxManifestBytes, false, mbytes, dummy_root, has_m, err)) return false;
+    if (!read_confined_multi_owned_with_id(pol.allowed_dirs, sp.manifest_path, kMaxManifestBytes, false, mbytes, m_id, dummy_root, has_m, err)) return false;
   } else {
     std::filesystem::path alt(sp.path);
     alt.replace_extension(".manifest.json");
     for (const std::string &cand : {sp.path + ".manifest.json", alt.string()}) {
-      if (!read_confined_multi_owned(single, cand, kMaxManifestBytes, true, mbytes, dummy_root, has_m, err)) return false;
+      if (!read_confined_multi_owned_with_id(single, cand, kMaxManifestBytes, true, mbytes, m_id, dummy_root, has_m, err)) return false;
       if (has_m) break;
     }
   }
   if (!sp.raw_path.empty()) {
-    if (!read_confined_multi_owned(pol.allowed_dirs, sp.raw_path, MK_MAX_PAGE_BYTES, false, rbytes, dummy_root, has_r, err)) return false;
+    if (!read_confined_multi_owned_with_id(pol.allowed_dirs, sp.raw_path, MK_MAX_PAGE_BYTES, false, rbytes, r_id, dummy_root, has_r, err)) return false;
   } else if (has_m) {
     std::filesystem::path alt(sp.path);
     alt.replace_extension(".raw");
     for (const std::string &cand : {sp.path + ".raw", alt.string()}) {
-      if (!read_confined_multi_owned(single, cand, MK_MAX_PAGE_BYTES, true, rbytes, dummy_root, has_r, err)) return false;
+      if (!read_confined_multi_owned_with_id(single, cand, MK_MAX_PAGE_BYTES, true, rbytes, r_id, dummy_root, has_r, err)) return false;
       if (has_r) break;
     }
   }
@@ -699,6 +1038,13 @@ inline bool load_and_verify_bundle(const Policy &pol, const CudaMongrelKvPageSpe
       return false;
     }
   }
+  if (out_stable_id && page_id.valid && (!has_m || m_id.valid) && (!has_r || r_id.valid)) {
+    out_stable_id->page = page_id;
+    out_stable_id->has_manifest = has_m;
+    out_stable_id->manifest = m_id;
+    out_stable_id->has_raw = has_r;
+    out_stable_id->raw = r_id;
+  }
   return true;
 }
 
@@ -749,6 +1095,7 @@ inline bool narrow_bf16_vec(const float *src, size_t n, std::vector<uint16_t> &d
 constexpr size_t kDefaultPinnedSlabMaxBytes = 64u * 1024u * 1024u;
 constexpr size_t kDefaultGpuHydratedCacheBytes = 2ull * 1024ull * 1024ull * 1024ull;
 constexpr size_t kDefaultGpuHydratedCacheEntries = 16u;
+constexpr size_t kDefaultPathMetaCacheEntries = 1024u;
 
 inline size_t align_up16(size_t v) noexcept { return (v + 15u) & ~size_t{15u}; }
 
@@ -758,10 +1105,43 @@ struct GpuHydratedCacheStats {
   uint64_t evictions = 0u;
   uint64_t pinned_h2d_slabs = 0u;
   uint64_t d2d_hydrations = 0u;
+  uint64_t stat_path_hits = 0u;
+  uint64_t stat_path_misses = 0u;
+  uint64_t stat_path_stale_evictions = 0u;
+  uint64_t disk_reads = 0u;
   size_t entries = 0u;
   size_t total_bytes = 0u;
   size_t max_bytes = kDefaultGpuHydratedCacheBytes;
   size_t max_entries = kDefaultGpuHydratedCacheEntries;
+  size_t path_meta_entries = 0u;
+  size_t path_meta_max_entries = kDefaultPathMetaCacheEntries;
+};
+
+// Lightweight stat-verified path-metadata summary (NEVER retains raw page blobs).
+struct PathMetaEntry {
+  BundleStatIdentity bundle_id;
+  std::string sha256;
+  uint8_t sha256_raw[MK_SHA256_BYTES] = {};
+  uint32_t crc32 = 0u;
+  mk_format_t format = MK_FORMAT_UNKNOWN;
+  bool has_manifest = false;
+  bool has_captured_token_origin = false;
+  uint32_t captured_token_origin = 0u;
+  std::string manifest_system_prompt_sha256;
+  std::string manifest_vo_basis_sha256;
+  std::string manifest_prefix_token_sha256;
+  int64_t valid_from_ts = 0;
+  int64_t valid_to_ts = 0;
+  std::string tenant_id;
+  std::string page_path;
+  std::string manifest_path;
+  std::string raw_path;
+};
+
+enum class PathMetaLookupStatus {
+  kHit,
+  kStaleEvicted,
+  kMiss,
 };
 
 struct PinnedSlabLease {
@@ -971,6 +1351,20 @@ public:
     return max_entries_;
   }
 
+  bool contains(const std::string &key) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return map_.find(key) != map_.end();
+  }
+
+  std::optional<GpuHydratedEntry> lookup_hit_only(const std::string &key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = map_.find(key);
+    if (it == map_.end()) return std::nullopt;
+    lru_.splice(lru_.begin(), lru_, it->second);
+    ++hits_;
+    return it->second->second;
+  }
+
   std::optional<GpuHydratedEntry> get(const std::string &key) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = map_.find(key);
@@ -981,6 +1375,117 @@ public:
     lru_.splice(lru_.begin(), lru_, it->second);
     ++hits_;
     return it->second->second;
+  }
+
+  void set_path_meta_limit(size_t max_entries) {
+    std::lock_guard<std::mutex> lk(mu_);
+    path_meta_max_entries_ = max_entries;
+    while (path_meta_lru_.size() > path_meta_max_entries_) {
+      auto last = std::prev(path_meta_lru_.end());
+      path_meta_map_.erase(last->first);
+      path_meta_lru_.erase(last);
+    }
+  }
+
+  PathMetaLookupStatus lookup_path_meta(const std::string &pm_key, const BundleStatIdentity &cur_bid,
+                                        PathMetaEntry &out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = path_meta_map_.find(pm_key);
+    if (it == path_meta_map_.end()) {
+      ++stat_path_misses_;
+      return PathMetaLookupStatus::kMiss;
+    }
+    if (it->second->second.bundle_id == cur_bid) {
+      path_meta_lru_.splice(path_meta_lru_.begin(), path_meta_lru_, it->second);
+      out = it->second->second;
+      return PathMetaLookupStatus::kHit;
+    }
+    // Stat identity mismatch (including same-size overwrite + mtime restore changing ctime):
+    // evict stale metadata entry fail-closed immediately.
+    path_meta_lru_.erase(it->second);
+    path_meta_map_.erase(it);
+    ++stat_path_stale_evictions_;
+    return PathMetaLookupStatus::kStaleEvicted;
+  }
+
+  bool lookup_path_meta_immutable(const std::string &pm_key, PathMetaEntry &out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = path_meta_map_.find(pm_key);
+    if (it == path_meta_map_.end()) return false;
+    path_meta_lru_.splice(path_meta_lru_.begin(), path_meta_lru_, it->second);
+    out = it->second->second;
+    return true;
+  }
+
+  void put_path_meta(const std::string &pm_key, PathMetaEntry entry) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (path_meta_max_entries_ == 0u) return;
+    auto it = path_meta_map_.find(pm_key);
+    if (it != path_meta_map_.end()) {
+      path_meta_lru_.erase(it->second);
+      path_meta_map_.erase(it);
+    }
+    while (path_meta_lru_.size() >= path_meta_max_entries_) {
+      auto last = std::prev(path_meta_lru_.end());
+      path_meta_map_.erase(last->first);
+      path_meta_lru_.erase(last);
+    }
+    path_meta_lru_.emplace_front(pm_key, std::move(entry));
+    path_meta_map_[pm_key] = path_meta_lru_.begin();
+  }
+
+  void evict_path_meta(const std::string &pm_key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = path_meta_map_.find(pm_key);
+    if (it != path_meta_map_.end()) {
+      path_meta_lru_.erase(it->second);
+      path_meta_map_.erase(it);
+    }
+  }
+
+  void clear_path_meta() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    path_meta_map_.clear();
+    path_meta_lru_.clear();
+  }
+
+  void invalidate_path_meta_for_tenant(const std::string &tenant_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = path_meta_lru_.begin(); it != path_meta_lru_.end(); ) {
+      if (it->second.tenant_id == tenant_id) {
+        path_meta_map_.erase(it->first);
+        it = path_meta_lru_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void invalidate_path_meta_for_path(const std::string &path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = path_meta_lru_.begin(); it != path_meta_lru_.end(); ) {
+      if (it->second.page_path == path || it->second.manifest_path == path || it->second.raw_path == path) {
+        path_meta_map_.erase(it->first);
+        it = path_meta_lru_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void record_stat_path_hit() {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++stat_path_hits_;
+  }
+
+  void record_stat_path_miss() {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++stat_path_misses_;
+  }
+
+  void record_disk_read() {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++disk_reads_;
   }
 
   void record_pinned_h2d() {
@@ -1019,6 +1524,8 @@ public:
     map_.clear();
     lru_.clear();
     total_bytes_ = 0u;
+    path_meta_map_.clear();
+    path_meta_lru_.clear();
   }
 
   GpuHydratedCacheStats stats() const {
@@ -1029,10 +1536,16 @@ public:
     s.evictions = evictions_;
     s.pinned_h2d_slabs = pinned_h2d_slabs_;
     s.d2d_hydrations = d2d_hydrations_;
+    s.stat_path_hits = stat_path_hits_;
+    s.stat_path_misses = stat_path_misses_;
+    s.stat_path_stale_evictions = stat_path_stale_evictions_;
+    s.disk_reads = disk_reads_;
     s.entries = lru_.size();
     s.total_bytes = total_bytes_;
     s.max_bytes = max_bytes_;
     s.max_entries = max_entries_;
+    s.path_meta_entries = path_meta_lru_.size();
+    s.path_meta_max_entries = path_meta_max_entries_;
     return s;
   }
 
@@ -1043,6 +1556,10 @@ public:
     evictions_ = 0u;
     pinned_h2d_slabs_ = 0u;
     d2d_hydrations_ = 0u;
+    stat_path_hits_ = 0u;
+    stat_path_misses_ = 0u;
+    stat_path_stale_evictions_ = 0u;
+    disk_reads_ = 0u;
   }
 
 private:
@@ -1081,14 +1598,21 @@ private:
   mutable std::mutex mu_;
   size_t max_bytes_ = kDefaultGpuHydratedCacheBytes;
   size_t max_entries_ = kDefaultGpuHydratedCacheEntries;
+  size_t path_meta_max_entries_ = kDefaultPathMetaCacheEntries;
   size_t total_bytes_ = 0u;
   uint64_t hits_ = 0u;
   uint64_t misses_ = 0u;
   uint64_t evictions_ = 0u;
   uint64_t pinned_h2d_slabs_ = 0u;
   uint64_t d2d_hydrations_ = 0u;
+  uint64_t stat_path_hits_ = 0u;
+  uint64_t stat_path_misses_ = 0u;
+  uint64_t stat_path_stale_evictions_ = 0u;
+  uint64_t disk_reads_ = 0u;
   std::list<std::pair<std::string, GpuHydratedEntry>> lru_;
   std::unordered_map<std::string, std::list<std::pair<std::string, GpuHydratedEntry>>::iterator> map_;
+  std::list<std::pair<std::string, PathMetaEntry>> path_meta_lru_;
+  std::unordered_map<std::string, std::list<std::pair<std::string, PathMetaEntry>>::iterator> path_meta_map_;
 };
 
 inline PinnedStagingSlab &global_pinned_staging_slab() {
@@ -1101,12 +1625,32 @@ inline GpuHydratedCache &global_gpu_hydrated_cache() {
   return cache;
 }
 
+inline void record_global_disk_read() noexcept {
+  global_gpu_hydrated_cache().record_disk_read();
+}
+
 inline GpuHydratedCacheStats gpu_hydrated_cache_stats() {
   return global_gpu_hydrated_cache().stats();
 }
 
 inline void clear_gpu_hydrated_cache() noexcept {
   global_gpu_hydrated_cache().clear();
+}
+
+inline void invalidate_path_meta_cache() noexcept {
+  global_gpu_hydrated_cache().clear_path_meta();
+}
+
+inline void invalidate_path_meta_for_tenant(const std::string &tenant_id) {
+  global_gpu_hydrated_cache().invalidate_path_meta_for_tenant(tenant_id);
+}
+
+inline void invalidate_path_meta_for_path(const std::string &path) {
+  global_gpu_hydrated_cache().invalidate_path_meta_for_path(path);
+}
+
+inline void set_path_meta_cache_limit(size_t max_entries) {
+  global_gpu_hydrated_cache().set_path_meta_limit(max_entries);
 }
 
 inline void reset_gpu_hydrated_cache_stats() {
@@ -1123,6 +1667,181 @@ inline void clear_pinned_staging_slab() noexcept {
 
 inline void append_lp_key(std::ostringstream &oss, std::string_view field) {
   oss << field.size() << ':' << field << '|';
+}
+
+inline std::string compute_policy_digest(const Policy &pol) {
+  std::ostringstream oss;
+  oss << "pol_v1|" << pol.allowed_dirs.size() << '|';
+  for (const auto &d : pol.allowed_dirs) append_lp_key(oss, d.string());
+  oss << (pol.expected_base_fingerprint ? 1 : 0) << '|';
+  if (pol.expected_base_fingerprint) append_lp_key(oss, *pol.expected_base_fingerprint);
+  oss << (pol.expected_is_oscar_rv_folded ? (*pol.expected_is_oscar_rv_folded ? 2 : 1) : 0) << '|';
+  oss << (pol.expected_system_prompt_sha256 ? 1 : 0) << '|';
+  if (pol.expected_system_prompt_sha256) append_lp_key(oss, *pol.expected_system_prompt_sha256);
+  if (!pol.hmac_key.empty()) {
+    uint8_t hd[MK_SHA256_BYTES];
+    char hhex[MK_SHA256_HEX_LEN + 1u];
+    mk_accel::sha256(pol.hmac_key.data(), pol.hmac_key.size(), hd);
+    mk_accel::hex_encode(hd, MK_SHA256_BYTES, hhex);
+    append_lp_key(oss, std::string_view(hhex, MK_SHA256_HEX_LEN));
+  } else {
+    oss << "0:|";
+  }
+  oss << (pol.require_manifest ? 1 : 0) << (pol.require_checksum ? 1 : 0)
+      << (pol.require_system_prompt_sha256 ? 1 : 0) << (pol.require_base_fingerprint ? 1 : 0)
+      << (pol.strict_bolt_geometry ? 1 : 0);
+  const std::string raw = oss.str();
+  uint8_t dig[MK_SHA256_BYTES];
+  char hex[MK_SHA256_HEX_LEN + 1u];
+  mk_accel::sha256(reinterpret_cast<const uint8_t *>(raw.data()), raw.size(), dig);
+  mk_accel::hex_encode(dig, MK_SHA256_BYTES, hex);
+  return std::string(hex, MK_SHA256_HEX_LEN);
+}
+
+inline std::string make_path_meta_key(const std::string &pol_digest, const CudaMongrelKvPageSpec &sp,
+                                      bool is_hybrid) {
+  std::ostringstream oss;
+  append_lp_key(oss, "pm_v1");
+  append_lp_key(oss, pol_digest);
+  append_lp_key(oss, sp.tenant_id);
+  oss << (is_hybrid ? 1 : 0) << '|';
+  append_lp_key(oss, sp.path);
+  append_lp_key(oss, sp.manifest_path);
+  append_lp_key(oss, sp.raw_path);
+  return oss.str();
+}
+
+inline PathMetaEntry build_path_meta_entry(const CudaMongrelKvPageSpec &sp, const BundleStatIdentity &bid,
+                                           const VerifiedBundle &b, mk_format_t fmt) {
+  PathMetaEntry e;
+  e.bundle_id = bid;
+  e.sha256 = b.sha256;
+  std::memcpy(e.sha256_raw, b.sha256_raw, MK_SHA256_BYTES);
+  e.crc32 = b.crc32;
+  e.format = fmt;
+  e.has_manifest = b.has_manifest;
+  e.tenant_id = sp.tenant_id;
+  e.page_path = sp.path;
+  e.manifest_path = sp.manifest_path;
+  e.raw_path = sp.raw_path;
+  if (b.has_manifest) {
+    e.has_captured_token_origin = (b.manifest.has_captured_token_origin != 0);
+    e.captured_token_origin = b.manifest.captured_token_origin;
+    if (b.manifest.has_system_prompt_sha256 && b.manifest.system_prompt_sha256.len > 0u) {
+      e.manifest_system_prompt_sha256.assign(b.manifest.system_prompt_sha256.ptr,
+                                            b.manifest.system_prompt_sha256.len);
+    }
+    if (b.manifest.has_base_fingerprint && b.manifest.base_fingerprint.has_vo_basis_sha256 &&
+        b.manifest.base_fingerprint.vo_basis_sha256.len > 0u) {
+      e.manifest_vo_basis_sha256.assign(b.manifest.base_fingerprint.vo_basis_sha256.ptr,
+                                        b.manifest.base_fingerprint.vo_basis_sha256.len);
+    }
+    if (b.manifest.has_prefix_token_sha256 && b.manifest.prefix_token_sha256.len > 0u) {
+      e.manifest_prefix_token_sha256.assign(b.manifest.prefix_token_sha256.ptr,
+                                            b.manifest.prefix_token_sha256.len);
+    }
+    e.valid_from_ts = b.manifest.valid_from_ts;
+    e.valid_to_ts = b.manifest.valid_to_ts;
+  }
+  return e;
+}
+
+inline bool validate_path_meta_request(const Policy &pol, const CudaMongrelKvPageSpec &sp, bool is_hybrid,
+                                       const std::string &req_sys_sha, const PathMetaEntry &meta,
+                                       std::string &eff_sys, std::string &eff_fp, std::string &err) {
+  const mk_format_t want_fmt = is_hybrid ? MK_FORMAT_MHSP : MK_FORMAT_MKKV;
+  if (meta.format != want_fmt) {
+    err = is_hybrid
+              ? "unsupported_mongrel_kv_architecture: Qwen4/Flash-Next CUDA engine requires MHSP page"
+              : "unsupported_mongrel_kv_architecture: Muse-Glimmer CUDA engine requires MKKV page";
+    return false;
+  }
+  if (is_hybrid && meta.has_manifest && meta.has_captured_token_origin && meta.captured_token_origin != 0u) {
+    err = "mongrel_kv_security_error: hybrid manifest captured_token_origin must be 0 or absent";
+    return false;
+  }
+  if (sp.has_expected_crc32 && meta.crc32 != sp.expected_crc32) {
+    err = "mongrel_kv_security_error: CRC32 mismatch";
+    return false;
+  }
+  if (!sp.expected_sha256.empty()) {
+    uint8_t exp_d[MK_SHA256_BYTES];
+    if (!detail::decode_cstr_hex32_trimmed(sp.expected_sha256.c_str(), exp_d) ||
+        !mk_ct_eq(meta.sha256_raw, exp_d, MK_SHA256_BYTES)) {
+      err = "mongrel_kv_security_error: SHA-256 digest mismatch";
+      return false;
+    }
+  }
+  if (!sp.expected_system_prompt_sha256.empty()) {
+    uint8_t tmp[MK_SHA256_BYTES];
+    if (mk_hex_decode_32(sp.expected_system_prompt_sha256.c_str(), tmp) != MK_OK) {
+      err = "mongrel_kv_security_error: invalid request expected_system_prompt_sha256";
+      return false;
+    }
+    if (!req_sys_sha.empty() && !mk_ct_eq_hex32(sp.expected_system_prompt_sha256.c_str(), req_sys_sha.c_str())) {
+      err = "mongrel_kv_security_error: request expected_system_prompt_sha256 disagrees with system prompt";
+      return false;
+    }
+  }
+  if (!sp.expected_base_fingerprint.empty()) {
+    uint8_t tmp[MK_SHA256_BYTES];
+    if (mk_hex_decode_32(sp.expected_base_fingerprint.c_str(), tmp) != MK_OK) {
+      err = "mongrel_kv_security_error: invalid request expected_base_fingerprint";
+      return false;
+    }
+    if (pol.expected_base_fingerprint &&
+        !mk_ct_eq_hex32(sp.expected_base_fingerprint.c_str(), pol.expected_base_fingerprint->c_str())) {
+      err = "mongrel_kv_security_error: request expected_base_fingerprint disagrees with server policy";
+      return false;
+    }
+  }
+  const bool need_m = pol.manifest_required() || !sp.expected_system_prompt_sha256.empty() ||
+                      !sp.expected_base_fingerprint.empty();
+  if (need_m && !meta.has_manifest) {
+    err = "mongrel_kv_security_error: manifest required by policy";
+    return false;
+  }
+  if (meta.has_manifest) {
+    const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+    if (now_ts < meta.valid_from_ts || (meta.valid_to_ts > 0 && now_ts > meta.valid_to_ts)) {
+      err = "mongrel_kv_security_error: manifest validity window expired";
+      return false;
+    }
+    if (!meta.manifest_system_prompt_sha256.empty()) {
+      if (!req_sys_sha.empty() &&
+          !mk_ct_eq_hex32(meta.manifest_system_prompt_sha256.c_str(), req_sys_sha.c_str())) {
+        err = "mongrel_kv_security_error: system_prompt_sha256 disagrees with manifest";
+        return false;
+      }
+      if (!sp.expected_system_prompt_sha256.empty() &&
+          !mk_ct_eq_hex32(meta.manifest_system_prompt_sha256.c_str(), sp.expected_system_prompt_sha256.c_str())) {
+        err = "mongrel_kv_security_error: request expected_system_prompt_sha256 disagrees with manifest";
+        return false;
+      }
+    } else if (pol.require_system_prompt_sha256 || pol.expected_system_prompt_sha256 ||
+               !sp.expected_system_prompt_sha256.empty()) {
+      err = "mongrel_kv_security_error: manifest missing system_prompt_sha256";
+      return false;
+    }
+    if (!sp.expected_base_fingerprint.empty()) {
+      if (meta.manifest_vo_basis_sha256.empty() ||
+          !mk_ct_eq_hex32(meta.manifest_vo_basis_sha256.c_str(), sp.expected_base_fingerprint.c_str())) {
+        err = "mongrel_kv_security_error: request expected_base_fingerprint disagrees with manifest";
+        return false;
+      }
+    }
+  }
+  eff_sys = !req_sys_sha.empty()
+                ? req_sys_sha
+                : (pol.expected_system_prompt_sha256 ? *pol.expected_system_prompt_sha256 : std::string());
+  if (eff_sys.empty() && meta.has_manifest && !meta.manifest_system_prompt_sha256.empty()) {
+    eff_sys = meta.manifest_system_prompt_sha256;
+  }
+  eff_fp = pol.expected_base_fingerprint ? *pol.expected_base_fingerprint : sp.expected_base_fingerprint;
+  if (eff_fp.empty() && meta.has_manifest && !meta.manifest_vo_basis_sha256.empty()) {
+    eff_fp = meta.manifest_vo_basis_sha256;
+  }
+  return true;
 }
 
 // Live CUDA GPU hydration target descriptor for Qwen4 / Flash-Next (fn_model.cu exact layouts).
@@ -1252,17 +1971,6 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
   if (t.kv8) { err = "unsupported_mongrel_kv_runtime: CUDA FN MHSP hydration requires BF16 KV (KV8=0)"; return false; }
   if (t.state_dtype != 0) { err = "unsupported_mongrel_kv_runtime: MHSP requires FP32 GDN state (STATE=fp32)"; return false; }
 
-  VerifiedBundle b;
-  if (!load_and_verify_bundle(pol, specs[0], true, req_sys_sha, b, err)) return false;
-  if (mk_detect_format(b.blob.data(), b.blob.size()) != MK_FORMAT_MHSP) {
-    err = "unsupported_mongrel_kv_architecture: Qwen4/Flash-Next CUDA engine requires MHSP page";
-    return false;
-  }
-  if (b.has_manifest && b.manifest.has_captured_token_origin && b.manifest.captured_token_origin != 0u) {
-    err = "mongrel_kv_security_error: hybrid manifest captured_token_origin must be 0 or absent";
-    return false;
-  }
-
   auto chk_dig = [&](const uint8_t act[32], const std::string &want, const char *lbl) -> bool {
     if (want.empty()) return true;
     uint8_t exp[32];
@@ -1272,6 +1980,95 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     }
     return true;
   };
+
+  auto build_fn_cache_key = [&](const std::string &sha256, uint32_t crc32) -> std::string {
+    std::ostringstream oss;
+    append_lp_key(oss, "fn_v1");
+    append_lp_key(oss, specs[0].tenant_id);
+    append_lp_key(oss, sha256);
+    oss << crc32 << '|' << t.n_layers << ',' << t.hidden << ',' << t.vocab << ',' << t.page_tokens << ','
+        << t.att_kvh << ',' << t.att_d << ',' << t.idx_d << ',' << t.qsa_ratio << ',' << t.hc << ','
+        << t.ple_hist << ',' << t.ple_conv_k << ',' << t.ple_ngram << ',' << t.ple_index << ','
+        << t.eos << ',' << t.gdn_nk << ',' << t.gdn_nv << ',' << t.gdn_dk << ',' << t.gdn_dv << ','
+        << t.gdn_dconv << ',' << t.full_attn_interval << ',' << (t.has_mtp ? 1 : 0) << ','
+        << (t.ple_cs ? 1 : 0) << ',' << (t.mtp_prev ? 1 : 0) << '|';
+    for (int ql : t.qsa_layers) oss << ql << ',';
+    return oss.str();
+  };
+
+  auto &gpu_cache = global_gpu_hydrated_cache();
+  const bool strict_reverify = effective_strict_disk_reverify(pol);
+  const std::string pol_digest = compute_policy_digest(pol);
+  const std::string pm_key = make_path_meta_key(pol_digest, specs[0], true);
+
+  // TOCTOU-safe stat-verified hydrated-first fast path under default `immutable_page_cache = false`
+  // (or opt-in `immutable_page_cache = true`): check confined stat + pins + GPU residency BEFORE
+  // reading any page bytes from disk!
+  if (!strict_reverify) {
+    PathMetaEntry meta;
+    bool have_meta = false;
+    if (pol.immutable_page_cache) {
+      have_meta = gpu_cache.lookup_path_meta_immutable(pm_key, meta);
+    } else {
+      BundleStatIdentity cur_bid;
+      if (!stat_confined_bundle_multi(pol, specs[0], cur_bid, err)) return false;
+      have_meta = (gpu_cache.lookup_path_meta(pm_key, cur_bid, meta) == PathMetaLookupStatus::kHit);
+    }
+    if (have_meta) {
+      std::string fast_sys, fast_fp;
+      if (!validate_path_meta_request(pol, specs[0], true, req_sys_sha, meta, fast_sys, fast_fp, err)) {
+        return false;
+      }
+      const std::string fast_key = build_fn_cache_key(meta.sha256, meta.crc32);
+      if (auto hit = gpu_cache.lookup_hit_only(fast_key); hit.has_value() && hit->is_fn && hit->fn && hit->fn->d_slab) {
+        const auto &ce = *hit->fn;
+        if (meta.has_manifest && !meta.manifest_prefix_token_sha256.empty()) {
+          if (!chk_dig(ce.prefix_tok_sha, meta.manifest_prefix_token_sha256, "manifest prefix_token_sha256")) return false;
+        }
+        if (!chk_dig(ce.model_fp, specs[0].expected_model_fingerprint, "model_fingerprint") ||
+            !chk_dig(ce.tok_fp, specs[0].expected_tokenizer_fingerprint, "tokenizer_fingerprint") ||
+            !chk_dig(ce.adapter_fp, specs[0].expected_adapter_fingerprint, "adapter_fingerprint") ||
+            !chk_dig(ce.prefix_tok_sha, specs[0].expected_prefix_token_sha256, "prefix_token_sha256")) {
+          return false;
+        }
+        if (ce.n_pos > static_cast<uint32_t>(t.max_ctx)) {
+          err = "invalid_mongrel_kv_page: MHSP n_pos exceeds max_ctx";
+          return false;
+        }
+        if (!verify_salt(specs[0].tenant_id, 0u, fast_sys, fast_fp, {meta.sha256}, req_salt, err)) return false;
+        if (pages.size() < ce.need_pages) {
+          err = "invalid_mongrel_kv_page: insufficient allocated CUDA KV pages";
+          return false;
+        }
+        if (!scatter_fn_from_slab(t, slot, pages, ce, ce.d_slab.get(), cudaMemcpyDeviceToDevice, err)) {
+          return false;
+        }
+        gpu_cache.record_stat_path_hit();
+        gpu_cache.record_d2d_hydration();
+        out_mtp_h = ce.mtp_h_host;
+        out_end_pos = static_cast<int>(ce.n_pos);
+        out_toks = ce.tok_hist;
+        out_ple_tok[0] = ce.ple_tok[0];
+        out_ple_tok[1] = ce.ple_tok[1];
+        return true;
+      }
+      // Hydrated cache miss: evict unbacked path-metadata entry and fall back to full disk read.
+      gpu_cache.evict_path_meta(pm_key);
+      gpu_cache.record_stat_path_miss();
+    }
+  }
+
+  VerifiedBundle b;
+  BundleStatIdentity stable_bid;
+  if (!load_and_verify_bundle(pol, specs[0], true, req_sys_sha, b, err, &stable_bid)) return false;
+  if (mk_detect_format(b.blob.data(), b.blob.size()) != MK_FORMAT_MHSP) {
+    err = "unsupported_mongrel_kv_architecture: Qwen4/Flash-Next CUDA engine requires MHSP page";
+    return false;
+  }
+  if (b.has_manifest && b.manifest.has_captured_token_origin && b.manifest.captured_token_origin != 0u) {
+    err = "mongrel_kv_security_error: hybrid manifest captured_token_origin must be 0 or absent";
+    return false;
+  }
 
   std::string eff_sys = !req_sys_sha.empty()
                             ? req_sys_sha
@@ -1285,24 +2082,8 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     eff_fp.assign(b.manifest.base_fingerprint.vo_basis_sha256.ptr, b.manifest.base_fingerprint.vo_basis_sha256.len);
   }
 
-  // Build tenant + geometry + digest isolated GPU hydrated cache key.
-  std::string cache_key;
-  {
-    std::ostringstream oss;
-    append_lp_key(oss, "fn_v1");
-    append_lp_key(oss, specs[0].tenant_id);
-    append_lp_key(oss, b.sha256);
-    oss << b.crc32 << '|' << t.n_layers << ',' << t.hidden << ',' << t.vocab << ',' << t.page_tokens << ','
-        << t.att_kvh << ',' << t.att_d << ',' << t.idx_d << ',' << t.qsa_ratio << ',' << t.hc << ','
-        << t.ple_hist << ',' << t.ple_conv_k << ',' << t.ple_ngram << ',' << t.ple_index << ','
-        << t.eos << ',' << t.gdn_nk << ',' << t.gdn_nv << ',' << t.gdn_dk << ',' << t.gdn_dv << ','
-        << t.gdn_dconv << ',' << t.full_attn_interval << ',' << (t.has_mtp ? 1 : 0) << ','
-        << (t.ple_cs ? 1 : 0) << ',' << (t.mtp_prev ? 1 : 0) << '|';
-    for (int ql : t.qsa_layers) oss << ql << ',';
-    cache_key = oss.str();
-  }
+  const std::string cache_key = build_fn_cache_key(b.sha256, b.crc32);
 
-  auto &gpu_cache = global_gpu_hydrated_cache();
   if (auto hit = gpu_cache.get(cache_key); hit.has_value() && hit->is_fn && hit->fn && hit->fn->d_slab) {
     const auto &ce = *hit->fn;
     if (b.has_manifest && b.manifest.has_prefix_token_sha256 && b.manifest.prefix_token_sha256.len > 0u) {
@@ -1326,6 +2107,9 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     }
     if (!scatter_fn_from_slab(t, slot, pages, ce, ce.d_slab.get(), cudaMemcpyDeviceToDevice, err)) {
       return false;
+    }
+    if (!strict_reverify && stable_bid.page.valid) {
+      gpu_cache.put_path_meta(pm_key, build_path_meta_entry(specs[0], stable_bid, b, MK_FORMAT_MHSP));
     }
     gpu_cache.record_d2d_hydration();
     out_mtp_h = ce.mtp_h_host;
@@ -1694,6 +2478,9 @@ inline bool hydrate_fn_gpu(const Policy &pol, const FnGpuTarget &t, int slot, co
     ge.nbytes = entry->slab_bytes;
     ge.fn = entry;
     (void)gpu_cache.put(cache_key, std::move(ge));
+    if (!strict_reverify && stable_bid.page.valid) {
+      gpu_cache.put_path_meta(pm_key, build_path_meta_entry(specs[0], stable_bid, b, MK_FORMAT_MHSP));
+    }
   } else {
     gpu_cache.record_pinned_h2d();
     if (!scatter_fn_from_slab(t, slot, pages, *entry, pinned.ptr, cudaMemcpyHostToDevice, err)) {
@@ -1783,12 +2570,116 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
     return false;
   }
 
+  for (size_t i = 0; i < specs.size(); ++i) {
+    if (specs[i].tenant_id != specs[0].tenant_id) {
+      err = "mongrel_kv_security_error: cross-tenant MKKV composition";
+      return false;
+    }
+  }
+
+  auto build_gl_cache_key = [&](const std::vector<std::string> &shas_v,
+                                const std::vector<uint32_t> &crcs_v,
+                                const std::vector<uint32_t> &origs_v) -> std::string {
+    std::ostringstream oss;
+    append_lp_key(oss, "gl_v1");
+    append_lp_key(oss, specs[0].tenant_id);
+    oss << start_pos << '|' << (pol.strict_bolt_geometry ? 1 : 0) << '|'
+        << t.n_layers << ',' << t.hkv << ',' << t.dh << ',' << t.kpage << ','
+        << t.ring_cap << ',' << ((t.ringk && t.ringv) ? 1 : 0) << '|';
+    for (int l = 0; l < t.n_layers; ++l) oss << (t.sidx[l] < 0 ? 'G' : 'S');
+    oss << '|' << shas_v.size() << '|';
+    for (size_t i = 0; i < shas_v.size(); ++i) {
+      append_lp_key(oss, shas_v[i]);
+      oss << crcs_v[i] << ':' << origs_v[i] << ':'
+          << (specs[i].has_pos_offset ? static_cast<int64_t>(specs[i].pos_offset) : int64_t{-1}) << '|';
+    }
+    return oss.str();
+  };
+
+  auto &gpu_cache = global_gpu_hydrated_cache();
+  const bool strict_reverify = effective_strict_disk_reverify(pol);
+  const std::string pol_digest = compute_policy_digest(pol);
+  std::vector<std::string> pm_keys;
+  pm_keys.reserve(specs.size());
+  for (size_t i = 0; i < specs.size(); ++i) {
+    pm_keys.push_back(make_path_meta_key(pol_digest, specs[i], false));
+  }
+
+  // TOCTOU-safe stat-verified hydrated-first fast path under default `immutable_page_cache = false`
+  // (or opt-in `immutable_page_cache = true`): confine & stat + verify pins + probe GPU cache
+  // BEFORE reading any page blob from disk!
+  if (!strict_reverify) {
+    std::vector<PathMetaEntry> metas(specs.size());
+    bool all_meta_hit = true;
+    for (size_t i = 0; i < specs.size(); ++i) {
+      if (pol.immutable_page_cache) {
+        if (!gpu_cache.lookup_path_meta_immutable(pm_keys[i], metas[i])) {
+          all_meta_hit = false;
+        }
+      } else {
+        BundleStatIdentity cur_bid;
+        if (!stat_confined_bundle_multi(pol, specs[i], cur_bid, err)) return false;
+        if (gpu_cache.lookup_path_meta(pm_keys[i], cur_bid, metas[i]) != PathMetaLookupStatus::kHit) {
+          all_meta_hit = false;
+        }
+      }
+    }
+    if (all_meta_hit) {
+      std::vector<std::string> fast_shas;
+      std::vector<uint32_t> fast_crcs, fast_origs;
+      fast_shas.reserve(specs.size());
+      fast_crcs.reserve(specs.size());
+      fast_origs.reserve(specs.size());
+      std::string fast_sys, fast_fp;
+      for (size_t i = 0; i < specs.size(); ++i) {
+        std::string s_sys, s_fp;
+        if (!validate_path_meta_request(pol, specs[i], false, req_sys_sha, metas[i], s_sys, s_fp, err)) {
+          return false;
+        }
+        if (i == 0u) {
+          fast_sys = std::move(s_sys);
+          fast_fp = std::move(s_fp);
+        }
+        fast_shas.push_back(metas[i].sha256);
+        fast_crcs.push_back(metas[i].crc32);
+        fast_origs.push_back((metas[i].has_manifest && metas[i].has_captured_token_origin)
+                                 ? metas[i].captured_token_origin
+                                 : 0u);
+      }
+      const std::string fast_key = build_gl_cache_key(fast_shas, fast_crcs, fast_origs);
+      if (auto hit = gpu_cache.lookup_hit_only(fast_key); hit.has_value() && !hit->is_fn && hit->gl && hit->gl->d_slab) {
+        const auto &ce = *hit->gl;
+        if (ce.end_pos > static_cast<uint32_t>(t.max_ctx)) {
+          err = "invalid_mongrel_kv_page: MKKV exceeds max_ctx";
+          return false;
+        }
+        if (!verify_salt(specs[0].tenant_id, start_pos, fast_sys, fast_fp, fast_shas, req_salt, err)) return false;
+        if (pages.size() < ce.need_pages) {
+          err = "invalid_mongrel_kv_page: insufficient allocated CUDA GL pages";
+          return false;
+        }
+        if (!scatter_gl_from_slab(t, slot, pages, ce, ce.d_slab.get(), cudaMemcpyDeviceToDevice, err)) {
+          return false;
+        }
+        gpu_cache.record_stat_path_hit();
+        gpu_cache.record_d2d_hydration();
+        out_end_pos = static_cast<int>(ce.end_pos);
+        out_toks.assign(static_cast<size_t>(ce.end_pos), 0);
+        out_swa_min_pos = ce.swa_min_pos;
+        return true;
+      }
+      // Hydrated cache miss: evict unbacked path-metadata entries and fall back to full disk read.
+      for (const auto &pk : pm_keys) gpu_cache.evict_path_meta(pk);
+      gpu_cache.record_stat_path_miss();
+    }
+  }
+
   std::vector<VerifiedBundle> bundles;
+  std::vector<BundleStatIdentity> stable_bids(specs.size());
   bundles.reserve(specs.size());
   for (size_t i = 0; i < specs.size(); ++i) {
-    if (specs[i].tenant_id != specs[0].tenant_id) { err = "mongrel_kv_security_error: cross-tenant MKKV composition"; return false; }
     VerifiedBundle b;
-    if (!load_and_verify_bundle(pol, specs[i], false, req_sys_sha, b, err)) return false;
+    if (!load_and_verify_bundle(pol, specs[i], false, req_sys_sha, b, err, &stable_bids[i])) return false;
     if (mk_detect_format(b.blob.data(), b.blob.size()) != MK_FORMAT_MKKV) {
       err = "unsupported_mongrel_kv_architecture: Muse-Glimmer CUDA engine requires MKKV page";
       return false;
@@ -1797,8 +2688,15 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
   }
 
   std::vector<std::string> shas;
+  std::vector<uint32_t> crcs, origs;
   shas.reserve(bundles.size());
-  for (const auto &b : bundles) shas.push_back(b.sha256);
+  crcs.reserve(bundles.size());
+  origs.reserve(bundles.size());
+  for (const auto &b : bundles) {
+    shas.push_back(b.sha256);
+    crcs.push_back(b.crc32);
+    origs.push_back((b.has_manifest && b.manifest.has_captured_token_origin) ? b.manifest.captured_token_origin : 0u);
+  }
   std::string eff_sys = !req_sys_sha.empty()
                             ? req_sys_sha
                             : (pol.expected_system_prompt_sha256 ? *pol.expected_system_prompt_sha256 : std::string());
@@ -1813,30 +2711,8 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
                   bundles[0].manifest.base_fingerprint.vo_basis_sha256.len);
   }
 
-  // Build tenant + geometry + digests + origins isolated GPU hydrated cache key.
-  std::string cache_key;
-  {
-    std::ostringstream oss;
-    append_lp_key(oss, "gl_v1");
-    append_lp_key(oss, specs[0].tenant_id);
-    oss << start_pos << '|' << (pol.strict_bolt_geometry ? 1 : 0) << '|'
-        << t.n_layers << ',' << t.hkv << ',' << t.dh << ',' << t.kpage << ','
-        << t.ring_cap << ',' << ((t.ringk && t.ringv) ? 1 : 0) << '|';
-    for (int l = 0; l < t.n_layers; ++l) oss << (t.sidx[l] < 0 ? 'G' : 'S');
-    oss << '|' << bundles.size() << '|';
-    for (size_t i = 0; i < bundles.size(); ++i) {
-      const uint32_t p_orig =
-          (bundles[i].has_manifest && bundles[i].manifest.has_captured_token_origin)
-              ? bundles[i].manifest.captured_token_origin
-              : 0u;
-      append_lp_key(oss, bundles[i].sha256);
-      oss << bundles[i].crc32 << ':' << p_orig << ':'
-          << (specs[i].has_pos_offset ? static_cast<int64_t>(specs[i].pos_offset) : int64_t{-1}) << '|';
-    }
-    cache_key = oss.str();
-  }
+  const std::string cache_key = build_gl_cache_key(shas, crcs, origs);
 
-  auto &gpu_cache = global_gpu_hydrated_cache();
   if (auto hit = gpu_cache.get(cache_key); hit.has_value() && !hit->is_fn && hit->gl && hit->gl->d_slab) {
     const auto &ce = *hit->gl;
     if (ce.end_pos > static_cast<uint32_t>(t.max_ctx)) {
@@ -1850,6 +2726,13 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
     }
     if (!scatter_gl_from_slab(t, slot, pages, ce, ce.d_slab.get(), cudaMemcpyDeviceToDevice, err)) {
       return false;
+    }
+    if (!strict_reverify) {
+      for (size_t i = 0; i < specs.size(); ++i) {
+        if (stable_bids[i].page.valid) {
+          gpu_cache.put_path_meta(pm_keys[i], build_path_meta_entry(specs[i], stable_bids[i], bundles[i], MK_FORMAT_MKKV));
+        }
+      }
     }
     gpu_cache.record_d2d_hydration();
     out_end_pos = static_cast<int>(ce.end_pos);
@@ -2044,6 +2927,13 @@ inline bool hydrate_gl_gpu(const Policy &pol, const GlGpuTarget &t, int slot, co
     ge.nbytes = entry->slab_bytes;
     ge.gl = entry;
     (void)gpu_cache.put(cache_key, std::move(ge));
+    if (!strict_reverify) {
+      for (size_t i = 0; i < specs.size(); ++i) {
+        if (stable_bids[i].page.valid) {
+          gpu_cache.put_path_meta(pm_keys[i], build_path_meta_entry(specs[i], stable_bids[i], bundles[i], MK_FORMAT_MKKV));
+        }
+      }
+    }
   } else {
     gpu_cache.record_pinned_h2d();
     if (!scatter_gl_from_slab(t, slot, pages, *entry, pinned.ptr, cudaMemcpyHostToDevice, err)) {
