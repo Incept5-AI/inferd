@@ -731,6 +731,8 @@ int main(int argc, char **argv) {
 
     inferd::cuda_mk::clear_gpu_hydrated_cache();
     inferd::cuda_mk::reset_gpu_hydrated_cache_stats();
+    CHECK(inferd::cuda_mk::kDefaultGpuHydratedCacheBytes == 2ull * 1024ull * 1024ull * 1024ull);
+    CHECK(inferd::cuda_mk::kDefaultGpuHydratedCacheEntries == 16u);
     inferd::cuda_mk::set_gpu_hydrated_cache_limits(64u * 1024u * 1024u, 4u);
 
     // Build Gemma 4 30L-style scope_id=8 (generic_global: [5, 11, 17, 23, 29]) MKKV v2 page.

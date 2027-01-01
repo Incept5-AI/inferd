@@ -747,7 +747,7 @@ inline bool narrow_bf16_vec(const float *src, size_t n, std::vector<uint16_t> &d
 // ---------------------------------------------------------------------------
 
 constexpr size_t kDefaultPinnedSlabMaxBytes = 64u * 1024u * 1024u;
-constexpr size_t kDefaultGpuHydratedCacheBytes = 256u * 1024u * 1024u;
+constexpr size_t kDefaultGpuHydratedCacheBytes = 2ull * 1024ull * 1024ull * 1024ull;
 constexpr size_t kDefaultGpuHydratedCacheEntries = 16u;
 
 inline size_t align_up16(size_t v) noexcept { return (v + 15u) & ~size_t{15u}; }
