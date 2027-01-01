@@ -20,6 +20,7 @@
 #include "drafter.h"
 #endif
 #include "model.h"
+#include "cuda_mongrelkv.h"
 #include "sampler.h"
 #include <map>
 #include <random>
@@ -65,6 +66,12 @@ struct Req {
   std::vector<uint64_t> phash;  // SNAP_HOLD_WAIT: prefix hashes of the prompt while waiting ([L] = hash of [0, L))
   int cached = 0;            // prompt tokens restored from a snapshot
   bool gen_snap = false;     // the front end expects the next turn to re-render this reply token for token
+  // Opt-in MongrelKV hydration (isolated from snapshots & snapshot tier; disabled by default).
+  bool mongrel_kv = false;
+  int mongrel_kv_prefix_tokens = 0;
+  std::string mongrel_kv_salt;
+  std::string mongrel_kv_sys_sha;
+  std::vector<CudaMongrelKvPageSpec> mongrel_kv_pages;
   // runtime
   enum { WAIT, PREFILL, DECODE } state = WAIT;
   int slot = -1, prefilled = 0, pos = 0, bonus = 0, npend = 0, ngen = 0;
@@ -205,6 +212,7 @@ class Scheduler {
     for (int i = m.n_snap - 1; i >= 0; i--) free_sslots.push_back(m.max_slots + i);
     min_snap = env_int("MIN_SNAP", 256);
 #ifdef FN
+    max_ctx = std::min(max_ctx, m.max_ctx);
     end_snap = env_int("END_SNAP", 1);
 #else
     end_snap = env_int("END_SNAP", 0);  // the DFlash2 ring is not position-addressed like the MTP state
@@ -230,8 +238,39 @@ class Scheduler {
       sink.done(r->id, "error: empty prompt", 0, 0, 0);
       return;
     }
-    if ((int)r->prompt.size() + r->max_tokens + block + 1 > max_ctx) {
-      sink.done(r->id, "error: prompt too long (max_context)", (int)r->prompt.size(), 0, 0);
+    if (r->mongrel_kv) {
+      r->snap_at.clear();
+      r->gen_snap = false;
+      if (dr) {
+        sink.done(r->id, "error: unsupported_mongrel_kv_runtime: speculative drafter must be disabled for MongrelKV requests",
+                  (int)r->prompt.size() + std::max(0, r->mongrel_kv_prefix_tokens), 0, 0);
+        return;
+      }
+      if (r->mongrel_kv_prefix_tokens < 0 || r->mongrel_kv_pages.empty()) {
+        sink.done(r->id, "error: bad request: invalid MongrelKV page metadata", (int)r->prompt.size(), 0, 0);
+        return;
+      }
+#ifdef FN
+      if (m.ep > 1) {
+        sink.done(r->id, "error: unsupported_mongrel_kv_runtime: CUDA FN MongrelKV requires EP=1",
+                  (int)r->prompt.size() + std::max(0, r->mongrel_kv_prefix_tokens), 0, 0);
+        return;
+      }
+#endif
+#if !defined(FN) && !defined(GL)
+      sink.done(r->id, "error: unsupported_mongrel_kv_architecture: CUDA MongrelKV requires FN (Qwen4/Flash-Next) or GL (Muse-Glimmer)",
+                (int)r->prompt.size() + r->mongrel_kv_prefix_tokens, 0, 0);
+      return;
+#endif
+    }
+    const int64_t eff_p = static_cast<int64_t>(r->prompt.size()) +
+                          (r->mongrel_kv ? static_cast<int64_t>(r->mongrel_kv_prefix_tokens) : 0);
+    if (!cuda_mk_clamp_context_budget(eff_p, block, max_ctx, r->max_tokens)) {
+      sink.done(r->id, "error: prompt too long (max_context)", (int)std::min<int64_t>(eff_p, max_ctx), 0, 0);
+      return;
+    }
+    if (r->mongrel_kv) {
+      waiting.push_back(r);
       return;
     }
     // snapshot positions: the front end's hints plus the start of the final turn header (the next turn of a chat
@@ -765,6 +804,7 @@ class Scheduler {
   // hash matches the prompt's prefix hash; admit() also compares tokens, a hash match is enough to decide what to spare)
   void wait_holds(std::unordered_set<const Snapshot*>& held) {
     for (auto& r : waiting) {
+      if (r->mongrel_kv) continue;
       const int P = (int)r->prompt.size();
       if ((int)r->phash.size() != P + 1) {
         r->phash.resize(P + 1);
@@ -861,7 +901,7 @@ class Scheduler {
   // instead of the whole reply again. Replaces the turn's header snapshot and the previous turn's end snapshot under
   // memory pressure, not before, so a retry of the same prompt still hits.
   void take_end_snapshot(Req* r) {
-    if (!end_snap || !r->gen_snap || !m.n_snap) return;
+    if (r->mongrel_kv || !end_snap || !r->gen_snap || !m.n_snap) return;
 #if defined(INK) || defined(GL)
     // only a reply that ended at its stop token re-renders token for token (one cut at max_tokens may re-tokenize
     // differently at the cut, and its snapshot would supersede the usable prompt-end one)
@@ -919,6 +959,7 @@ class Scheduler {
   // true if a new snapshot was added (it is then snaps.back())
   bool end_snapping = false;  // FN / DS: take_snapshot called for an end-of-turn snapshot (no tier write-through)
   bool take_snapshot(Req* r, int L) {
+    if (r->mongrel_kv) return false;
     uint64_t h = 1469598103934665603ULL;
     for (int i = 0; i < L; i++) h = fnv_step(h, r->prompt[i]);
     for (auto& sn : snaps)
@@ -1051,8 +1092,10 @@ class Scheduler {
   int prefix_wait_min = env_int("PREFIX_WAIT_MIN", 0);
   long stat_prefix_waits = 0;
   bool waits_for_inflight(const Req& r) const {
+    if (r.mongrel_kv) return false;
     const int P = (int)r.prompt.size();
     for (auto& q : running) {
+      if (q->mongrel_kv) continue;
       if (q->prefilled >= (int)q->prompt.size()) continue;  // done prefilling: its snapshots exist (or never will)
       for (int sp : q->snap_at)
         if (sp >= prefix_wait_min && sp > q->prefilled && sp < P && sp <= (int)q->prompt.size() &&
@@ -1070,16 +1113,19 @@ class Scheduler {
         continue;
       }
       int P = (int)r->prompt.size();
-      int need = cdiv(P + r->max_tokens + block + 1, PAGE);
+      int mk_pfx = r->mongrel_kv ? r->mongrel_kv_prefix_tokens : 0;
+      int need = cdiv(P + mk_pfx + r->max_tokens + block + 1, PAGE);
       // longest snapshot that is a prefix of the prompt (leaving at least one token to compute)
       Snapshot* best = nullptr;
+#if defined(DS) || defined(FN)
       uint64_t tier_id = 0;  // DS: a longer prefix found in the snapshot tier (host / disk) than on the GPU
+#endif
       int tier_L = 0;
       bool any_tier = false;
 #if defined(DS) || defined(FN)
-      any_tier = !m.tier.empty();
+      any_tier = !r->mongrel_kv && !m.tier.empty();
 #endif
-      if (!snaps.empty() || any_tier) {
+      if (!r->mongrel_kv && (!snaps.empty() || any_tier)) {
         std::vector<uint64_t> H(P + 1);
         H[0] = 1469598103934665603ULL;
         for (int i = 0; i < P; i++) H[i + 1] = fnv_step(H[i], r->prompt[i]);
@@ -1142,7 +1188,116 @@ class Scheduler {
       while ((int)r->pages.size() < need) r->pages.push_back(alloc_page());
       int* bt = m.h_block_table.data() + (size_t)r->slot * m.max_pages;
       for (int i = 0; i < need; i++) bt[i] = r->pages[i];
-      if (best) {
+      bool synthetic_prefix_toks = false;
+      if (r->mongrel_kv) {
+        if (dr) {
+          release(r.get());
+          sink.done(r->id, "error: unsupported_mongrel_kv_runtime: speculative drafter must be disabled for MongrelKV requests", P + mk_pfx, 0, 0);
+          continue;
+        }
+#if defined(INFERD_CUDA_HAS_MONGRELKV) && defined(FN)
+        if (m.ep > 1) {
+          release(r.get());
+          sink.done(r->id, "error: unsupported_mongrel_kv_runtime: CUDA FN MongrelKV requires EP=1", P + mk_pfx, 0, 0);
+          continue;
+        }
+#endif
+        // Always scrub slot state before hydrating so no prior-tenant GDN/conv/PLE/MTP/SWA state can leak.
+        m.reset_slot(r->slot);
+        std::string herr;
+        int actual_end_pos = 0;
+        std::vector<int> pfx_toks;
+        bool hydrate_ok = false;
+#if defined(INFERD_CUDA_HAS_MONGRELKV) && defined(FN)
+        inferd::cuda_mk::FnGpuTarget tgt;
+        tgt.n_layers = m.n_layers;
+        tgt.hidden = HID;
+        tgt.vocab = VOCAB;
+        tgt.page_tokens = PAGE;
+        tgt.max_ctx = m.max_ctx;
+        tgt.att_kvh = ATT_KVH;
+        tgt.att_d = ATT_D;
+        tgt.idx_d = IDX_D;
+        tgt.qsa_ratio = QSA_RATIO;
+        tgt.hc = HC;
+        tgt.ple_hist = PLE_HIST;
+        tgt.ple_conv_k = 4;
+        tgt.ple_ngram = 3;
+        tgt.ple_index = 1;
+        for (int li = 0; li < m.n_layers; ++li) {
+          if (m.L[li].ple) { tgt.ple_index = li; break; }
+        }
+        tgt.eos = m.eos_id();
+        tgt.gdn_nk = GDN_KH;
+        tgt.gdn_nv = GDN_VH;
+        tgt.gdn_dk = GDN_DK;
+        tgt.gdn_dv = GDN_DV;
+        tgt.gdn_dconv = 4;
+        tgt.kv8 = m.kv8;
+        tgt.state_dtype = m.state_dtype;
+        tgt.has_mtp = m.has_mtp;
+        tgt.kc = m.kc;
+        tgt.vc = m.vc;
+        tgt.idxk.assign(m.idxk.begin(), m.idxk.end());
+        tgt.cbk.assign(m.cbk.begin(), m.cbk.end());
+        tgt.gstate = m.gstate;
+        tgt.cstate.assign(m.cstate.begin(), m.cstate.end());
+        tgt.ple_cs = m.ple_cs;
+        tgt.mtp_prev = m.mtp_prev_ptr();
+        tgt.st = m.st;
+        int ple_t[2] = {tgt.eos, tgt.eos};
+        std::vector<uint16_t> mtp_h;
+        hydrate_ok = inferd::cuda_mk::hydrate_fn_gpu(
+            inferd::cuda_mk::global_policy(), tgt, r->slot, r->pages,
+            r->mongrel_kv_pages, r->mongrel_kv_sys_sha, r->mongrel_kv_salt,
+            actual_end_pos, pfx_toks, ple_t, mtp_h, herr);
+#elif defined(INFERD_CUDA_HAS_MONGRELKV) && defined(GL)
+        inferd::cuda_mk::GlGpuTarget tgt;
+        tgt.n_layers = gl::NL;
+        tgt.hkv = gl::HKV;
+        tgt.dh = gl::DH;
+        tgt.kpage = gl::KPAGE;
+        tgt.max_ctx = m.max_ctx;
+        tgt.max_slots = m.max_slots;
+        tgt.ring_cap = m.ring_cap;
+        tgt.max_rows = m.max_rows;
+        tgt.kc = m.kc;
+        tgt.vc = m.vc;
+        tgt.sidx = m.sidx;
+        tgt.ringk = m.ringk;
+        tgt.ringv = m.ringv;
+        tgt.st = m.st;
+        int swa_min_pos = 0;
+        hydrate_ok = inferd::cuda_mk::hydrate_gl_gpu(
+            inferd::cuda_mk::global_policy(), tgt, r->slot, r->pages,
+            r->mongrel_kv_pages, r->mongrel_kv_sys_sha, r->mongrel_kv_salt,
+            actual_end_pos, pfx_toks, swa_min_pos, herr);
+#else
+        herr = "unsupported_mongrel_kv_runtime: CUDA engine built without <mongrelkv.h>";
+#endif
+        if (!hydrate_ok) {
+          m.reset_slot(r->slot);
+          release(r.get());
+          sink.done(r->id, "error: " + herr, P + mk_pfx, 0, 0);
+          continue;
+        }
+        if (actual_end_pos != mk_pfx || (int)pfx_toks.size() != actual_end_pos) {
+          m.reset_slot(r->slot);
+          release(r.get());
+          sink.done(r->id, "error: MongrelKV hydrated prefix length disagrees with request metadata", P + mk_pfx, 0, 0);
+          continue;
+        }
+        // F2: Commit per-slot metadata (ple_tok / slot_len / swa_min) ONLY AFTER verifying actual_end_pos == mk_pfx.
+#if defined(INFERD_CUDA_HAS_MONGRELKV) && defined(FN)
+        m.set_mongrel_kv_ple_tokens(r->slot, ple_t[0], ple_t[1]);
+#elif defined(INFERD_CUDA_HAS_MONGRELKV) && defined(GL)
+        m.slot_len[r->slot] = actual_end_pos;
+        m.set_mongrel_kv_swa_min(r->slot, swa_min_pos);
+        synthetic_prefix_toks = true;
+#endif
+        if (!pfx_toks.empty()) r->prompt.insert(r->prompt.begin(), pfx_toks.begin(), pfx_toks.end());
+        r->prefilled = r->cached = actual_end_pos;
+      } else if (best) {
         if (L % PAGE) m.copy_page(best->pages[shared], r->pages[shared]);
         m.copy_slot(best->sslot, r->slot);
         if (dr) dr->copy_slot(best->sslot, r->slot);
@@ -1172,7 +1327,11 @@ class Scheduler {
       } else {
         m.reset_slot(r->slot);
       }
-      if (r->pen()) smp.reset_slot(r->slot, r->prompt.data(), r->rep != 1.f ? (int)r->prompt.size() : 0);
+      if (r->pen()) {
+        const int pfx_skip = (r->mongrel_kv && synthetic_prefix_toks) ? r->cached : 0;
+        const int pen_n = r->rep != 1.f ? std::max(0, (int)r->prompt.size() - pfx_skip) : 0;
+        smp.reset_slot(r->slot, pen_n > 0 ? r->prompt.data() + pfx_skip : nullptr, pen_n);
+      }
       r->state = Req::PREFILL;
       running.push_back(r);
     }

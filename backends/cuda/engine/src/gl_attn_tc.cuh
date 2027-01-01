@@ -48,7 +48,8 @@ __device__ __forceinline__ void attn_tc_body(const float* Q, const bf16* G, cons
   const bool live = w < nr;
   const int row = r0 + (live ? w : nr - 1), p = rpos[row];
   const int p0 = rpos[r0], pl = rpos[r0 + nr - 1];
-  const int lo = window ? max(0, p0 - (window - 1)) : 0, hi = pl, mylo = window ? max(0, p - (window - 1)) : 0;
+  const int smin = (window && km.swa_min) ? km.swa_min[slot] : 0;
+  const int lo = window ? max(smin, p0 - (window - 1)) : 0, hi = pl, mylo = window ? max(smin, p - (window - 1)) : 0;
   const float qs = 1.4426950408889634f * rsqrtf((float)DH);
   uint32_t qa[8][4];
   for (int grp = 0; grp < TOK / 4; grp++) {  // Q rows of warps 4 grp .. 4 grp + 3: token, head kh * 16 + j

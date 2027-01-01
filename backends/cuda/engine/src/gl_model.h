@@ -48,6 +48,7 @@ struct KvMap {
   int mp = 0, cap = 0;
   const int *thr = nullptr, *srow0 = nullptr;
   size_t scr0 = 0;
+  const int* swa_min = nullptr;  // optional per-slot minimum valid SWA key position (0 = standard)
 };
 }  // namespace glk
 
@@ -89,6 +90,7 @@ class GlModel {
   // gl_check entry: every slot owns max_ctx positions of pages (identity block table), no snapshot slots.
   void load_linear(const std::string& dir, int max_rows, int max_logits, int max_slots, int max_ctx, int max_chunk);
   void reset_slot(int slot);
+  void set_mongrel_kv_swa_min(int slot, int min_pos);
   void copy_slot(int src, int dst);  // the ring window of the source's committed length (async on st)
   void copy_page(int src, int dst);  // one global K/V page, all global layers
   int forward(const StepHost& h);    // returns logit rows; logits / argmax filled for them (synchronous)
@@ -116,6 +118,8 @@ class GlModel {
   bf16 *xg = nullptr, *yg = nullptr;  // logit rows gathered for their exact recompute under FP4 prefill
   int* d_tab = nullptr;
   int* h_tab = nullptr;  // pinned
+  int* d_swa_min = nullptr;  // [max_slots] minimum valid SWA key position (0 for standard requests)
+  std::vector<int> h_swa_min;
   int *d_tok = nullptr, *d_rseq = nullptr, *d_rpos = nullptr, *d_sslot = nullptr, *d_srow0 = nullptr, *d_bt = nullptr,
       *d_thr = nullptr, *d_lrows = nullptr, *d_tiles1 = nullptr, *d_tiles8 = nullptr, *d_tiles16 = nullptr;
   int T = 0, S = 0, NLR = 0, n_t1 = 0, n_t8 = 0, n_t16 = 0;

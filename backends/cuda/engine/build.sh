@@ -9,6 +9,11 @@ rm -f build/.compile-failed  # cobj's marker (below)
 NVFLAGS="-O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr --expt-extended-lambda -lineinfo \
   -I$CUTLASS/include -I$CUTLASS/tools/util/include -DNDEBUG -Xcompiler=-fno-strict-aliasing \
   -diag-suppress 20012,177,550,186"
+if [ -n "${MONGRELKV_INCLUDE_DIR:-}" ] && [ -f "${MONGRELKV_INCLUDE_DIR}/mongrelkv.h" ]; then
+  NVFLAGS="$NVFLAGS -isystem ${MONGRELKV_INCLUDE_DIR}"
+elif [ -f "../../../../mongrelkv/c/mongrelkv.h" ]; then
+  NVFLAGS="$NVFLAGS -isystem ../../../../mongrelkv/c"
+fi
 # Rebuild rule (19 Dec, refactor lane): an object is rebuilt unless <obj>.key holds the md5 of what built it: the nvcc
 # flags, the source and every header under src/ and tools/ (and the Mac core headers nc_server / nc_check include).
 # Content, not mtimes: rsync -a keeps old mtimes, so a synced .cu older than its object was silently not rebuilt; the

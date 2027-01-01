@@ -54,6 +54,7 @@ cp -p ../metal/tools/nc_hfview.py $D/engine/frontend_nc/ || die "../metal/tools/
 # DeepSeek's memory guard (docs/SPARK.md; production runs it beside both ranks): shipped since 0.7.7 (15 Dec, ds1214)
 mkdir -p $D/engine/tools && cp -p engine/tools/ds_memguard.sh $D/engine/tools/
 (cd engine && find frontend -name '*.py' -not -path '*/__pycache__/*' | cpio -pdm --quiet $D/engine)
+cp -p ../metal/frontend/mongrel_kv_bridge.py $D/engine/frontend/ || die "../metal/frontend/mongrel_kv_bridge.py missing"
 cp -p data/fn_draft_vocab48k.txt $D/data/
 [ -f data/ds_meta.bin ] && cp -p data/ds_meta.bin $D/data/  # DeepSeek's Engram hashing tables (tools/ds_meta.py)
 cp -p tools/ds_meta.py tools/vision_test.py tools/conv_fp8pc.py tools/conv_gguf_q4.py tools/conv_hf_bf16_q4.py $D/tools/

@@ -53,11 +53,27 @@ ap.add_argument("--name", default=None,
                      "default: the checkpoint's canonical id from config.json (profiles.served_name)")
 ap.add_argument("--max-model-len", type=int, default=int(os.environ.get("INFERD_MAX_MODEL_LEN") or 0),
                 help="the engine's context cap (run.sh: INFERD_MAX_MODEL_LEN); 0: unknown")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I (run.sh): our own profiles/ & mongrel_kv_bridge
+import mongrel_kv_bridge as _mongrelkv  # noqa: E402
+_mongrelkv.add_cli_args(ap)
 args = ap.parse_args()
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run with -I (run.sh): our own profiles/
 import profiles  # noqa: E402
 SERVED = [n.strip() for n in (args.name or "").split(",") if n.strip()] or [profiles.served_name(args.model)]
 args.name = SERVED[0]
+try:
+    MONGREL_KV = _mongrelkv.MongrelKvConfig.from_args(
+        args,
+        model_dir=args.model,
+        allow_sparse_swa=False,
+        allow_nonzero_pos_offset=False,
+    )
+    MONGREL_KV_PAGES = (
+        _mongrelkv.MongrelKvPageStore(materialize_root=MONGREL_KV.allowed_dirs[0])
+        if MONGREL_KV.enabled
+        else None
+    )
+except ValueError as _mk_err:
+    sys.exit(f"serve: {_mk_err}")
 def _version():
     """GET /version: a release tarball's build/BUILD-INFO "version" line, else this checkout's release."""
     try:
@@ -1128,6 +1144,35 @@ async def version():
     return {"version": VERSION, "engine": "inferd"}
 
 
+@app.get("/props")
+async def props():
+    return _mongrelkv.props_payload(MONGREL_KV, MONGREL_KV_PAGES, model_id=args.name)
+
+
+@app.post("/v1/mongrelkv/pages")
+async def mongrelkv_put_page(req: Request):
+    raw = await req.body()
+    try:
+        return _mongrelkv.put_page_request(
+            MONGREL_KV,
+            MONGREL_KV_PAGES,
+            raw,
+            content_type=req.headers.get("content-type", ""),
+            headers=req.headers,
+        )
+    except _mongrelkv.MongrelKvHttpError as e:
+        return ApiError(e.status, e.message, e.code, param=e.param).response()
+
+
+@app.delete("/v1/mongrelkv/pages/{handle}")
+async def mongrelkv_delete_page(handle: str, req: Request):
+    try:
+        code, payload = _mongrelkv.delete_page_request(MONGREL_KV, MONGREL_KV_PAGES, handle, headers=req.headers)
+        return JSONResponse(payload, status_code=code)
+    except _mongrelkv.MongrelKvHttpError as e:
+        return ApiError(e.status, e.message, e.code, param=e.param).response()
+
+
 # Endpoints vLLM serves that inferd does not (pooling, scoring, audio, LoRA, the Responses API): a clean 501 with an
 # OpenAI-style error, never a 404 HTML page or a hang (docs/API-COMPAT.md).
 _UNSUPPORTED = {
@@ -1751,8 +1796,10 @@ def render(body):
     tools = body.get("tools")
     body = {**body, "messages": _template_messages(body["messages"])}
     force = body.get("_force")  # tool_choice required / named: the call's opening markup, thinking off
-    if force:
+    if force or body.get("_mongrel_kv") is not None:
         kw["enable_thinking"] = False
+        if body.get("_mongrel_kv") is not None:
+            kw["reasoning_effort"] = "none"
     thinking = kw.get("enable_thinking", True)
     if QWEN4_SAMPLING and kw.get("reasoning_effort") in ("off", "none"):
         thinking = False  # template_kw turns these into thinking off: the reply must not be split as reasoning
@@ -1845,6 +1892,8 @@ def render(body):
         fin = [p for p in snap_points(out["tokens"], False) if p not in out.get("snap_at", [])][-1:]
         if fin and fin[0] >= PACK_SNAP_MIN and fin[0] > max(out.get("snap_at", [0])):  # a long prefix before the final turn
             out["snap_at"] = out.get("snap_at", []) + fin
+    if body.get("_mongrel_kv") is not None and PROFILE and getattr(PROFILE, "thinks", None) and PROFILE.thinks(kw):
+        out["_thinks"] = 1
     if tb:
         out["_think_end"] = _tb_end(thinking, kw, agp, cont)
     return out, thinking
@@ -2705,10 +2754,11 @@ def v_policy(b):
     return pol
 
 
-def check_chat(b):
+def check_chat(b, headers=None):
     """Validate a /v1/chat/completions body (in place; raises ApiError)."""
     b.pop("_grammar", None)  # internal (structured_chat -> complete): never from a client
     b.pop("_force", None)    # internal (tool_choice)
+    b.pop("_mongrel_kv", None)  # internal (validated MongrelKV prefix): never from a client
     v_type(b, "model", str, "a string")
     v_messages(b.get("messages"))
     v_type(b, "stream", bool, "true or false")
@@ -2756,11 +2806,27 @@ def check_chat(b):
     if (b.get("n") or 1) > 1 and b.get("response_format") is not None and \
             (b["response_format"].get("type") or "text") != "text":
         raise _bad("n", "n > 1 with structured output is not supported", "unsupported")
+    if _mongrelkv.has_mongrel_kv_fields(b):
+        try:
+            b["_mongrel_kv"] = _mongrelkv.validate_chat_request(
+                MONGREL_KV,
+                b,
+                max_model_len=args.max_model_len or LIM.prompt_tokens,
+                page_store=MONGREL_KV_PAGES,
+                headers=headers,
+            )
+        except _mongrelkv.MongrelKvHttpError as e:
+            raise ApiError(e.status, e.message, e.code, param=e.param) from None
     return b
 
 
 def check_context_body(b):
     """Validate a POST /v1/contexts body (raises ApiError)."""
+    if _mongrelkv.has_mongrel_kv_fields(b):
+        try:
+            _mongrelkv.reject_unsupported_endpoint(MONGREL_KV, b, "/v1/contexts")
+        except _mongrelkv.MongrelKvHttpError as e:
+            raise ApiError(e.status, e.message, e.code, param=e.param) from None
     for k in ("name", "id"):
         if b.get(k) is not None:
             v_name(b[k], k)
@@ -3263,7 +3329,7 @@ def _echo_id(resp, xr):
 async def chat(req: Request):
     _client_receive.set(req.receive)  # complete() watches it for http.disconnect while it waits (R07)
     try:
-        body = check_chat(await read_json(req))  # one validation boundary (Codex review R03)
+        body = check_chat(await read_json(req), headers=req.headers)  # one validation boundary (Codex review R03)
     except ApiError as e:
         return e.response()
     xr = _request_id(req, body)
@@ -3291,6 +3357,12 @@ async def chat(req: Request):
 def check_completion(b):
     b.pop("_grammar", None)
     b.pop("_force", None)
+    b.pop("_mongrel_kv", None)
+    if _mongrelkv.has_mongrel_kv_fields(b):
+        try:
+            _mongrelkv.reject_unsupported_endpoint(MONGREL_KV, b, "/v1/completions")
+        except _mongrelkv.MongrelKvHttpError as e:
+            raise ApiError(e.status, e.message, e.code, param=e.param) from None
     v_type(b, "model", str, "a string")
     pr = b.get("prompt")
     if isinstance(pr, str) or (isinstance(pr, list) and pr and all(isinstance(x, int) and not isinstance(x, bool)
@@ -3673,6 +3745,7 @@ async def complete(body, prompts=None):
         return e.response()
     except (ValueError, TemplateError, TypeError, KeyError) as e:  # the chat template rejects the messages / effort
         return _bad_request(e)
+    mk_prefix = body.get("_mongrel_kv")
     trunc = body.get("truncate_prompt_tokens")  # vLLM: keep the last k prompt tokens (-1: the model's limit)
     for prompt in prompts:
         if trunc is not None:
@@ -3685,7 +3758,7 @@ async def complete(body, prompts=None):
                 prompt.pop("snap_at", None)
                 if "text" in prompt:
                     prompt["text"] = tok.decode(prompt["tokens"], skip_special_tokens=False)
-        n_prompt = len(prompt.get("tokens", []))
+        n_prompt = len(prompt.get("tokens", [])) + (mk_prefix.end_pos if mk_prefix is not None else 0)
         if n_prompt > LIM.prompt_tokens:
             return ApiError(400, f"prompt is {n_prompt} tokens; the limit is {LIM.prompt_tokens} "
                             "(INFERD_MAX_PROMPT_TOKENS)", "context_length_exceeded").response()
@@ -3770,10 +3843,22 @@ async def complete(body, prompts=None):
     policy = {**body, **(body.get("inferd") or {})}
     # Cache lifetime: "session" names the agent (its latest turn is kept longest, and goes to SSD before it leaves
     # memory); "cache": "drop" keeps nothing of this request (one-off agents: memory stays flat).
-    no_cache = policy.get("cache") == "drop"
+    no_cache = policy.get("cache") == "drop" or mk_prefix is not None
     if no_cache:
         gen["no_cache"] = 1
-    session = policy.get("session")  # validated: 1..128 characters, never truncated
+    # Fail closed if any chat template or profile still opened thinking mode for MongrelKV.
+    if mk_prefix is not None and (thinking or any(p.pop("_thinks", None) for p in prompts)):
+        return ApiError(
+            400,
+            "rendered chat template opened thinking mode, which cannot be combined with MongrelKV injection",
+            "invalid_mongrel_kv_request",
+            param="mongrel_kv_page",
+        ).response()
+    if mk_prefix is not None:
+        for p in prompts:
+            p.pop("snap_at", None)
+        gen.update(mk_prefix.to_engine_fields())
+    session = None if mk_prefix is not None else policy.get("session")  # validated: 1..128 characters, never truncated
     keeps = not thinking or (GEN_SNAP_THINK and (body.get("chat_template_kwargs") or {}).get("preserve_thinking") is not False)
     if GEN_SNAP and keeps and not no_cache:  # the next turn re-renders this answer token for token: snapshot while decoding
         gen["gen_snap"] = 1
@@ -3798,10 +3883,14 @@ async def complete(body, prompts=None):
             gen["think_budget"] = {"at": at, "end": end_id, "force": force_ids}
             tb = {"budget": tbn, "cut_at": at, "end": end_id}
     for prompt in prompts:
-        n_prompt = len(prompt.get("tokens", []))
+        n_prompt = len(prompt.get("tokens", [])) + (mk_prefix.end_pos if mk_prefix is not None else 0)
         if gen.get("max_context") and n_prompt >= gen["max_context"]:
             return JSONResponse({"error": {"message": f"prompt is {n_prompt} tokens, max_context is "
                                            f"{gen['max_context']}", "type": "invalid_request_error",
+                                           "code": "context_length_exceeded"}}, status_code=400)
+        if mk_prefix is not None and args.max_model_len and n_prompt >= args.max_model_len:
+            return JSONResponse({"error": {"message": f"prompt is {n_prompt} tokens, max_model_len is "
+                                           f"{args.max_model_len}", "type": "invalid_request_error",
                                            "code": "context_length_exceeded"}}, status_code=400)
     n = int(body.get("n") or 1)
     gens = []  # one engine request per choice
@@ -4247,9 +4336,13 @@ async def structured_chat(body):
     try:
         spec = structured.parse_response_format(body["response_format"])
         policy = {**body, **(body.get("inferd") or {})}
-        retries = int(policy.get("json_retries", structured.DEFAULT_RETRIES))
+        has_explicit_retries = "json_retries" in body or "json_retries" in (body.get("inferd") or {})
+        retries = int(policy.get("json_retries", 0 if body.get("_mongrel_kv") is not None else structured.DEFAULT_RETRIES))
         if not 0 <= retries <= structured.MAX_RETRIES:
             raise ValueError(f"json_retries must be 0..{structured.MAX_RETRIES}")
+        if body.get("_mongrel_kv") is not None and spec is not None and (retries > 0 or (has_explicit_retries and retries != 0)):
+            return ApiError(400, "json_retries > 0 cannot be combined with MongrelKV injection",
+                            "invalid_mongrel_kv_request", param="json_retries").response()
     except (ValueError, TypeError) as e:
         return JSONResponse({"error": {"message": str(e), "type": "invalid_request_error",
                                        "param": "response_format"}}, status_code=400)

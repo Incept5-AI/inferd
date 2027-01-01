@@ -43,6 +43,12 @@
 #include "../src/core/scheduler.h"
 #include "../src/registry.h"
 #include "../src/spec/make.h"
+#if defined(__has_include) && __has_include(<mongrelkv.h>)
+#define INFERD_HAS_MONGRELKV 1
+#define MONGRELKV_STATIC
+#define MONGRELKV_IMPLEMENTATION
+#include "../src/inferd_mongrelkv.h"
+#endif
 #include "../src/core/protocol.h"
 #include "sched_engine.h"  // server.mm's request handling and srv::Engine (S7d; moved in S8)
 #include "../src/backend/metal/backend.h"
@@ -548,6 +554,26 @@ int main(int argc, char** argv) {
     const int ls = srv::listen_unix(argv[2], 4, true);  // 0600: the engine socket is for this user only (Codex review F13)
     if (ls < 0) return 1;
     printf("inferd: listening on %s\n", argv[2]);
+
+    // Opt-in MongrelKV v1/v2 native hydration (disabled by default unless INFERD_MONGREL_KV_DIR is set).
+#ifdef INFERD_HAS_MONGRELKV
+    try {
+      auto mk_pol = inferd::mongrelkv::Policy::from_knobs();
+      if (mk_pol.enabled()) {
+        const size_t n_dirs = mk_pol.allowed_dirs.size();
+        mk_pol.load_model_dir_base_fingerprint(argv[1]);
+        const uint32_t ple_ng = q.ngram.ngram > 0 ? static_cast<uint32_t>(q.ngram.ngram) : 3u;
+        auto mk_tgt = inferd::mongrelkv::TargetSpec::from_qwen35_config(
+            q.cfg, mi.kv8, mi.kv4, mi.state_bf16, ple_ng, static_cast<uint32_t>(max_ctx));
+        sch.mongrel_kv_hydrate = inferd::mongrelkv::make_scheduler_hydrator(
+            std::move(mk_pol), std::move(mk_tgt), q.cfg.qsa_chunks(mi.kv8), q.cfg.qsa_ratio);
+        printf("inferd: MongrelKV opt-in hydration enabled (%zu allowed dir(s), target %s)\n", n_dirs, mi.family.c_str());
+      }
+    } catch (const std::exception& e) {
+      fprintf(stderr, "inferd: MongrelKV configuration error: %s\n", e.what());
+      return 1;
+    }
+#endif
 
     // The request loop: srv::serve with the core Scheduler as its srv::Engine (S7d; tools/sched_engine.h since S8: the
     // request handling and the engine, shared with tools/schedloop_test.mm).

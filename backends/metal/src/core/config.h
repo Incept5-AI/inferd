@@ -771,7 +771,19 @@ constexpr double kBig = 1e18;
   X(INFERD_VISION_FEATURE_CACHE_MIB, Frontend, None, Str, 0, "", -kBig, kBig, "front end: vision feature cache (MiB, default 256)") X(VISION_RETRY_S, Frontend, None, Str, 0, "", -kBig, kBig, "front end: vision tower retry interval after the back-off (s, default 300)") \
   X(INK_VISION_F32, Frontend, None, Str, 0, "", -kBig, kBig, "front end (checks only): the Inkling vision tower in f32") X(INFERD_CACHE, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: cache directory (GGUF views)") \
   X(INFERD_METAL_GIB, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: override the Metal GPU budget used for sizing (GiB)") X(INFERD_OVER_BUDGET, Frontend, None, Str, 0, "", -kBig, kBig, "run.sh: start a model over this Mac's budget anyway (= --over-budget)") \
-  X(INFERD_ANY_PYTHON, Frontend, None, Str, 0, "", -kBig, kBig, "install.sh: accept a Python other than 3.12") X(INFERD_UNPINNED, Frontend, None, Str, 0, "", -kBig, kBig, "install.sh: the repository's current main instead of the pinned release")
+  X(INFERD_ANY_PYTHON, Frontend, None, Str, 0, "", -kBig, kBig, "install.sh: accept a Python other than 3.12") X(INFERD_UNPINNED, Frontend, None, Str, 0, "", -kBig, kBig, "install.sh: the repository's current main instead of the pinned release") \
+  /* ---- opt-in MongrelKV binary page loading (disabled by default; fail closed) ---- */ \
+  X(INFERD_MONGREL_KV_DIR, Frontend, None, Str, 0, "", -kBig, kBig, "opt-in MongrelKV allowed directories (colon-separated; empty = disabled)") \
+  X(INFERD_MONGREL_KV_EXPECTED_BASE_FP, Frontend, None, Str, 0, "", -kBig, kBig, "required 64-hex base_fingerprint vo_basis_sha256 for MongrelKV manifests") \
+  X(INFERD_MONGREL_KV_EXPECTED_SYS_SHA, Frontend, None, Str, 0, "", -kBig, kBig, "required 64-hex system_prompt_sha256 for MongrelKV manifests") \
+  X(INFERD_MONGREL_KV_HMAC_KEY_ENV, Frontend, None, Str, 0, "", -kBig, kBig, "env var holding HMAC-SHA256 key for MongrelKV manifests") \
+  X(INFERD_MONGREL_KV_HMAC_KEY_FILE, Frontend, None, Str, 0, "", -kBig, kBig, "path to 0600 file holding HMAC-SHA256 key for MongrelKV manifests") \
+  X(INFERD_MONGREL_KV_REQUIRE_MANIFEST, Frontend, None, Flag, 0, "", 0, 1, "require a verified .manifest.json sidecar on every MongrelKV page") \
+  X(INFERD_MONGREL_KV_REQUIRE_CHECKSUM, Frontend, None, Flag, 0, "", 0, 1, "require a verified combined .raw plus page checksum on every MongrelKV manifest") \
+  X(INFERD_MONGREL_KV_REQUIRE_SYS_SHA, Frontend, None, Flag, 0, "", 0, 1, "require manifest system_prompt_sha256 binding on every MongrelKV request") \
+  X(INFERD_MONGREL_KV_REQUIRE_BASE_FP, Frontend, None, Flag, 0, "", 0, 1, "require manifest base_fingerprint binding on every MongrelKV request") \
+  X(INFERD_MONGREL_KV_STRICT_BOLT, Frontend, None, Flag, 0, "", 0, 1, "enforce strict Bolt E4B sparse geometry on MKKV pages") \
+  X(MONGRELKV_CONFORMANCE_DIR, Tool, None, Str, 0, "", -kBig, kBig, "path to canonical MongrelKV conformance directory for host tests")
 // clang-format on
 
 enum class K : uint16_t {
@@ -820,6 +832,16 @@ inline const char* raw(K k) {
   uint8_t z = 0;
   g_seen[(size_t)k].how.compare_exchange_strong(z, 1, std::memory_order_relaxed);
   return env(k);
+}
+// Indirect secret-env lookup (e.g. INFERD_MONGREL_KV_HMAC_KEY_ENV): validates POSIX identifier syntax so all getenv
+// calls remain centralized in src/core/config.h (tools/knob_lint.py).
+inline const char* secret_env(const char* name) {
+  if (!name || !*name) return nullptr;
+  const auto is_lead = [](unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
+  const auto is_cont = [&](unsigned char c) { return is_lead(c) || (c >= '0' && c <= '9'); };
+  if (!is_lead(static_cast<unsigned char>(name[0]))) return nullptr;
+  for (size_t i = 1; name[i]; ++i) if (!is_cont(static_cast<unsigned char>(name[i]))) return nullptr;
+  return getenv(name);
 }
 inline bool set(K k) { return raw(k) != nullptr; }
 // Set by the user (environment), not by the preset layer: for meta-options that turn on knobs a preset

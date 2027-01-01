@@ -184,12 +184,13 @@ __global__ void __launch_bounds__(TR * GQ * 4) k_attn(const float* Q, const bf16
   const bool live = ri < nr;
   const int row = r0 + (live ? ri : 0), sq = rseq[r0], slot = sslot[sq];
   const int p = rpos[row], p0 = rpos[r0], pl = rpos[r0 + nr - 1];
-  int lo = window ? max(0, p0 - (window - 1)) : 0, hi = pl;
+  const int smin = (window && km.swa_min) ? km.swa_min[slot] : 0;
+  int lo = window ? max(smin, p0 - (window - 1)) : 0, hi = pl;
   if (part) {  // split-K (decode rows of long contexts): this block's slice of the keys, blockIdx.z of gridDim.z
     lo += blockIdx.z * chunk;
     hi = min(hi, lo + chunk - 1);
   }
-  const int mylo = window ? max(0, p - (window - 1)) : 0;
+  const int mylo = window ? max(smin, p - (window - 1)) : 0;
   float q[32], acc[32];
   const float sc = rsqrtf((float)DH);
 #pragma unroll
@@ -293,9 +294,10 @@ __global__ void __launch_bounds__(TOK * 32) k_attn_tree(const float* Q, const ui
   const int row = r0 + (live ? w : nr - 1), p = rpos[row], proot = rpos[root];
   const unsigned long long am = anc[row];
   // context keys of this split: [lo, hi] within [lo0, proot - 1]
-  const int lo0 = window ? max(0, proot - (window - 1)) : 0, hi0 = proot - 1;  // the root's window is the widest
+  const int smin = (window && km.swa_min) ? km.swa_min[slot] : 0;
+  const int lo0 = window ? max(smin, proot - (window - 1)) : 0, hi0 = proot - 1;  // the root's window is the widest
   int lo = lo0 + z * chunk, hi = min(hi0, lo + chunk - 1);
-  const int mylo = window ? max(0, p - (window - 1)) : 0;
+  const int mylo = window ? max(smin, p - (window - 1)) : 0;
   const bool tree_here = z == nz - 1;
   const float qs = 1.4426950408889634f * rsqrtf((float)DH);
   uint32_t qa[8][4];
@@ -867,6 +869,9 @@ void GlModel::init(const std::string& dir_) {
     else { sidx[l] = ns; kc[l] = ringk + ns * ring_app; vc[l] = ringv + ns * ring_app; ns++; }
   }
   slot_len.assign(max_slots + n_snap, 0);
+  h_swa_min.assign(max_slots, 0);
+  d_swa_min = dalloc<int>(max_slots);
+  CK(cudaMemset(d_swa_min, 0, (size_t)max_slots * sizeof(int)));
   // token trees: per layer K / V scratch by step row, the partials of the tree rows, the ancestor masks
   max_tree = std::min(max_rows, std::max(1, env_int("GL_TREE_ROWS", 256)));
   tk.assign(NL, nullptr); tv.assign(NL, nullptr);
@@ -906,6 +911,7 @@ void GlModel::enable_spec() {
 void GlModel::copy_slot(int src, int dst) {
   const int Ls = slot_len[src], lo = std::max(0, Ls - (WIN - 1));
   slot_len[dst] = Ls;
+  if (dst >= 0 && dst < max_slots && h_swa_min[dst] != 0) set_mongrel_kv_swa_min(dst, 0);
   const size_t rowb = (size_t)KVC * 2;
   const size_t ring_app = ((size_t)max_slots * ring_cap + max_rows) * rowb, snap_app = (size_t)n_snap * SNAP_RING * rowb;
   const bool ssnap = src >= max_slots, dsnap = dst >= max_slots;
@@ -928,7 +934,17 @@ void GlModel::copy_page(int src, int dst) {
   }
 }
 
-void GlModel::reset_slot(int s) { slot_len[s] = 0; }  // attention only: nothing to clear (positions are overwritten)
+void GlModel::set_mongrel_kv_swa_min(int s, int min_pos) {
+  if (s < 0 || s >= max_slots) return;
+  if (h_swa_min[s] == min_pos) return;
+  h_swa_min[s] = min_pos;
+  CK(cudaMemcpyAsync(d_swa_min + s, &h_swa_min[s], sizeof(int), cudaMemcpyHostToDevice, st));
+}
+
+void GlModel::reset_slot(int s) {
+  slot_len[s] = 0;
+  if (s >= 0 && s < max_slots && h_swa_min[s] != 0) set_mongrel_kv_swa_min(s, 0);
+}  // attention only: nothing to clear (positions are overwritten)
 
 // ------------------------------------------------------------------------------------------------- the step
 void GlModel::set_step(const StepHost& h) {
@@ -1034,7 +1050,7 @@ void GlModel::set_step(const StepHost& h) {
 glk::KvMap GlModel::kvmap(bool global) const {
   glk::KvMap km;
   if (global) { km.bt = d_bt; km.mp = max_pages; }
-  else { km.cap = ring_cap; km.thr = d_thr; km.srow0 = d_srow0; km.scr0 = (size_t)max_slots * ring_cap; }
+  else { km.cap = ring_cap; km.thr = d_thr; km.srow0 = d_srow0; km.scr0 = (size_t)max_slots * ring_cap; km.swa_min = d_swa_min; }
   return km;
 }
 

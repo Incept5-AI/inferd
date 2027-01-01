@@ -36,6 +36,24 @@
 #include "step.h"
 #include "tree.h"
 
+struct MongrelKvPageSpec {
+  std::string path;
+  std::string manifest_path;
+  std::string raw_path;
+  bool has_pos_offset = false;
+  uint32_t pos_offset = 0;
+  bool has_expected_crc32 = false;
+  uint32_t expected_crc32 = 0;
+  std::string expected_sha256;
+  std::string expected_system_prompt_sha256;
+  std::string expected_base_fingerprint;
+  std::string expected_model_fingerprint;
+  std::string expected_tokenizer_fingerprint;
+  std::string expected_adapter_fingerprint;
+  std::string expected_prefix_token_sha256;
+  std::string tenant_id;
+};
+
 struct Request {
   uint64_t id;
   std::vector<int> prompt;
@@ -88,6 +106,12 @@ struct Request {
   // evicted after other cached prefixes (and goes to the SSD tier first when there is one).
   bool prefill_only = false, no_cache = false, ctx_pin = false, ctx_ssd = false;
   std::string ctx_name, session;
+  // Opt-in MongrelKV isolation (disabled by default): isolated from PrefixCache, Agent-Contexts, Sessions, and SpillTier.
+  bool mongrel_kv = false;
+  int mongrel_kv_prefix_tokens = 0;  // end position (start_pos + total_tokens) of the hydrated prefix
+  std::string mongrel_kv_salt;
+  std::string mongrel_kv_sys_sha;
+  std::vector<MongrelKvPageSpec> mongrel_kv_pages;
   // OpenAI / vLLM extras (docs/API-COMPAT.md; src/core/logits_proc.h, the one implementation every server shares).
   // Processing (allowed_token_ids, bad_words, logit_bias, min_tokens, the three penalties, min_p) is applied to the
   // target's logits on the host sampler in vLLM's order. A processed request is never speculated (one token per step;
@@ -279,13 +303,17 @@ struct Scheduler {
     // Blocks this sequence will hold by the end of its turn, with up to `reserve` generated tokens.
     int target_blocks(int reserve) const {
       // context so far plus the remaining output allowance (capped by the reserve)
-      int base = (int)tokens.size() + std::min(std::max(0, req.max_tokens - generated), reserve) + kMaxBlock + 1;
+      const int pfx = (req.mongrel_kv && computed == 0) ? req.mongrel_kv_prefix_tokens : 0;
+      int base = (int)tokens.size() + pfx + std::min(std::max(0, req.max_tokens - generated), reserve) + kMaxBlock + 1;
       return std::max((int)blocks.size(), (base + KV_BLOCK - 1) / KV_BLOCK);
     }
   };
   std::deque<Seq> waiting;
   std::vector<Seq> running;
   std::function<void(const Event&)> emit;
+  // Opt-in MongrelKV hydrator wired by the server (nullptr when disabled -> fail closed with zero standard-path cost).
+  // Hydrates model caches via core::CacheView::block_regions/slot_regions, returning "" on success or an error string.
+  std::function<std::string(Seq&, Model&, int&, std::vector<int>&)> mongrel_kv_hydrate;
 
   // The one drafter (src/core/drafter.h; refactor P13), and its typed views for the drafter-specific planning: d =
   // the block drafter, DFlash2 (block policy, tuner, token trees, SPEC_FILL, its block scratch), mtp = Flash-Next's MTP
@@ -996,6 +1024,20 @@ struct Scheduler {
       return "bad request: temperature must be >= 0 and top_p in [0, 1]";
     if (std::string why = lproc::check(r.proc, V); !why.empty()) return "bad request: " + why;
     if (r.ctx_ssd && !spill) return "error: persist ssd needs the SSD tier (SPILL_DIR)";  // R05: never acknowledged
+    if (r.mongrel_kv) {
+      if (r.prefill_only || r.ctx_pin || r.ctx_ssd || !r.ctx_name.empty() || !r.session.empty())
+        return "bad request: MongrelKV requests cannot be saved as Agent-Contexts, attached to sessions, or spilled to SSD";
+      if (images > 0) return "bad request: multimodal images cannot be combined with MongrelKV";
+      if (r.mongrel_kv_prefix_tokens < 0) return "bad request: negative mongrel_kv_prefix_tokens";
+      if (r.mongrel_kv_pages.empty()) return "bad request: MongrelKV request requires at least one page spec";
+      if (r.mongrel_kv_salt.size() != 74 || r.mongrel_kv_salt.rfind("mongrelkv:", 0) != 0)
+        return "bad request: MongrelKV request requires valid mongrelkv:<64-hex> isolation salt";
+      for (size_t i = 10; i < 74; ++i) {
+        const unsigned char c = static_cast<unsigned char>(r.mongrel_kv_salt[i]);
+        const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!is_hex) return "bad request: MongrelKV request requires valid mongrelkv:<64-hex> isolation salt";
+      }
+    }
     return "";
   }
 
@@ -1028,11 +1070,17 @@ struct Scheduler {
         return;
       }
     }
+    if (s.req.mongrel_kv) {
+      s.req.no_cache = true;
+      s.req.gen_snap = false;
+      s.req.snap_hints.clear();
+    }
     if (s.req.prefill_only || s.req.no_cache) s.req.gen_snap = false;
     if (s.req.max_context > 0) {
-      const int room = s.req.max_context - (int)s.tokens.size();
+      const int pfx = s.req.mongrel_kv ? s.req.mongrel_kv_prefix_tokens : 0;
+      const int room = s.req.max_context - ((int)s.tokens.size() + pfx);
       if (room <= 0) {
-        emit(Event{s.req.id, {}, true, "error: prompt exceeds max_context", (int)s.tokens.size(), 0, 0});
+        emit(Event{s.req.id, {}, true, "error: prompt exceeds max_context", (int)s.tokens.size() + pfx, 0, 0});
         return;
       }
       s.req.max_tokens = std::min(s.req.max_tokens, room);
@@ -1045,7 +1093,7 @@ struct Scheduler {
     if (drafter && s.req.temperature > 0 &&
         !sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, mspec.vtop_k) && !s.req.spec_truncate)
       stat_spec_refused++;
-    s.spec_ok = drafter &&
+    s.spec_ok = drafter && !s.req.mongrel_kv &&
                 (s.req.temperature <= 0 ||
                  (spec_sample && (sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, mspec.vtop_k) ||
                                   s.req.spec_truncate))) &&
@@ -1140,6 +1188,7 @@ struct Scheduler {
     wait_hold.clear();
     if (hold_wait <= 0 || stateless) return;
     for (auto& w : waiting) {
+      if (w.req.mongrel_kv) { w.hold_node = -1; continue; }
       const int P = (int)w.tokens.size();
       int parent = -1, best = -1;
       for (int depth = 0; (depth + 1) * KV_BLOCK < P + (int)w.req.prefill_only; depth++) {
@@ -1582,8 +1631,9 @@ struct Scheduler {
 
   int fanout_min = knob::i(KN::FANOUT_MIN);  // shared tokens worth waiting for
   bool wait_for_leader(const Seq& s, int P, int cached_blocks) {
+    if (s.req.mongrel_kv) return false;
     for (auto& r : running) {
-      if (!r.prefilling()) continue;
+      if (!r.prefilling() || r.req.mongrel_kv) continue;
       const int rp = (int)r.tokens.size();
       int c = 0;
       while ((c + 1) * KV_BLOCK < P && (c + 1) * KV_BLOCK <= rp &&
@@ -1838,6 +1888,11 @@ struct Scheduler {
     return v;
   }
   void preempt(size_t i) {
+    if (running[i].req.mongrel_kv) {
+      // Never silently discard an externally injected MongrelKV state/prefix or re-read an evicted cache file.
+      finish(i, "error: MongrelKV request cannot be preempted below immutable injected prefix");
+      return;
+    }
     cap_release(running[i]);
     Seq s = std::move(running[i]);
     running.erase(running.begin() + i);
@@ -1915,6 +1970,8 @@ struct Scheduler {
     while (qi < waiting.size() && (int)running.size() < max_running) {
       Seq& s = waiting[qi];
       int P = (int)s.tokens.size();
+      const long mk_pfx = s.req.mongrel_kv ? (long)s.req.mongrel_kv_prefix_tokens : 0L;
+      const long eff_prompt = (long)s.req.prompt.size() + mk_pfx;
       // The original contract, prompt + output limit (after a preemption P also holds the output so far: Codex R05),
       // against the exact limit (Codex R02: the block-rounded test admitted more than the block table holds).
       const long limit = ctx_limit > 0 ? std::min<long>(ctx_limit, (long)(mcap.max_blocks - 1) * KV_BLOCK) : (long)(mcap.max_blocks - 1) * KV_BLOCK;
@@ -1922,27 +1979,28 @@ struct Scheduler {
       // there with "length"), as llama.cpp and most OpenAI-style servers do: refusing it failed every feedback round of
       // languages-benchmark at a 30k cap in a 32k window (2026-11-02). CLAMP_MAX_TOKENS=0 restores the refusal.
       static const bool clamp = knob::on(KN::CLAMP_MAX_TOKENS);
-      if (clamp && (long)s.req.prompt.size() < limit && (long)s.req.prompt.size() + std::max(0, s.req.max_tokens) > limit)
-        s.req.max_tokens = (int)(limit - (long)s.req.prompt.size());
-      const long total = (long)s.req.prompt.size() + std::max(0, s.req.max_tokens);
+      if (clamp && eff_prompt < limit && eff_prompt + std::max(0, s.req.max_tokens) > limit)
+        s.req.max_tokens = (int)(limit - eff_prompt);
+      const long total = eff_prompt + std::max(0, s.req.max_tokens);
       // A prompt the whole KV pool cannot hold (q4-gap, 16 Dec 2026): refused here with the pool's size, where it was
       // admitted and then never placed (a 32 GB M6, exact, Qwen4 GGUF: a 368-block pool against a 20,480-token max_ctx,
       // every 16k request came back as an empty reply with no error). Requests that fit are untouched.
       const long pool_tok = ((long)(ek ? ek->max_ext * ek->E : mcap.n_blocks) - 1) * KV_BLOCK;
-      if (total <= limit && (long)s.req.prompt.size() >= pool_tok) {
-        const std::string msg = "error: context too long (the prompt is " + std::to_string(s.req.prompt.size()) +
+      if (total <= limit && eff_prompt >= pool_tok) {
+        const std::string msg = "error: context too long (the prompt is " + std::to_string(eff_prompt) +
                                 " tokens; this server's KV pool holds " + std::to_string(pool_tok) + ")";
-        emit(Event{s.req.id, {}, true, msg, P, 0, 0});
+        emit(Event{s.req.id, {}, true, msg, (int)eff_prompt, 0, 0});
         release_wait_hold(waiting[qi]);
         waiting.erase(waiting.begin() + qi);
         continue;
       }
-      if (clamp && total <= limit && total > pool_tok) s.req.max_tokens = (int)(pool_tok - (long)s.req.prompt.size());
+      if (clamp && total <= limit && total > pool_tok) s.req.max_tokens = (int)(pool_tok - eff_prompt);
       const char* why = total > limit ? "error: context too long"
                         : mi.exact_ctx_limited && !qwen4_long && total > qwen4_exact ? "error: context too long (Flash-Next with QSA=0: 2,048 tokens without the sparse indexer; FN_ALLOW_LONG=1 runs it inexactly)"
+                        : (s.req.mongrel_kv && !mongrel_kv_hydrate) ? "error: unsupported_mongrel_kv_runtime: engine has no MongrelKV hydrator enabled"
                         : nullptr;
       if (why) {
-        emit(Event{s.req.id, {}, true, why, P, 0, 0});
+        emit(Event{s.req.id, {}, true, why, (int)eff_prompt, 0, 0});
         release_wait_hold(waiting[qi]);
         waiting.erase(waiting.begin() + qi);
         continue;
@@ -1955,6 +2013,7 @@ struct Scheduler {
         int parent = -1, depth = 0;
         best_node = -1, best_depth = 0;
         path.clear();
+        if (s.req.mongrel_kv) return;  // Isolated from PrefixCache: never matches standard text-prefix trie blocks.
         // (A saved context may match whole: it computes nothing and samples nothing.)
         while ((depth + 1) * KV_BLOCK < P + (int)s.req.prefill_only) {
           int id = cache.find(parent, s.tokens.data() + depth * KV_BLOCK);
@@ -1989,7 +2048,7 @@ struct Scheduler {
         if (!evict(0, 1, best_node)) { adm_why = "evict"; if (blocked()) continue; break; }
         walk();
       }
-      if (spill) {
+      if (spill && !s.req.mongrel_kv) {
         size_t before = spill->n_restored;
         restore_spilled(s, path, best_depth);
         if (spill->n_restored != before) walk();
@@ -2019,11 +2078,64 @@ struct Scheduler {
           continue;
         }
       }
-      if (fanout_min > 0 && wait_for_leader(s, P, best_depth)) { adm_why = "leader"; if (blocked()) continue; break; }
+      if (!s.req.mongrel_kv && fanout_min > 0 && wait_for_leader(s, P, best_depth)) { adm_why = "leader"; if (blocked()) continue; break; }
       s.slot = free_slots.back();
       free_slots.pop_back();
       const int was_cached = s.cached;
-      if (best_node >= 0) {
+      if (s.req.mongrel_kv) {
+        const int n_pfx_blocks = (s.req.mongrel_kv_prefix_tokens + KV_BLOCK - 1) / KV_BLOCK;
+        bool blk_ok = true;
+        for (int bi = 0; bi < n_pfx_blocks; ++bi) {
+          const int b = alloc_block(next_block_hint(s.blocks));
+          if (b < 0) { blk_ok = false; break; }
+          s.blocks.push_back(b);
+        }
+        if (!blk_ok) {
+          for (int b : s.blocks) unref_block(b);
+          s.blocks.clear();
+          free_slots.push_back(s.slot);
+          s.slot = -1;
+          if (running.empty()) {
+            emit(Event{s.req.id, {}, true, "error: KV pool exhausted", (int)eff_prompt, 0, 0});
+            release_wait_hold(waiting[qi]);
+            waiting.erase(waiting.begin() + qi);
+            continue;
+          }
+          adm_why = "fit";
+          if (blocked()) continue;
+          break;
+        }
+        // Always scrub slot state before hydrating so no prior-tenant state can leak.
+        m.slot_regions(s.slot, [](char* p, size_t n) { if (p && n) std::memset(p, 0, n); });
+        int actual_end_pos = 0;
+        std::vector<int> pfx_toks;
+        std::string herr = mongrel_kv_hydrate(s, m, actual_end_pos, pfx_toks);
+        if (herr.empty() && (actual_end_pos != s.req.mongrel_kv_prefix_tokens || (int)pfx_toks.size() != actual_end_pos)) {
+          herr = "error: MongrelKV hydrated prefix length disagrees with request metadata";
+        }
+        if (!herr.empty()) {
+          // F2: Synchronously scrub any dirty slot and block state on failure before returning to free pools.
+          m.slot_regions(s.slot, [](char* p, size_t n) { if (p && n) std::memset(p, 0, n); });
+          for (int b : s.blocks) {
+            m.block_regions(b, [](char* p, size_t n) { if (p && n) std::memset(p, 0, n); });
+            unref_block(b);
+          }
+          s.blocks.clear();
+          free_slots.push_back(s.slot);
+          s.slot = -1;
+          const std::string emsg = herr.rfind("error: ", 0) == 0 ? herr : "error: " + herr;
+          emit(Event{s.req.id, {}, true, emsg, (int)eff_prompt, 0, 0});
+          release_wait_hold(waiting[qi]);
+          waiting.erase(waiting.begin() + qi);
+          continue;
+        }
+        if (!pfx_toks.empty()) {
+          s.tokens.insert(s.tokens.begin(), pfx_toks.begin(), pfx_toks.end());
+          s.req.prompt = s.tokens;
+          P = (int)s.tokens.size();
+        }
+        s.computed = s.cached = actual_end_pos;
+      } else if (best_node >= 0) {
         for (int i = 0; i < best_depth; i++) {
           auto& n = cache.nodes[path[i]];
           n.last_used = ++clock;
@@ -2031,7 +2143,12 @@ struct Scheduler {
           block_ref[n.block]++;
           s.blocks.push_back(n.block);
         }
-        if (cache.nodes[best_node].snapshot >= 0) restores.push_back({cache.nodes[best_node].snapshot, s.slot});
+        if (cache.nodes[best_node].snapshot >= 0) {
+          restores.push_back({cache.nodes[best_node].snapshot, s.slot});
+          // Protect best_node's snapshot slot from eviction/overwrite by later requests admitted in this same step
+          // (especially synchronous host-side MongrelKV hydration) until copy_slot completes on the GPU.
+          pending_nodes.insert(best_node);
+        }
         s.computed = s.cached = best_depth * KV_BLOCK;
         if (s.resumed) s.cached = was_cached;  // report the first admission's hit, not the resume's
         if (s.req.embeds_skip > 0 && s.lazy_pin < 0) {  // its omitted image rows live in this prefix: keep it
@@ -2402,6 +2519,7 @@ struct Scheduler {
       o += b;
     }
     if (ek) o += ",\"elastic\":" + ek->stats_json();
+    o += std::string(",\"mongrel_kv\":") + (mongrel_kv_hydrate ? "true" : "false");
     o += ",\"contexts\":[";
     bool first = true;
     for (auto& [k, c] : contexts) { o += (first ? "" : ",") + ctx_json(k, c); first = false; }
